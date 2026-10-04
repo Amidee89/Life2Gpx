@@ -703,6 +703,9 @@
 				INFOPLIST_FILE = Life2Gpx/Info.plist;
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
 				INFOPLIST_KEY_LSApplicationCategoryType = "";
+				INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = YES;
+				INFOPLIST_KEY_NSHealthShareUsageDescription = "Life2Gpx accesses your workout data to synchronize workout activity types with recorded GPX tracks.";
+				INFOPLIST_KEY_NSHealthUpdateUsageDescription = "Life2Gpx requires HealthKit access to synchronize workout data with recorded GPX track logs.";
 				INFOPLIST_KEY_NSLocationAlwaysAndWhenInUseUsageDescription = "This app requires constant access to your location to track and log your position even when the app is not in the foreground.";
 				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "This app needs access to your location to record your movements throughout the day when the app is in use.";
 				INFOPLIST_KEY_NSMotionUsageDescription = "This app needs to access your fitness data to correctly classify movement types";
@@ -739,6 +742,9 @@
 				INFOPLIST_FILE = Life2Gpx/Info.plist;
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
 				INFOPLIST_KEY_LSApplicationCategoryType = "";
+				INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = YES;
+				INFOPLIST_KEY_NSHealthShareUsageDescription = "Life2Gpx accesses your workout data to synchronize workout activity types with recorded GPX tracks.";
+				INFOPLIST_KEY_NSHealthUpdateUsageDescription = "Life2Gpx requires HealthKit access to synchronize workout data with recorded GPX track logs.";
 				INFOPLIST_KEY_NSLocationAlwaysAndWhenInUseUsageDescription = "This app requires constant access to your location to track and log your position even when the app is not in the foreground.";
 				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "This app needs access to your location to record your movements throughout the day when the app is in use.";
 				INFOPLIST_KEY_NSMotionUsageDescription = "This app needs to access your fitness data to correctly classify movement types";

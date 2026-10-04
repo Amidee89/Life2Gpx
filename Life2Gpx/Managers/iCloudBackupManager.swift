@@ -1,7 +1,7 @@
 import Foundation
 import UIKit
 
-class iCloudBackupManager: ObservableObject {
+final class iCloudBackupManager: ObservableObject, @unchecked Sendable {
     static let shared = iCloudBackupManager()
     
     @Published var isBackupRunning: Bool = false

@@ -19,10 +19,7 @@ struct MapControlsView: View {
     @Binding var timelineObjects: [TimelineObject]
     var safeAreaTop: CGFloat
     var body: some View {
-        GeometryReader { geometry in
-            let noDataHeight: CGFloat = timelineObjects.isEmpty ? 92 : 0
-            let dynamicTopPadding = max(0, min(safeAreaTop, geometry.size.height - (136 + noDataHeight)))
-            
+        GeometryReader { _ in
             ZStack {
                 if timelineObjects.isEmpty {
                     Text("No data for this day")

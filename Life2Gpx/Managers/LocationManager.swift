@@ -136,7 +136,10 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
         }
         
         if currentFilteredLocation == nil {
-            if let location = locationManager.location {
+            if let lastQueued = filteredByPositionQueue.last {
+                currentFilteredLocation = lastQueued
+                LogManager.shared.logData(context: "LocationManager", content: "ForceMidnightUpdate: Using last location from filteredByPositionQueue.", verbosity: 4)
+            } else if let location = locationManager.location {
                 currentFilteredLocation = location
                 LogManager.shared.logData(context: "LocationManager", content: "ForceMidnightUpdate: Using last known locationmanager location.", verbosity: 4)
             } else {
@@ -150,11 +153,6 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
         lastMidnightUpdateDate = now
         UserDefaults.standard.set(now, forKey: "lastMidnightUpdateDate")
         currentDate = now
-        
-        if !filteredByPositionQueue.isEmpty {
-            filteredByPositionQueue.removeAll()
-            LogManager.shared.logData(context: "LocationManager", content: "ForceMidnightUpdate: Cleared filteredByPositionQueue for the new day.", verbosity: 4)
-        }
         
         let rawType = UserDefaults.standard.string(forKey: "lastUpdateType") ?? ""
         let updateType = LocationUpdateType(rawValue: rawType) ?? .stationary
@@ -413,7 +411,7 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
                     LogManager.shared.logData(context: "LocationManager", content: "Resetting filteredByPositionQueue because a new moving point was added.", verbosity: 4)
                 }
             } else {
-                if distanceFromPrevious < customDistanceFilter {
+                if distanceFromPrevious < customDistanceFilter && newLocation.horizontalAccuracy >= 0 {
                     self.filteredByPositionQueue.append(newLocation)
                     if self.filteredByPositionQueue.count > filteredPositionQueueMaxSize {
                         self.filteredByPositionQueue.removeFirst()
@@ -542,6 +540,23 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
 
     }
     
+    static func averageLocation(from locations: [CLLocation], timestamp: Date) -> CLLocation? {
+        guard !locations.isEmpty else { return nil }
+        let count = Double(locations.count)
+        let avgLatitude = locations.reduce(0.0) { $0 + $1.coordinate.latitude } / count
+        let avgLongitude = locations.reduce(0.0) { $0 + $1.coordinate.longitude } / count
+        let avgAltitude = locations.reduce(0.0) { $0 + $1.altitude } / count
+        let avgHorizontalAccuracy = locations.reduce(0.0) { $0 + $1.horizontalAccuracy } / count
+        let avgVerticalAccuracy = locations.reduce(0.0) { $0 + $1.verticalAccuracy } / count
+
+        let avgCoordinate = CLLocationCoordinate2D(latitude: avgLatitude, longitude: avgLongitude)
+        return CLLocation(coordinate: avgCoordinate,
+                          altitude: avgAltitude,
+                          horizontalAccuracy: avgHorizontalAccuracy,
+                          verticalAccuracy: avgVerticalAccuracy,
+                          timestamp: timestamp)
+    }
+
     private func appendLocationToFile(type: LocationUpdateType, debug: String = "") {
         guard var location = currentFilteredLocation else {
             print("No location to save")
@@ -555,21 +570,10 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
         if type == .stationary, !filteredByPositionQueue.isEmpty {
             let queueSize = filteredByPositionQueue.count
             LogManager.shared.logData(context: "GPXAppend", content: "Averaging location for stationary point from a queue of \(queueSize) points.", verbosity: 4)
-            let count = Double(queueSize)
-            let avgLatitude = filteredByPositionQueue.reduce(0.0) { $0 + $1.coordinate.latitude } / count
-            let avgLongitude = filteredByPositionQueue.reduce(0.0) { $0 + $1.coordinate.longitude } / count
-            let avgAltitude = filteredByPositionQueue.reduce(0.0) { $0 + $1.altitude } / count
-            let avgHorizontalAccuracy = filteredByPositionQueue.reduce(0.0) { $0 + $1.horizontalAccuracy } / count
-            let avgVerticalAccuracy = filteredByPositionQueue.reduce(0.0) { $0 + $1.verticalAccuracy } / count
-
-            let avgCoordinate = CLLocationCoordinate2D(latitude: avgLatitude, longitude: avgLongitude)
-            let firstTimestamp = filteredByPositionQueue.first?.timestamp ?? Date()
-            
-            location = CLLocation(coordinate: avgCoordinate,
-                                  altitude: avgAltitude,
-                                  horizontalAccuracy: avgHorizontalAccuracy,
-                                  verticalAccuracy: avgVerticalAccuracy,
-                                  timestamp: firstTimestamp)
+            let timestamp = (debug == "Midnight Update") ? Date() : (filteredByPositionQueue.first?.timestamp ?? Date())
+            if let avgLocation = LocationManager.averageLocation(from: filteredByPositionQueue, timestamp: timestamp) {
+                location = avgLocation
+            }
         }
         
         let appendAttemptTime = Date()
@@ -589,6 +593,11 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
             }
         }
         lastAppendCall = appendAttemptTime
+        
+        if type == .stationary {
+            self.currentFilteredLocation = location
+            self.previousSavedLocation = location
+        }
         
         let dispatchGroup = DispatchGroup()
 
@@ -1013,7 +1022,7 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
                                     LogManager.shared.logData(context: "LocationManager", content: "Auto reverse lookup address for unknown visit: \(address)", verbosity: 3)
                                     let today = Date()
                                     GPXManager.shared.loadFile(forDate: today) { todayWaypoints, todayTracks in
-                                        var updatedWaypoints = todayWaypoints
+                                        let updatedWaypoints = todayWaypoints
                                         if let idx = updatedWaypoints.firstIndex(where: { wp in
                                             if let t1 = wp.time, let t2 = waypointTime {
                                                 return abs(t1.timeIntervalSince(t2)) < 2.0

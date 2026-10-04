@@ -4,6 +4,10 @@
 <dict>
 	<key></key>
 	<string></string>
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>com.DeltaCygniLabs.Life2Gpx.backup</string>
+	</array>
 	<key>CFBundleDocumentTypes</key>
 	<array>
 		<dict>
@@ -21,16 +25,26 @@
 	</array>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.4.0</string>
+	<key>NSUbiquitousContainers</key>
+	<dict>
+		<key>iCloud.com.DeltaCygniLabs.Life2Gpx</key>
+		<dict>
+			<key>NSUbiquitousContainerIsDocumentScopePublic</key>
+			<true/>
+			<key>NSUbiquitousContainerName</key>
+			<string>Life2Gpx</string>
+			<key>NSUbiquitousContainerSupportedFolderLevels</key>
+			<string>Any</string>
+		</dict>
+	</dict>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>location</string>
 		<string>processing</string>
 		<string>fetch</string>
 	</array>
-	<key>BGTaskSchedulerPermittedIdentifiers</key>
-	<array>
-		<string>com.DeltaCygniLabs.Life2Gpx.backup</string>
-	</array>
+	<key>UIFileSharingEnabled</key>
+	<true/>
 	<key>UILaunchScreen</key>
 	<dict>
 		<key>UIImageName</key>
@@ -64,25 +78,5 @@
 			</dict>
 		</dict>
 	</array>
-	<key>UIFileSharingEnabled</key>
-	<true/>
-	<key>LSSupportsOpeningDocumentsInPlace</key>
-	<true/>
-	<key>NSUbiquitousContainers</key>
-	<dict>
-		<key>iCloud.com.DeltaCygniLabs.Life2Gpx</key>
-		<dict>
-			<key>NSUbiquitousContainerIsDocumentScopePublic</key>
-			<true/>
-			<key>NSUbiquitousContainerName</key>
-			<string>Life2Gpx</string>
-			<key>NSUbiquitousContainerSupportedFolderLevels</key>
-			<string>Any</string>
-		</dict>
-	</dict>
-	<key>NSHealthShareUsageDescription</key>
-	<string>Life2Gpx accesses your workout data to synchronize workout activity types with recorded GPX tracks.</string>
-	<key>NSHealthUpdateUsageDescription</key>
-	<string>Life2Gpx requires HealthKit access to synchronize workout data with recorded GPX track logs.</string>
 </dict>
 </plist>

@@ -162,7 +162,7 @@ struct EditVisitView: View {
                 }
 
                 if selectedTab == .gpxInfo {
-                    if let coordinate = currentCoordinate {
+                    if currentCoordinate != nil {
                         Section("Visit Details") {
                         Toggle("Show all fields and extensions", isOn: $showingAllExtensions.animation())
                             .padding(.vertical, 8)

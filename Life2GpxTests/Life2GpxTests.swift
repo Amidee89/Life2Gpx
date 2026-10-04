@@ -374,6 +374,34 @@ final class Life2GpxTests: XCTestCase {
         XCTAssertEqual(calendar.component(.minute, from: SettingsManager.shared.dailyUnknownItemsRecapTime), 30)
     }
 
+    func testAverageLocationFromLocationsCalculatesArithmeticMean() {
+        let ts = Date()
+        let loc1 = CLLocation(coordinate: CLLocationCoordinate2D(latitude: 10.0, longitude: 20.0),
+                              altitude: 100.0,
+                              horizontalAccuracy: 10.0,
+                              verticalAccuracy: 5.0,
+                              timestamp: ts.addingTimeInterval(-60))
+        let loc2 = CLLocation(coordinate: CLLocationCoordinate2D(latitude: 10.2, longitude: 20.4),
+                              altitude: 120.0,
+                              horizontalAccuracy: 20.0,
+                              verticalAccuracy: 15.0,
+                              timestamp: ts)
+        
+        let avg = LocationManager.averageLocation(from: [loc1, loc2], timestamp: ts)
+        XCTAssertNotNil(avg)
+        XCTAssertEqual(avg!.coordinate.latitude, 10.1, accuracy: 0.00001)
+        XCTAssertEqual(avg!.coordinate.longitude, 20.2, accuracy: 0.00001)
+        XCTAssertEqual(avg!.altitude, 110.0, accuracy: 0.00001)
+        XCTAssertEqual(avg!.horizontalAccuracy, 15.0, accuracy: 0.00001)
+        XCTAssertEqual(avg!.verticalAccuracy, 10.0, accuracy: 0.00001)
+        XCTAssertEqual(avg!.timestamp, ts)
+    }
+
+    func testAverageLocationFromEmptyLocationsReturnsNil() {
+        let avg = LocationManager.averageLocation(from: [], timestamp: Date())
+        XCTAssertNil(avg)
+    }
+
     private func makeTrack(type: String?, pointCount: Int, startingAt start: Date) -> GPXTrack {
         let track = GPXTrack()
         track.type = type
