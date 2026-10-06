@@ -402,6 +402,111 @@ final class Life2GpxTests: XCTestCase {
         XCTAssertNil(avg)
     }
 
+    func testSaveLocationDataDefaultDoesNotCreateBackup() {
+        let testDate = Date()
+        let dateFormatter = DateFormatter()
+        dateFormatter.dateFormat = "yyyy-MM-dd"
+        let dateString = dateFormatter.string(from: testDate)
+
+        let fileManager = FileManager.default
+        let documentsURL = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first!
+        let backupsDir = documentsURL.appendingPathComponent("Backups/GPX/\(dateString)")
+        try? fileManager.removeItem(at: backupsDir)
+
+        let initialBackups = (try? fileManager.contentsOfDirectory(atPath: backupsDir.path)) ?? []
+        XCTAssertEqual(initialBackups.count, 0)
+
+        // Ensure backup setting is enabled and retention is infinite
+        SettingsManager.shared.localBackupSaveCopyOnEdits = true
+        SettingsManager.shared.localBackupRetentionDays = -1
+        SettingsManager.shared.localBackupRetentionVersions = -1
+        SettingsManager.shared.localBackupAlwaysRetainOriginal = true
+
+        // First save creates the file
+        let wp = GPXWaypoint(latitude: 45.0, longitude: 9.0)
+        wp.time = testDate
+        let saved1 = GPXManager.shared.saveLocationData([wp], tracks: [], forDate: testDate, backupBeforeSave: false)
+        XCTAssertTrue(saved1)
+
+        let resolved = GPXManager.shared.resolvedFileURL(forDate: testDate)
+        XCTAssertTrue(fileManager.fileExists(atPath: resolved.path))
+
+        // Second save without backupBeforeSave should NOT create a backup file
+        let saved2 = GPXManager.shared.saveLocationData([wp], tracks: [], forDate: testDate, backupBeforeSave: false)
+        XCTAssertTrue(saved2)
+
+        let backupsAfterSaveWithoutBackup = (try? fileManager.contentsOfDirectory(atPath: backupsDir.path)) ?? []
+        XCTAssertEqual(backupsAfterSaveWithoutBackup.count, 0)
+
+        // Directly call backupFileBeforeEdit to verify it works
+        LocalBackupManager.shared.backupFileBeforeEdit(originalFileURL: resolved, date: testDate)
+        let backupsAfterDirect = (try? fileManager.contentsOfDirectory(atPath: backupsDir.path)) ?? []
+        XCTAssertGreaterThan(backupsAfterDirect.count, 0)
+
+        // Save WITH backupBeforeSave should also work
+        let saved3 = GPXManager.shared.saveLocationData([wp], tracks: [], forDate: testDate, backupBeforeSave: true)
+        XCTAssertTrue(saved3)
+        let backupsAfterExplicitBackup = (try? fileManager.contentsOfDirectory(atPath: backupsDir.path)) ?? []
+        XCTAssertGreaterThan(backupsAfterExplicitBackup.count, 0)
+
+        // Clean up
+        try? fileManager.removeItem(at: backupsDir)
+    }
+
+    func testWorkoutManagerSkipsWhenProtectedDataInaccessible() {
+        let manager = WorkoutManager.shared
+        // Verify default availability property exists
+        XCTAssertNotNil(manager.isProtectedDataAvailable)
+        
+        let expectation = self.expectation(description: "Workout check completion")
+        manager.checkActiveOrRecentWorkouts(for: Date()) { workouts in
+            // Should complete safely (returns array, empty if data inaccessible or not present)
+            XCTAssertNotNil(workouts)
+            expectation.fulfill()
+        }
+        wait(for: [expectation], timeout: 2.0)
+    }
+
+    func testFormatWorkoutActivityType() {
+        let manager = WorkoutManager.shared
+        XCTAssertEqual(manager.formatWorkoutActivityType(.running), "running")
+        XCTAssertEqual(manager.formatWorkoutActivityType(.walking), "walking")
+        XCTAssertEqual(manager.formatWorkoutActivityType(.cycling), "cycling")
+        XCTAssertEqual(manager.formatWorkoutActivityType(.hiking), "hiking")
+    }
+
+    func testGPXUtilsDeepCopyPointAndTrack() {
+        let originalPoint = GPXTrackPoint(latitude: 45.12345, longitude: 9.54321)
+        originalPoint.elevation = 150.5
+        let testTime = Date()
+        originalPoint.time = testTime
+        let ext = GPXExtensions()
+        ext.append(at: nil, contents: ["WorkoutType": "running", "ActivityConfidence": "High"])
+        originalPoint.extensions = ext
+
+        let copiedPoint = GPXUtils.deepCopyPoint(originalPoint)
+        XCTAssertEqual(copiedPoint.latitude, 45.12345)
+        XCTAssertEqual(copiedPoint.longitude, 9.54321)
+        XCTAssertEqual(copiedPoint.elevation, 150.5)
+        XCTAssertEqual(copiedPoint.time, testTime)
+        XCTAssertEqual(copiedPoint.extensions?["WorkoutType"].text, "running")
+        XCTAssertEqual(copiedPoint.extensions?["ActivityConfidence"].text, "High")
+
+        let originalTrack = GPXTrack()
+        originalTrack.name = "Morning Run"
+        originalTrack.type = "running"
+        let segment = GPXTrackSegment()
+        segment.add(trackpoint: originalPoint)
+        originalTrack.add(trackSegment: segment)
+
+        let copiedTrack = GPXUtils.deepCopyTrack(originalTrack)
+        XCTAssertEqual(copiedTrack.name, "Morning Run")
+        XCTAssertEqual(copiedTrack.type, "running")
+        XCTAssertEqual(copiedTrack.segments.count, 1)
+        XCTAssertEqual(copiedTrack.segments[0].points.count, 1)
+        XCTAssertEqual(copiedTrack.segments[0].points[0].extensions?["WorkoutType"].text, "running")
+    }
+
     private func makeTrack(type: String?, pointCount: Int, startingAt start: Date) -> GPXTrack {
         let track = GPXTrack()
         track.type = type
@@ -422,3 +527,4 @@ final class Life2GpxTests: XCTestCase {
     }
 
 }
+

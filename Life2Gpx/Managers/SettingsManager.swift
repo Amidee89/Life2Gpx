@@ -918,12 +918,22 @@ class SettingsManager {
     }
 
     var localBackupRetentionDays: Int {
-        get { return defaults.integer(forKey: localBackupRetentionDaysKey) }
+        get {
+            if defaults.object(forKey: localBackupRetentionDaysKey) == nil {
+                return -1
+            }
+            return defaults.integer(forKey: localBackupRetentionDaysKey)
+        }
         set { defaults.set(newValue, forKey: localBackupRetentionDaysKey) }
     }
 
     var localBackupRetentionVersions: Int {
-        get { return defaults.integer(forKey: localBackupRetentionVersionsKey) }
+        get {
+            if defaults.object(forKey: localBackupRetentionVersionsKey) == nil {
+                return -1
+            }
+            return defaults.integer(forKey: localBackupRetentionVersionsKey)
+        }
         set { defaults.set(newValue, forKey: localBackupRetentionVersionsKey) }
     }
 

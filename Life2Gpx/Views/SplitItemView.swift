@@ -377,7 +377,8 @@ struct SplitItemView: View {
                 deleteTracks: [],
                 addWaypoints: [wp1, wp2],
                 addTracks: [],
-                forDate: fileDate
+                forDate: fileDate,
+                backupBeforeSave: true
             ) { success in
                 DispatchQueue.main.async {
                     if success {
@@ -410,7 +411,8 @@ struct SplitItemView: View {
                 deleteTracks: [track],
                 addWaypoints: [],
                 addTracks: [tr1, tr2],
-                forDate: fileDate
+                forDate: fileDate,
+                backupBeforeSave: true
             ) { success in
                 DispatchQueue.main.async {
                     if success {

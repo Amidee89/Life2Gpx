@@ -7,16 +7,17 @@ class LocalBackupManager {
     private init() {}
     
     /// Call this before applying edits to a file (GPX or Places)
-    func backupFileBeforeEdit(originalFileURL: URL, date: Date, backupType: String = "Gpx") {
+    func backupFileBeforeEdit(originalFileURL: URL, date: Date, backupType: String = "GPX") {
         guard SettingsManager.shared.localBackupSaveCopyOnEdits else { return }
         guard fileManager.fileExists(atPath: originalFileURL.path) else { return }
         
+        let typeFolder = backupType.lowercased() == "gpx" ? "GPX" : backupType
         let documentsURL = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first!
         let dateFormatter = DateFormatter()
         dateFormatter.dateFormat = "yyyy-MM-dd"
         let dateString = dateFormatter.string(from: date)
         
-        let backupsDir = documentsURL.appendingPathComponent("Backups/\(backupType)/\(dateString)")
+        let backupsDir = documentsURL.appendingPathComponent("Backups/\(typeFolder)/\(dateString)")
         let fileExt = originalFileURL.pathExtension.lowercased()
         
         do {
@@ -42,9 +43,9 @@ class LocalBackupManager {
                 try? fileManager.removeItem(at: backupURL)
             }
             try fileManager.copyItem(at: originalFileURL, to: backupURL)
-            LogManager.shared.logData(context: "LocalBackupManager", content: "Created backup at \(backupType)/\(dateString)/\(backupFileName)", verbosity: 3)
+            LogManager.shared.logData(context: "LocalBackupManager", content: "Created backup at \(typeFolder)/\(dateString)/\(backupFileName)", verbosity: 3)
             
-            enforceRetentionPolicies(forDate: date, backupType: backupType, fileExtension: fileExt)
+            enforceRetentionPolicies(forDate: date, backupType: typeFolder, fileExtension: fileExt)
             
         } catch {
             LogManager.shared.logData(context: "LocalBackupManager", content: "Failed to create backup: \(error)", verbosity: 1)
@@ -52,12 +53,13 @@ class LocalBackupManager {
     }
     
     /// Enforce retention policies for a specific date and type
-    func enforceRetentionPolicies(forDate date: Date, backupType: String = "Gpx", fileExtension: String = "gpx") {
+    func enforceRetentionPolicies(forDate date: Date, backupType: String = "GPX", fileExtension: String = "gpx") {
+        let typeFolder = backupType.lowercased() == "gpx" ? "GPX" : backupType
         let documentsURL = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first!
         let dateFormatter = DateFormatter()
         dateFormatter.dateFormat = "yyyy-MM-dd"
         let dateString = dateFormatter.string(from: date)
-        let backupsDir = documentsURL.appendingPathComponent("Backups/\(backupType)/\(dateString)")
+        let backupsDir = documentsURL.appendingPathComponent("Backups/\(typeFolder)/\(dateString)")
         
         let retentionDays = SettingsManager.shared.localBackupRetentionDays
         let retentionVersions = SettingsManager.shared.localBackupRetentionVersions
@@ -124,7 +126,7 @@ class LocalBackupManager {
     /// Enforces retention policies globally across all backups.
     /// Useful to run periodically, e.g. at midnight.
     func enforceAllRetentionPolicies() {
-        enforceAllRetentionPolicies(forType: "Gpx", fileExtension: "gpx")
+        enforceAllRetentionPolicies(forType: "GPX", fileExtension: "gpx")
         enforceAllRetentionPolicies(forType: "Places", fileExtension: "json")
     }
     

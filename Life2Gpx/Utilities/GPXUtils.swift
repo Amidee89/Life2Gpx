@@ -65,7 +65,6 @@ class GPXUtils {
     }
     
     static func deepCopyPoint(_ point: GPXWaypoint) -> GPXWaypoint {
-        LogManager.shared.logData(context: "GPXUtils", content: "deepCopyPoint called for point at time \(point.time?.description ?? "N/A").", verbosity: 5)
         let copy: GPXWaypoint
         
         if point is GPXTrackPoint {
@@ -79,7 +78,6 @@ class GPXUtils {
     }
     
     static func deepCopyAsWaypoint(_ point: GPXWaypoint) -> GPXWaypoint {
-        LogManager.shared.logData(context: "GPXUtils", content: "deepCopyAsWaypoint called for point at time \(point.time?.description ?? "N/A").", verbosity: 5)
         let copy = GPXWaypoint(latitude: point.latitude ?? 0, longitude: point.longitude ?? 0)
         populateCopy(copy, from: point)
         return copy
@@ -114,8 +112,6 @@ class GPXUtils {
         }
         
         copy.extensions = copyExtensions(point.extensions)
-        
-        LogManager.shared.logData(context: "GPXUtils", content: "deepCopyPoint finished copying point.", verbosity: 5)
     }
     
     static func deepCopyTrack(_ track: GPXTrack) -> GPXTrack {

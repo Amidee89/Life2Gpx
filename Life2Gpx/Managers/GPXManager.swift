@@ -16,7 +16,7 @@ class GPXManager {
     private init() {}
 
     @discardableResult
-    func saveLocationData(_ waypoints: [GPXWaypoint], tracks: [GPXTrack], forDate date: Date) -> Bool {
+    func saveLocationData(_ waypoints: [GPXWaypoint], tracks: [GPXTrack], forDate date: Date, backupBeforeSave: Bool = false) -> Bool {
         let dateFormatter = DateFormatter()
         dateFormatter.dateFormat = "yyyy-MM-dd"
         let fileName = "\(dateFormatter.string(from: date)).gpx"
@@ -39,7 +39,7 @@ class GPXManager {
             }
             
             // Backup the existing file before overwriting it with edits
-            if fileManager.fileExists(atPath: fileURL.path) {
+            if backupBeforeSave && fileManager.fileExists(atPath: fileURL.path) {
                 LocalBackupManager.shared.backupFileBeforeEdit(originalFileURL: fileURL, date: date)
             }
             
@@ -182,7 +182,7 @@ class GPXManager {
             }) {
                 fileWaypoints[index] = updatedWaypoint
                 LogManager.shared.logData(context: "GPXManager", content: "Found waypoint at index \(index). Updating.", verbosity: 3)
-                let success = self.saveLocationData(fileWaypoints, tracks: tracks, forDate: date)
+                let success = self.saveLocationData(fileWaypoints, tracks: tracks, forDate: date, backupBeforeSave: true)
                 if success {
                     completion?(true, nil)
                 } else {
@@ -209,7 +209,7 @@ class GPXManager {
             }) {
                 fileWaypoints.remove(at: index)
                 LogManager.shared.logData(context: "GPXManager", content: "Found waypoint at index \(index). Deleting.", verbosity: 3)
-                self.saveLocationData(fileWaypoints, tracks: tracks, forDate: date)
+                self.saveLocationData(fileWaypoints, tracks: tracks, forDate: date, backupBeforeSave: true)
             } else {
                 print("Waypoint not found for deletion")
                 LogManager.shared.logData(context: "GPXManager", content: "Waypoint not found for deletion.", verbosity: 2)
@@ -230,7 +230,7 @@ class GPXManager {
             }) {
                 fileTracks.remove(at: index)
                 LogManager.shared.logData(context: "GPXManager", content: "Found track at index \(index). Deleting.", verbosity: 3)
-                self.saveLocationData(waypoints, tracks: fileTracks, forDate: date)
+                self.saveLocationData(waypoints, tracks: fileTracks, forDate: date, backupBeforeSave: true)
             } else {
                 print("Track not found for deletion")
                 LogManager.shared.logData(context: "GPXManager", content: "Track not found for deletion.", verbosity: 2)
@@ -255,7 +255,7 @@ class GPXManager {
             }) {
                 fileTracks[index] = updatedTrack
                 LogManager.shared.logData(context: "GPXManager", content: "Found track at index \(index). Updating.", verbosity: 3)
-                let success = self.saveLocationData(waypoints, tracks: fileTracks, forDate: date)
+                let success = self.saveLocationData(waypoints, tracks: fileTracks, forDate: date, backupBeforeSave: true)
                 if success {
                     completion?(true, nil)
                 } else {
@@ -301,7 +301,7 @@ class GPXManager {
                 return
             }
 
-            self.saveLocationData(fileWaypoints, tracks: fileTracks, forDate: date)
+            self.saveLocationData(fileWaypoints, tracks: fileTracks, forDate: date, backupBeforeSave: true)
             LogManager.shared.logData(context: "GPXManager", content: "Bulk delete completed. Remaining waypoints: \(fileWaypoints.count), tracks: \(fileTracks.count)", verbosity: 3)
             completion?(true)
         }
@@ -349,14 +349,14 @@ class GPXManager {
                 LogManager.shared.logData(context: "GPXManager", content: "Added merged track with \(newTrack.segments.flatMap { $0.points }.count) points", verbosity: 3)
             }
 
-            self.saveLocationData(fileWaypoints, tracks: fileTracks, forDate: date)
+            self.saveLocationData(fileWaypoints, tracks: fileTracks, forDate: date, backupBeforeSave: true)
             LogManager.shared.logData(context: "GPXManager", content: "Replace items completed. Waypoints: \(fileWaypoints.count), Tracks: \(fileTracks.count)", verbosity: 3)
             completion?(true)
         }
     }
 
     /// Replace items with multiple items (useful for splitting)
-    func replaceItemWithMultiple(deleteWaypoints: [GPXWaypoint], deleteTracks: [GPXTrack], addWaypoints: [GPXWaypoint], addTracks: [GPXTrack], forDate date: Date, completion: ((Bool) -> Void)? = nil) {
+    func replaceItemWithMultiple(deleteWaypoints: [GPXWaypoint], deleteTracks: [GPXTrack], addWaypoints: [GPXWaypoint], addTracks: [GPXTrack], forDate date: Date, backupBeforeSave: Bool = false, completion: ((Bool) -> Void)? = nil) {
         loadFile(forDate: date) { [weak self] waypoints, tracks in
             guard let self = self else { return }
             let dateFormatter = DateFormatter()
@@ -390,7 +390,7 @@ class GPXManager {
             fileWaypoints.append(contentsOf: addWaypoints)
             fileTracks.append(contentsOf: addTracks)
 
-            self.saveLocationData(fileWaypoints, tracks: fileTracks, forDate: date)
+            self.saveLocationData(fileWaypoints, tracks: fileTracks, forDate: date, backupBeforeSave: backupBeforeSave)
             LogManager.shared.logData(context: "GPXManager", content: "Replace items with multiple completed. Waypoints: \(fileWaypoints.count), Tracks: \(fileTracks.count)", verbosity: 3)
             completion?(true)
         }

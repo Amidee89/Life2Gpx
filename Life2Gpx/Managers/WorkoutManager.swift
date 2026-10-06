@@ -1,6 +1,7 @@
 import Foundation
 import HealthKit
 import CoreGPX
+import UIKit
 
 struct WorkoutInfo {
     let activityType: String
@@ -18,9 +19,32 @@ class WorkoutManager: ObservableObject {
     @Published var activeWorkoutType: String?
     @Published var activeWorkoutStartDate: Date?
     
+    private(set) var isProtectedDataAvailable: Bool = true
+    
     private init() {
+        if Thread.isMainThread {
+            self.isProtectedDataAvailable = UIApplication.shared.isProtectedDataAvailable
+        }
+        NotificationCenter.default.addObserver(self, selector: #selector(protectedDataWillBecomeUnavailable), name: UIApplication.protectedDataWillBecomeUnavailableNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(protectedDataDidBecomeAvailable), name: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil)
+        
         if HKHealthStore.isHealthDataAvailable() {
             requestAuthorization { _ in }
+        }
+    }
+    
+    @objc private func protectedDataWillBecomeUnavailable() {
+        isProtectedDataAvailable = false
+        LogManager.shared.logData(context: "WorkoutManager", content: "Protected health data became unavailable.", verbosity: 4)
+    }
+    
+    @objc private func protectedDataDidBecomeAvailable() {
+        isProtectedDataAvailable = true
+        LogManager.shared.logData(context: "WorkoutManager", content: "Protected health data became available. Checking workouts.", verbosity: 4)
+        checkActiveOrRecentWorkouts { [weak self] workouts in
+            if !workouts.isEmpty {
+                self?.syncWorkoutsToGPX()
+            }
         }
     }
     
@@ -43,8 +67,13 @@ class WorkoutManager: ObservableObject {
                     self.setupObserverQuery()
                     self.checkActiveOrRecentWorkouts()
                 } else if let error = error {
-                    LogManager.shared.logData(context: "WorkoutManager", content: "HealthKit authorization error: \(error.localizedDescription)", verbosity: 2)
-                    LogManager.shared.logFitnessData(message: "HealthKit authorization error: \(error.localizedDescription)")
+                    let nsError = error as NSError
+                    let isProtectedInaccessible = (nsError.domain == HKErrorDomain && nsError.code == HKError.errorDatabaseInaccessible.rawValue) || error.localizedDescription.localizedCaseInsensitiveContains("protected")
+                    let verbosity = isProtectedInaccessible ? 4 : 2
+                    LogManager.shared.logData(context: "WorkoutManager", content: "HealthKit authorization error: \(error.localizedDescription)", verbosity: verbosity)
+                    if !isProtectedInaccessible {
+                        LogManager.shared.logFitnessData(message: "HealthKit authorization error: \(error.localizedDescription)")
+                    }
                 }
                 completion(success)
             }
@@ -58,8 +87,13 @@ class WorkoutManager: ObservableObject {
         if observerQuery == nil {
             let query = HKObserverQuery(sampleType: workoutType, predicate: nil) { [weak self] _, completionHandler, error in
                 if let error = error {
-                    LogManager.shared.logData(context: "WorkoutManager", content: "Observer query error: \(error.localizedDescription)", verbosity: 2)
-                    LogManager.shared.logFitnessData(message: "Observer query error: \(error.localizedDescription)")
+                    let nsError = error as NSError
+                    let isProtectedInaccessible = (nsError.domain == HKErrorDomain && nsError.code == HKError.errorDatabaseInaccessible.rawValue) || error.localizedDescription.localizedCaseInsensitiveContains("protected")
+                    let verbosity = isProtectedInaccessible ? 4 : 2
+                    LogManager.shared.logData(context: "WorkoutManager", content: "Observer query error: \(error.localizedDescription)", verbosity: verbosity)
+                    if !isProtectedInaccessible {
+                        LogManager.shared.logFitnessData(message: "Observer query error: \(error.localizedDescription)")
+                    }
                     completionHandler()
                     return
                 }
@@ -91,6 +125,12 @@ class WorkoutManager: ObservableObject {
             return
         }
         
+        if !isProtectedDataAvailable {
+            LogManager.shared.logData(context: "WorkoutManager", content: "Skipping workout query: Protected health data is currently inaccessible.", verbosity: 4)
+            completion?([])
+            return
+        }
+        
         let calendar = Calendar.current
         let startOfDay = calendar.startOfDay(for: date)
         guard let endOfDay = calendar.date(byAdding: .day, value: 1, to: startOfDay) else {
@@ -106,8 +146,16 @@ class WorkoutManager: ObservableObject {
         let query = HKSampleQuery(sampleType: .workoutType(), predicate: predicate, limit: HKObjectQueryNoLimit, sortDescriptors: [sortDescriptor]) { [weak self] _, samples, error in
             guard let self = self else { return }
             if let error = error {
-                LogManager.shared.logData(context: "WorkoutManager", content: "Workout query error: \(error.localizedDescription)", verbosity: 2)
-                LogManager.shared.logFitnessData(message: "Workout query error: \(error.localizedDescription)")
+                let nsError = error as NSError
+                let isProtectedInaccessible = (nsError.domain == HKErrorDomain && nsError.code == HKError.errorDatabaseInaccessible.rawValue) || error.localizedDescription.localizedCaseInsensitiveContains("protected")
+                
+                if isProtectedInaccessible {
+                    self.isProtectedDataAvailable = false
+                    LogManager.shared.logData(context: "WorkoutManager", content: "Workout query: Protected health data is inaccessible. Skipping further attempts until unlocked.", verbosity: 4)
+                } else {
+                    LogManager.shared.logData(context: "WorkoutManager", content: "Workout query error: \(error.localizedDescription)", verbosity: 2)
+                    LogManager.shared.logFitnessData(message: "Workout query error: \(error.localizedDescription)")
+                }
                 completion?([])
                 return
             }
@@ -153,6 +201,11 @@ class WorkoutManager: ObservableObject {
     }
     
     func syncWorkoutsToGPX(for date: Date = Date(), completion: (() -> Void)? = nil) {
+        guard isProtectedDataAvailable else {
+            LogManager.shared.logData(context: "WorkoutManager", content: "Skipping syncWorkoutsToGPX: Protected health data is currently inaccessible.", verbosity: 4)
+            completion?()
+            return
+        }
         checkActiveOrRecentWorkouts(for: date) { workoutInfos in
             guard !workoutInfos.isEmpty else {
                 completion?()

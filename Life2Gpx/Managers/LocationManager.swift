@@ -49,6 +49,8 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     private let locationHistoryLock = NSLock()
     private var filteredByPositionQueue: [CLLocation] = []
     private var lastSkippedLocation: CLLocation?
+    private var lastWorkoutCheckTime: Date = Date.distantPast
+    private let movingWorkoutCheckInterval: TimeInterval = 60.0
 
 
     override init() {
@@ -680,6 +682,13 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
                 if type == .moving
                 {
                     self.cancelUnknownPlaceCheckInNotification()
+                    
+                    let now = Date()
+                    if WorkoutManager.shared.isProtectedDataAvailable && now.timeIntervalSince(self.lastWorkoutCheckTime) >= self.movingWorkoutCheckInterval {
+                        self.lastWorkoutCheckTime = now
+                        WorkoutManager.shared.checkActiveOrRecentWorkouts()
+                    }
+                    
                     let newTrackPoint = GPXTrackPoint(
                         latitude: location.coordinate.latitude.roundedTo5DecimalPlaces(),
                         longitude: location.coordinate.longitude.roundedTo5DecimalPlaces()
@@ -844,6 +853,10 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
                         
                     } else {
                         // No tracks or segments found, or the last track was earlier than the last point so create and add a new track and segment
+                        if WorkoutManager.shared.isProtectedDataAvailable {
+                            self.lastWorkoutCheckTime = Date()
+                            WorkoutManager.shared.checkActiveOrRecentWorkouts()
+                        }
                         let newSegment = GPXTrackSegment()
                         
                         let settings = SettingsManager.shared
@@ -1058,6 +1071,7 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
                         } else {
                             NotificationManager.shared.checkAndNotifyUnknownTracks(tracks: gpxTracks, forDate: Date())
                         }
+                        WorkoutManager.shared.syncWorkoutsToGPX()
                     }
                 }
 
@@ -1085,7 +1099,6 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
             lastBackgroundTaskCheck = now
             DispatchQueue.main.async {
                 iCloudBackupManager.shared.checkAndRunBackupIfNeeded()
-                WorkoutManager.shared.syncWorkoutsToGPX()
                 NotificationManager.shared.checkDailyRecapNotifications()
                 NotificationManager.shared.scheduleOrUpdateDailyRecapNotifications()
             }
