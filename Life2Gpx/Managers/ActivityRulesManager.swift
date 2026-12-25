@@ -48,12 +48,16 @@ class ActivityRulesManager: ObservableObject {
         loadWorkoutSplitRule()
     }
     
+    private func defaultWorkoutSplitRule() -> SplitRule {
+        SplitRule(activityType: "workout", minimumPoints: 3, minimumConfidence: "Low", isActive: true)
+    }
+
     private func loadWorkoutSplitRule() {
         if let data = try? Data(contentsOf: workoutSplitRuleURL),
            let decoded = try? JSONDecoder().decode(SplitRule.self, from: data) {
             self.workoutSplitRule = decoded
         } else {
-            self.workoutSplitRule = SplitRule(activityType: "workout", minimumPoints: 3, minimumConfidence: "Low", isActive: true)
+            self.workoutSplitRule = defaultWorkoutSplitRule()
             saveWorkoutSplitRule()
         }
     }
@@ -204,6 +208,17 @@ class ActivityRulesManager: ObservableObject {
             }
         }
     }
+
+    /// Resets categorization rules back to factory defaults.
+    func resetRulesToDefaults() {
+        self.rules = defaultRules()
+    }
+
+    /// Resets motion split rules and the built-in workout split rule back to factory defaults.
+    func resetSplitRulesToDefaults() {
+        self.workoutSplitRule = defaultWorkoutSplitRule()
+        self.splitRules = defaultSplitRules()
+    }
     
     private enum EvaluationOutcome {
         case matched(String?)
@@ -277,11 +292,9 @@ class ActivityRulesManager: ObservableObject {
         var categorizedTracks: [GPXTrack] = []
         
         for splitTrack in splitTracks {
-            let hasWorkoutType = splitTrack.segments.flatMap({ $0.points }).contains(where: {
-                $0.extensions?[GPXExtensionKey.workoutType.rawValue].text != nil
-            })
+            let isWorkoutTrack = isConfirmedWorkoutTrack(splitTrack)
             
-            if !hasWorkoutType {
+            if !isWorkoutTrack {
                 if case .matched(let newType) = await evaluateOutcome(track: splitTrack, previousWaypoint: previousWaypoint, nextWaypoint: nextWaypoint) {
                     splitTrack.type = newType
                 }
@@ -345,6 +358,21 @@ class ActivityRulesManager: ObservableObject {
         }
     }
     
+    private func isConfirmedWorkoutTrack(_ track: GPXTrack) -> Bool {
+        guard workoutSplitRule.isActive else { return false }
+        let points = track.segments.flatMap { $0.points }
+        guard !points.isEmpty else { return false }
+        let workoutValues = points.map { $0.extensions?[GPXExtensionKey.workoutType.rawValue].text }
+        let nonNilValues = workoutValues.compactMap { $0 }.filter { !$0.isEmpty }
+        guard !nonNilValues.isEmpty else { return false }
+        let minPoints = max(workoutSplitRule.minimumPoints, 1)
+        if nonNilValues.count >= minPoints {
+            return true
+        }
+        // Preserve very short pure-workout tracks where every point shares the same workout type.
+        return nonNilValues.count == points.count && Set(nonNilValues).count == 1
+    }
+
     func split(track: GPXTrack) -> [GPXTrack] {
         let allPoints = track.segments.flatMap { $0.points }
         guard !allPoints.isEmpty else {
@@ -356,9 +384,7 @@ class ActivityRulesManager: ObservableObject {
             if !workoutSubtracks.isEmpty {
                 var finalTracks: [GPXTrack] = []
                 for subtrack in workoutSubtracks {
-                    let points = subtrack.segments.flatMap { $0.points }
-                    let isWorkoutTrack = points.contains(where: { $0.extensions?[GPXExtensionKey.workoutType.rawValue].text != nil })
-                    if isWorkoutTrack {
+                    if subtrack.type != nil {
                         finalTracks.append(subtrack)
                     } else {
                         finalTracks.append(contentsOf: splitByMotionRules(track: subtrack))
@@ -372,6 +398,7 @@ class ActivityRulesManager: ObservableObject {
     }
 
     private func splitByWorkout(points: [GPXTrackPoint]) -> [GPXTrack] {
+        let minWorkoutPoints = max(workoutSplitRule.minimumPoints, 1)
         var resultingTracks: [GPXTrack] = []
         var currentTrackPoints: [GPXTrackPoint] = []
         var currentWorkoutType: String? = nil
@@ -379,7 +406,8 @@ class ActivityRulesManager: ObservableObject {
         var matchCount = 0
         
         for point in points {
-            let pointWorkoutType = point.extensions?[GPXExtensionKey.workoutType.rawValue].text
+            let rawWorkoutType = point.extensions?[GPXExtensionKey.workoutType.rawValue].text
+            let pointWorkoutType = (rawWorkoutType?.isEmpty == false) ? rawWorkoutType : nil
             
             if pointWorkoutType == pendingType {
                 matchCount += 1
@@ -388,7 +416,7 @@ class ActivityRulesManager: ObservableObject {
                 matchCount = 1
             }
             
-            if matchCount >= workoutSplitRule.minimumPoints && pendingType != currentWorkoutType {
+            if matchCount >= minWorkoutPoints && pendingType != currentWorkoutType {
                 let splitIndex = currentTrackPoints.count + 1 - matchCount
                 if splitIndex > 0 {
                     let previousPoints = Array(currentTrackPoints[0..<splitIndex])
@@ -413,11 +441,21 @@ class ActivityRulesManager: ObservableObject {
             let newSegment = GPXTrackSegment()
             currentTrackPoints.forEach { newSegment.add(trackpoint: $0) }
             newTrack.add(trackSegment: newSegment)
-            if currentWorkoutType == nil {
-                let fallbackWorkoutType = currentTrackPoints.compactMap({ $0.extensions?[GPXExtensionKey.workoutType.rawValue].text }).first
-                newTrack.type = fallbackWorkoutType
-            } else {
+            if let currentWorkoutType {
                 newTrack.type = currentWorkoutType
+            } else {
+                // Only fall back when the entire short track consists exclusively of one workout type,
+                // avoiding stray single workout points contaminating a long non-workout track.
+                let workoutTypes = currentTrackPoints.map { point -> String? in
+                    let raw = point.extensions?[GPXExtensionKey.workoutType.rawValue].text
+                    return (raw?.isEmpty == false) ? raw : nil
+                }
+                if let firstType = workoutTypes.first ?? nil,
+                   workoutTypes.allSatisfy({ $0 == firstType }) {
+                    newTrack.type = firstType
+                } else {
+                    newTrack.type = nil
+                }
             }
             resultingTracks.append(newTrack)
         }
@@ -486,11 +524,15 @@ class ActivityRulesManager: ObservableObject {
                     matchingCount = 1
                 }
                 
-                let currentMinToStop = currentRule?.minimumPointsToStop ?? 0
-                let accumulatedPreviousPoints = currentTrackPoints.count - matchingCount
-                let canStopCurrentTrack = (currentRule == nil) || (accumulatedPreviousPoints >= currentMinToStop)
+                let minToStart = max(matched.minimumPoints, 1)
+                let requiredPoints: Int
+                if let activeRule = currentRule {
+                    requiredPoints = max(minToStart, max(activeRule.minimumPointsToStop, 0))
+                } else {
+                    requiredPoints = minToStart
+                }
                 
-                if matchingCount >= matched.minimumPoints && canStopCurrentTrack && currentRule != matched {
+                if matchingCount >= requiredPoints && currentRule != matched {
                     if currentRule == nil {
                         currentRule = matched
                     } else {
@@ -591,7 +633,7 @@ class ActivityRulesManager: ObservableObject {
             
         case .iosActivityType:
             let targetType = condition.value1.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let requiredPercent = Double(condition.value2 ?? "0") ?? 0
+            let requiredPercent = (condition.value2 ?? "0").parsedDecimalDouble() ?? 0
             
             var matchingPoints = 0
             for point in allPoints {
@@ -623,21 +665,21 @@ class ActivityRulesManager: ObservableObject {
             // condition.comparisonOperator: Operator applied to Distance
             // condition.value3: Distance Y1
             // condition.value4: Distance Y2 (if between)
-            let requiredPercent = Double(condition.value2 ?? "0") ?? 0
+            let requiredPercent = (condition.value2 ?? "0").parsedDecimalDouble() ?? 0
             let actualPercent = await calculatePercentPointsNearPlace(points: allPoints, condition: condition)
             return actualPercent >= requiredPercent
         }
     }
     
     private func compare(value: Double, condition: RuleCondition) -> Bool {
-        let target1 = Double(condition.value1) ?? 0
+        let target1 = condition.value1.parsedDecimalDouble() ?? 0
         switch condition.comparisonOperator {
         case .lessThan:
             return value < target1
         case .moreThan:
             return value > target1
         case .between:
-            let target2 = Double(condition.value2 ?? "0") ?? 0
+            let target2 = (condition.value2 ?? "0").parsedDecimalDouble() ?? 0
             return value >= target1 && value <= target2
         case .none:
             return false
@@ -649,8 +691,8 @@ class ActivityRulesManager: ObservableObject {
         guard let place = PlaceManager.shared.getAllPlaces().first(where: { $0.placeId == placeId }) else { return 0 }
         let placeLocation = CLLocation(latitude: place.coordinate.latitude, longitude: place.coordinate.longitude)
         
-        let targetDistance1 = Double(condition.value3 ?? "0") ?? 0
-        let targetDistance2 = Double(condition.value4 ?? "0") ?? 0
+        let targetDistance1 = (condition.value3 ?? "0").parsedDecimalDouble() ?? 0
+        let targetDistance2 = (condition.value4 ?? "0").parsedDecimalDouble() ?? 0
         
         var matchingPoints = 0
         for point in points {
