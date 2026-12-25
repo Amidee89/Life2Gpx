@@ -51,8 +51,8 @@ struct ManagePlacesView: View {
             return viewModel.places
         } else {
             return viewModel.places.filter { place in
-                place.name.localizedCaseInsensitiveContains(trimmed) ||
-                (place.streetAddress?.localizedCaseInsensitiveContains(trimmed) ?? false)
+                place.name.matchesLiberalSearch(trimmed) ||
+                (place.streetAddress?.matchesLiberalSearch(trimmed) ?? false)
             }
         }
     }

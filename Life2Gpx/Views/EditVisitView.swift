@@ -116,7 +116,10 @@ struct EditVisitView: View {
         guard let coordinate = currentCoordinate else { return [] }
         
         let allPlaces = searchText.isEmpty ? nearbyPlaces : PlaceManager.shared.getAllPlaces()
-        let filtered = searchText.isEmpty ? allPlaces : allPlaces.filter { $0.name.localizedCaseInsensitiveContains(searchText) }
+        let filtered = searchText.isEmpty ? allPlaces : allPlaces.filter {
+            $0.name.matchesLiberalSearch(searchText) ||
+            ($0.streetAddress?.matchesLiberalSearch(searchText) ?? false)
+        }
         
         return filtered
             .sorted { place1, place2 in

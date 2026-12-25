@@ -27,10 +27,19 @@ struct CategoryMapping: Codable, Identifiable {
     }
 }
 
+struct CategoryIconOverride: Codable, Equatable {
+    var sfSymbol: String
+    var emoji: String
+}
+
 class CategorySymbolMapper: ObservableObject {
     static let shared = CategorySymbolMapper()
 
     @Published var mappings: [CategoryMapping] = []
+
+    private let indexLock = NSLock()
+    private var defaultMappingsById: [String: CategoryIconOverride] = [:]
+    private var userOverrides: [String: CategoryIconOverride] = [:]
 
     private var foursquareIndex: [String: Int] = [:]
     private var googleIndex: [String: Int] = [:]
@@ -87,31 +96,80 @@ class CategorySymbolMapper: ObservableObject {
         }
     }
 
-    private func loadMappings() {
-        if let userMappings = loadUserOverrides() {
-            mappings = userMappings
-            print("[CategorySymbolMapper] Loaded \(mappings.count) user-customized mappings")
-            return
-        }
-
+    private func loadBundleMappings() -> [CategoryMapping] {
         guard let url = Bundle.main.url(forResource: "symbol-map", withExtension: "json"),
               let data = try? Data(contentsOf: url) else {
             print("[CategorySymbolMapper] symbol-map.json not found in bundle")
-            return
+            return []
         }
 
         do {
-            mappings = try JSONDecoder().decode([CategoryMapping].self, from: data)
-            print("[CategorySymbolMapper] Loaded \(mappings.count) default mappings from bundle")
+            return try JSONDecoder().decode([CategoryMapping].self, from: data)
         } catch {
             print("[CategorySymbolMapper] Failed to decode symbol-map.json: \(error)")
+            return []
         }
     }
 
-    private func loadUserOverrides() -> [CategoryMapping]? {
+    /// Merges lightweight user icon overrides on top of bundled defaults so app updates to provider
+    /// category IDs are always picked up while preserving user icon customizations.
+    static func mergeOverrides(
+        _ overrides: [String: CategoryIconOverride],
+        onto defaults: [CategoryMapping]
+    ) -> [CategoryMapping] {
+        defaults.map { mapping in
+            guard let override = overrides[mapping.id] else { return mapping }
+            var updated = mapping
+            updated.sfSymbol = override.sfSymbol
+            updated.emoji = override.emoji
+            return updated
+        }
+    }
+
+    private func loadMappings() {
+        let bundleMappings = loadBundleMappings()
+        defaultMappingsById = Dictionary(
+            uniqueKeysWithValues: bundleMappings.map {
+                ($0.id, CategoryIconOverride(sfSymbol: $0.sfSymbol, emoji: $0.emoji))
+            }
+        )
+
+        let (loadedOverrides, migratedFromLegacy) = loadUserOverrides(comparingAgainst: defaultMappingsById)
+        userOverrides = loadedOverrides
+        mappings = Self.mergeOverrides(userOverrides, onto: bundleMappings)
+        print("[CategorySymbolMapper] Loaded \(mappings.count) mappings with \(userOverrides.count) user overrides")
+
+        if migratedFromLegacy {
+            saveUserOverrides()
+        }
+    }
+
+    private func loadUserOverrides(
+        comparingAgainst defaults: [String: CategoryIconOverride]
+    ) -> ([String: CategoryIconOverride], Bool) {
         guard FileManager.default.fileExists(atPath: userOverridesURL.path),
-              let data = try? Data(contentsOf: userOverridesURL) else { return nil }
-        return try? JSONDecoder().decode([CategoryMapping].self, from: data)
+              let data = try? Data(contentsOf: userOverridesURL) else {
+            return ([:], false)
+        }
+
+        // Preferred compact diff format: [categoryId: { sfSymbol, emoji }]
+        if let diff = try? JSONDecoder().decode([String: CategoryIconOverride].self, from: data) {
+            return (diff, false)
+        }
+
+        // Legacy full-array format: extract only user icon diffs so bundle category IDs stay fresh.
+        if let legacyMappings = try? JSONDecoder().decode([CategoryMapping].self, from: data) {
+            var diff: [String: CategoryIconOverride] = [:]
+            for item in legacyMappings {
+                let candidate = CategoryIconOverride(sfSymbol: item.sfSymbol, emoji: item.emoji)
+                if let def = defaults[item.id], def != candidate {
+                    diff[item.id] = candidate
+                }
+            }
+            return (diff, true)
+        }
+
+        return ([:], false)
     }
 
     // MARK: - Saving
@@ -120,12 +178,17 @@ class CategorySymbolMapper: ObservableObject {
         let dirURL = userOverridesURL.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
 
+        if userOverrides.isEmpty {
+            try? FileManager.default.removeItem(at: userOverridesURL)
+            return
+        }
+
         do {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            let data = try encoder.encode(mappings)
-            try data.write(to: userOverridesURL)
-            print("[CategorySymbolMapper] Saved user overrides to \(userOverridesURL.path)")
+            let data = try encoder.encode(userOverrides)
+            try data.write(to: userOverridesURL, options: .atomic)
+            print("[CategorySymbolMapper] Saved \(userOverrides.count) user icon overrides to \(userOverridesURL.path)")
         } catch {
             print("[CategorySymbolMapper] Failed to save overrides: \(error)")
         }
@@ -133,19 +196,14 @@ class CategorySymbolMapper: ObservableObject {
 
     func resetToDefaults() {
         try? FileManager.default.removeItem(at: userOverridesURL)
-        mappings = []
-        foursquareIndex = [:]
-        googleIndex = [:]
-        yelpIndex = [:]
-        mapboxIndex = [:]
-        hereIndex = [:]
-        osmIndex = [:]
-        gaodeIndex = [:]
-        appleIndex = [:]
-
-        guard let url = Bundle.main.url(forResource: "symbol-map", withExtension: "json"),
-              let data = try? Data(contentsOf: url) else { return }
-        mappings = (try? JSONDecoder().decode([CategoryMapping].self, from: data)) ?? []
+        userOverrides = [:]
+        let bundleMappings = loadBundleMappings()
+        defaultMappingsById = Dictionary(
+            uniqueKeysWithValues: bundleMappings.map {
+                ($0.id, CategoryIconOverride(sfSymbol: $0.sfSymbol, emoji: $0.emoji))
+            }
+        )
+        mappings = bundleMappings
         buildIndexes()
     }
 
@@ -157,6 +215,12 @@ class CategorySymbolMapper: ObservableObject {
         if let em = emoji {
             mappings[idx].emoji = em
         }
+        let updated = CategoryIconOverride(sfSymbol: mappings[idx].sfSymbol, emoji: mappings[idx].emoji)
+        if defaultMappingsById[id] == updated {
+            userOverrides.removeValue(forKey: id)
+        } else {
+            userOverrides[id] = updated
+        }
         buildIndexes()
         saveUserOverrides()
     }
@@ -164,24 +228,26 @@ class CategorySymbolMapper: ObservableObject {
     // MARK: - Index Building
 
     private func buildIndexes() {
-        foursquareIndex = [:]
-        googleIndex = [:]
-        yelpIndex = [:]
-        mapboxIndex = [:]
-        hereIndex = [:]
-        osmIndex = [:]
-        gaodeIndex = [:]
-        appleIndex = [:]
+        indexLock.withLock {
+            foursquareIndex = [:]
+            googleIndex = [:]
+            yelpIndex = [:]
+            mapboxIndex = [:]
+            hereIndex = [:]
+            osmIndex = [:]
+            gaodeIndex = [:]
+            appleIndex = [:]
 
-        for (idx, entry) in mappings.enumerated() {
-            for id in entry.foursquare { foursquareIndex[id] = idx }
-            for id in entry.google { googleIndex[id] = idx }
-            for id in entry.yelp { yelpIndex[id] = idx }
-            for id in entry.mapbox { mapboxIndex[id] = idx }
-            for id in entry.here { hereIndex[id] = idx }
-            for id in entry.osm { osmIndex[id] = idx }
-            for id in entry.gaode { gaodeIndex[id] = idx }
-            for id in entry.apple { appleIndex[id] = idx }
+            for (idx, entry) in mappings.enumerated() {
+                for id in entry.foursquare { foursquareIndex[id] = idx }
+                for id in entry.google { googleIndex[id] = idx }
+                for id in entry.yelp { yelpIndex[id] = idx }
+                for id in entry.mapbox { mapboxIndex[id] = idx }
+                for id in entry.here { hereIndex[id] = idx }
+                for id in entry.osm { osmIndex[id] = idx }
+                for id in entry.gaode { gaodeIndex[id] = idx }
+                for id in entry.apple { appleIndex[id] = idx }
+            }
         }
     }
 
@@ -190,58 +256,62 @@ class CategorySymbolMapper: ObservableObject {
     func resolveIcon(provider: PlaceProvider, categoryIds: [String]) -> String? {
         guard !categoryIds.isEmpty else { return nil }
 
-        let index: [String: Int]
-        switch provider {
-        case .foursquare: index = foursquareIndex
-        case .google: index = googleIndex
-        case .yelp: index = yelpIndex
-        case .mapbox: index = mapboxIndex
-        case .here: index = hereIndex
-        case .openStreetMap: index = osmIndex
-        case .gaode: index = gaodeIndex
-        case .apple: index = appleIndex
-        }
-
-        let effectiveIds: [String]
-        if provider == .foursquare {
-            effectiveIds = categoryIds.flatMap { id -> [String] in
-                var ids = [id]
-                if let numericId = foursquareHexToNumeric[id] {
-                    ids.append(numericId)
-                }
-                return ids
+        let (entry, _) = indexLock.withLock { () -> (CategoryMapping?, Bool) in
+            let index: [String: Int]
+            switch provider {
+            case .foursquare: index = foursquareIndex
+            case .google: index = googleIndex
+            case .yelp: index = yelpIndex
+            case .mapbox: index = mapboxIndex
+            case .here: index = hereIndex
+            case .openStreetMap: index = osmIndex
+            case .gaode: index = gaodeIndex
+            case .apple: index = appleIndex
             }
-        } else if provider == .apple {
-            effectiveIds = categoryIds.flatMap { id -> [String] in
-                var ids = [id]
-                var cleaned = id
-                if cleaned.hasPrefix("MKPOICategory") {
-                    cleaned = String(cleaned.dropFirst("MKPOICategory".count))
-                }
-                if let firstChar = cleaned.first {
-                    let normalized = firstChar.lowercased() + cleaned.dropFirst()
-                    if !ids.contains(normalized) {
-                        ids.append(normalized)
+
+            let effectiveIds: [String]
+            if provider == .foursquare {
+                effectiveIds = categoryIds.flatMap { id -> [String] in
+                    var ids = [id]
+                    if let numericId = foursquareHexToNumeric[id] {
+                        ids.append(numericId)
                     }
+                    return ids
                 }
-                return ids
+            } else if provider == .apple {
+                effectiveIds = categoryIds.flatMap { id -> [String] in
+                    var ids = [id]
+                    var cleaned = id
+                    if cleaned.hasPrefix("MKPOICategory") {
+                        cleaned = String(cleaned.dropFirst("MKPOICategory".count))
+                    }
+                    if let firstChar = cleaned.first {
+                        let normalized = firstChar.lowercased() + cleaned.dropFirst()
+                        if !ids.contains(normalized) {
+                            ids.append(normalized)
+                        }
+                    }
+                    return ids
+                }
+            } else {
+                effectiveIds = categoryIds
             }
-        } else {
-            effectiveIds = categoryIds
+
+            for catId in effectiveIds {
+                if let entryIdx = index[catId], entryIdx < mappings.count {
+                    return (mappings[entryIdx], true)
+                }
+            }
+            return (nil, false)
         }
 
-        for catId in effectiveIds {
-            if let entryIdx = index[catId], entryIdx < mappings.count {
-                let entry = mappings[entryIdx]
-                if UIImage(systemName: entry.sfSymbol) != nil {
-                    return entry.sfSymbol
-                }
-                if !entry.emoji.isEmpty {
-                    return entry.emoji
-                }
-            }
+        guard let entry else { return nil }
+        if UIImage(systemName: entry.sfSymbol) != nil {
+            return entry.sfSymbol
         }
-
+        if !entry.emoji.isEmpty {
+            return entry.emoji
+        }
         return nil
     }
 
