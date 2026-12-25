@@ -128,6 +128,10 @@ class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDele
     }
 
     func scheduleBackupTask() {
+        Self.scheduleBackupTask()
+    }
+
+    static func scheduleBackupTask() {
         guard SettingsManager.shared.iCloudBackupEnabled else { return }
         
         let request = BGProcessingTaskRequest(identifier: "com.DeltaCygniLabs.Life2Gpx.backup")
@@ -148,32 +152,45 @@ class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDele
         }
     }
 
+    private final class TaskCompletionGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var completed = false
+
+        func claim() -> Bool {
+            lock.withLock {
+                guard !completed else { return false }
+                completed = true
+                return true
+            }
+        }
+    }
+
     private func handleBackupTask(task: BGProcessingTask) {
-        let completionLock = NSLock()
-        var didComplete = false
-        let finishTask: (Bool) -> Void = { success in
-            completionLock.lock()
-            defer { completionLock.unlock() }
-            guard !didComplete else { return }
-            didComplete = true
+        let gate = TaskCompletionGate()
+        let finishTask: @Sendable (Bool) -> Void = { success in
+            guard gate.claim() else { return }
             task.setTaskCompleted(success: success)
         }
 
         guard iCloudBackupManager.shared.isBackupDue() else {
-            scheduleBackupTask()
+            Self.scheduleBackupTask()
             finishTask(true)
             return
         }
         
         let operation = Task.detached(priority: .utility) {
             let succeeded = await iCloudBackupManager.shared.runBackup()
-            self.scheduleBackupTask()
+            await MainActor.run {
+                AppDelegate.scheduleBackupTask()
+            }
             finishTask(succeeded)
         }
         
         task.expirationHandler = {
             operation.cancel()
-            self.scheduleBackupTask()
+            DispatchQueue.main.async {
+                AppDelegate.scheduleBackupTask()
+            }
             finishTask(false)
         }
     }

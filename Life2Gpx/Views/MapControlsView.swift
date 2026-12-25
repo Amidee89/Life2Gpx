@@ -49,7 +49,7 @@ struct MapControlsView: View {
                         .padding(.leading, 16)
                         .padding(.bottom, 16)
                         Spacer()
-                        if !calendar.isDate(selectedDate, inSameDayAs: Date()) {
+                        if !Calendar.autoupdatingCurrent.isDate(selectedDate, inSameDayAs: Date()) {
                             Button(action: onSelectToday) {
                                 Image(systemName: "forward")
                                     .frame(width: 20, height: 20)
@@ -66,6 +66,7 @@ struct MapControlsView: View {
                     }
                 }
             }
+            .padding(.top, dynamicTopPadding)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }

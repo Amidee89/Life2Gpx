@@ -720,15 +720,16 @@ class GPXUtils {
             let seg2 = GPXTrackSegment()
             
             for point in segment.points {
+                guard let copiedPoint = deepCopyPoint(point) as? GPXTrackPoint else { continue }
                 if let ptTime = point.time {
                     if ptTime <= splitTime {
-                        seg1.add(trackpoint: deepCopyPoint(point) as! GPXTrackPoint)
+                        seg1.add(trackpoint: copiedPoint)
                     } else {
-                        seg2.add(trackpoint: deepCopyPoint(point) as! GPXTrackPoint)
+                        seg2.add(trackpoint: copiedPoint)
                     }
                 } else {
                     // Without time, default to appending to seg1
-                    seg1.add(trackpoint: deepCopyPoint(point) as! GPXTrackPoint)
+                    seg1.add(trackpoint: copiedPoint)
                 }
             }
             

@@ -1,7 +1,7 @@
 import Foundation
 import UIKit
 
-class iCloudBackupManager: ObservableObject {
+final class iCloudBackupManager: ObservableObject, @unchecked Sendable {
     static let shared = iCloudBackupManager()
     
     @Published var isBackupRunning: Bool = false
@@ -21,12 +21,28 @@ class iCloudBackupManager: ObservableObject {
     
     private init() {}
     
+    private func tryBeginBackup() -> Bool {
+        runStateLock.withLock {
+            if isBackupInProgress {
+                return false
+            }
+            isBackupInProgress = true
+            return true
+        }
+    }
+
+    private func endBackup() {
+        runStateLock.withLock {
+            isBackupInProgress = false
+        }
+    }
+
+    private func isCurrentlyRunning() -> Bool {
+        runStateLock.withLock { isBackupInProgress }
+    }
+
     func checkAndRunBackupIfNeeded() {
-        guard isBackupDue() else { return }
-        runStateLock.lock()
-        let alreadyRunning = isBackupInProgress
-        runStateLock.unlock()
-        guard !alreadyRunning else { return }
+        guard isBackupDue(), !isCurrentlyRunning() else { return }
         
         Task.detached(priority: .utility) {
             _ = await self.runBackup()
@@ -116,19 +132,13 @@ class iCloudBackupManager: ObservableObject {
     /// Runs the backup process. Returns true if the backup completed without errors or cancellation.
     @discardableResult
     func runBackup() async -> Bool {
-        runStateLock.lock()
-        if isBackupInProgress {
-            runStateLock.unlock()
+        guard tryBeginBackup() else {
             LogManager.shared.logData(context: "iCloudBackup", content: "Backup already in progress; skipping duplicate invocation.", verbosity: 3)
             return false
         }
-        isBackupInProgress = true
-        runStateLock.unlock()
 
         defer {
-            runStateLock.lock()
-            isBackupInProgress = false
-            runStateLock.unlock()
+            endBackup()
         }
 
         await MainActor.run {
