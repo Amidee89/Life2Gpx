@@ -1,6 +1,99 @@
 import SwiftUI
+import CoreLocation
 
 private let importBatchSize = 50
+
+struct ImportFileError: Identifiable {
+    let id = UUID()
+    let filename: String
+    let error: String
+}
+
+private final class ImportCancelFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+
+    func cancel() {
+        lock.withLock { cancelled = true }
+    }
+
+    var isCancelled: Bool {
+        lock.withLock { cancelled }
+    }
+}
+
+/// O(1) lookup index for duplicate detection during bulk place imports.
+private struct ImportPlaceIndex {
+    private var byId: [String: Place] = [:]
+    private var byPreviousId: [String: String] = [:] // previousId -> canonical placeId
+    private var byNormalizedName: [String: [String]] = [:] // normalizedName -> [canonical placeId]
+
+    init(places: [Place]) {
+        for place in places {
+            insert(place)
+        }
+    }
+
+    mutating func insert(_ place: Place) {
+        byId[place.placeId] = place
+        for prev in place.previousIds ?? [] {
+            if let prev, !prev.isEmpty {
+                byPreviousId[prev] = place.placeId
+            }
+        }
+        let normName = place.name.trim().lowercased()
+        if !normName.isEmpty {
+            var ids = byNormalizedName[normName] ?? []
+            if !ids.contains(place.placeId) {
+                ids.append(place.placeId)
+                byNormalizedName[normName] = ids
+            }
+        }
+    }
+
+    mutating func update(original: Place, edited: Place) {
+        if original.placeId != edited.placeId {
+            byId.removeValue(forKey: original.placeId)
+        }
+        insert(edited)
+    }
+
+    enum DuplicateMatch {
+        case byId(Place)
+        case byNameAndLocation(Place)
+        case sameNameDifferentLocation
+        case none
+    }
+
+    func findDuplicate(for place: Place, distanceThreshold: Double) -> DuplicateMatch {
+        if !place.placeId.isEmpty {
+            if let exact = byId[place.placeId] {
+                return .byId(exact)
+            }
+            if let canonicalId = byPreviousId[place.placeId], let existing = byId[canonicalId] {
+                return .byId(existing)
+            }
+        }
+
+        let normName = place.name.trim().lowercased()
+        guard !normName.isEmpty, let candidateIds = byNormalizedName[normName], !candidateIds.isEmpty else {
+            return .none
+        }
+
+        var sawSameNameFarther = false
+        for candidateId in candidateIds {
+            guard let existingPlace = byId[candidateId] else { continue }
+            let distance = place.centerCoordinate.distance(to: existingPlace.centerCoordinate)
+            if distance <= distanceThreshold {
+                return .byNameAndLocation(existingPlace)
+            } else {
+                sawSameNameFarther = true
+            }
+        }
+
+        return sawSameNameFarther ? .sameNameDifferentLocation : .none
+    }
+}
 
 struct ImportPlacesView: View {
     @State private var arcBackupCount: Int = 0
@@ -11,11 +104,10 @@ struct ImportPlacesView: View {
     @State private var addIdToExisting = true
     @State private var radiusHandling = RadiusHandlingOption.smaller
     @State private var overwriteExistingMetadata = false
-    @State private var isImporting = false
     @State private var duplicateDistanceThreshold: Double = 20
     @State private var mergeMetadata = true
     
-    enum RadiusHandlingOption: String, CaseIterable {
+    enum RadiusHandlingOption: String, CaseIterable, Sendable {
         case smaller = "Keep Smaller"
         case bigger = "Keep Bigger"
         case original = "Keep Original"
@@ -62,7 +154,7 @@ struct ImportPlacesView: View {
                         
                         NavigationLink {
                             ImportProgressView(importType: .arcBackup,
-                                            importOptions: createImportOptions())
+                                               importOptions: createImportOptions())
                         } label: {
                             Text("Import Arc Backups")
                         }
@@ -82,7 +174,7 @@ struct ImportPlacesView: View {
                         
                         NavigationLink {
                             ImportProgressView(importType: .life2Gpx,
-                                            importOptions: createImportOptions())
+                                               importOptions: createImportOptions())
                         } label: {
                             Text("Import Life2Gpx Files")
                         }
@@ -114,6 +206,7 @@ struct ImportPlacesView: View {
                             Text("Duplicate Distance")
                             Spacer()
                             TextField("meters", value: $duplicateDistanceThreshold, format: .number)
+                                .keyboardType(.decimalPad)
                                 .multilineTextAlignment(.trailing)
                                 .frame(width: 60)
                             Text("meters")
@@ -128,18 +221,26 @@ struct ImportPlacesView: View {
             }
         }
         .navigationTitle("Import Places")
-        .task {
-            await scanForImportFiles()
+        .onAppear {
+            Task {
+                await scanForImportFiles()
+            }
         }
     }
     
+    private var clampedDistanceThreshold: Double {
+        max(0, duplicateDistanceThreshold)
+    }
+
     private var importOptionsFooter: String {
-        var text = "Duplicates are places that either have the same ID or the same name within \(Int(duplicateDistanceThreshold)) meters"
-            text += "\n\nMerge metadata will keep metadata that a duplicate has that the other has not"
+        var text = "Duplicates are places that either have the same ID or the same name within \(Int(clampedDistanceThreshold)) meters"
+        text += "\n\nMerge metadata will keep metadata that a duplicate has that the other has not"
         return text
     }
     
     private func scanForImportFiles() async {
+        isLoading = true
+        errorMessage = nil
         do {
             #if DEBUG
             if ProcessInfo.processInfo.environment["XCODE_RUNNING_FOR_PREVIEWS"] == "1" {
@@ -150,8 +251,14 @@ struct ImportPlacesView: View {
             }
             #endif
             
-            arcBackupCount = try await checkForArcPlaceBackups()
-            life2GpxFileCount = try await checkForLife2GpxJson()
+            let (arcCount, l2gCounts) = try await Task.detached(priority: .userInitiated) {
+                let arc = try Self.checkForArcPlaceBackups()
+                let l2g = try Self.checkForLife2GpxJson()
+                return (arc, l2g)
+            }.value
+            
+            arcBackupCount = arcCount
+            life2GpxFileCount = l2gCounts
             isLoading = false
         } catch {
             errorMessage = error.localizedDescription
@@ -159,7 +266,7 @@ struct ImportPlacesView: View {
         }
     }
     
-    private func checkForArcPlaceBackups() async throws -> Int {
+    nonisolated private static func checkForArcPlaceBackups() throws -> Int {
         let fileManager = FileManager.default
         let documentsUrl = fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let arcFolderUrl = documentsUrl.appendingPathComponent("Import/Arc/Place")
@@ -171,13 +278,13 @@ struct ImportPlacesView: View {
         }
         
         let enumerator = fileManager.enumerator(at: arcFolderUrl,
-                                               includingPropertiesForKeys: [.isRegularFileKey],
-                                               options: [.skipsHiddenFiles])
+                                                includingPropertiesForKeys: [.isRegularFileKey],
+                                                options: [.skipsHiddenFiles])
         
         var count = 0
         while let fileURL = enumerator?.nextObject() as? URL {
             let fileAttributes = try fileURL.resourceValues(forKeys: [.isRegularFileKey])
-            if fileAttributes.isRegularFile == true && fileURL.pathExtension == "json" {
+            if fileAttributes.isRegularFile == true && fileURL.pathExtension.lowercased() == "json" {
                 count += 1
             }
         }
@@ -185,7 +292,7 @@ struct ImportPlacesView: View {
         return count
     }
     
-    private func checkForLife2GpxJson() async throws -> (files: Int, places: Int) {
+    nonisolated private static func checkForLife2GpxJson() throws -> (files: Int, places: Int) {
         let fileManager = FileManager.default
         let documentsUrl = fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let importFolderUrl = documentsUrl.appendingPathComponent("Import")
@@ -197,10 +304,10 @@ struct ImportPlacesView: View {
         }
         
         let fileUrls = try fileManager.contentsOfDirectory(at: importFolderUrl,
-                                                         includingPropertiesForKeys: nil,
-                                                         options: [.skipsHiddenFiles])
+                                                           includingPropertiesForKeys: nil,
+                                                           options: [.skipsHiddenFiles])
         
-        let jsonFiles = fileUrls.filter { $0.pathExtension == "json" }
+        let jsonFiles = fileUrls.filter { $0.pathExtension.lowercased() == "json" }
         var totalPlaces = 0
         
         for fileUrl in jsonFiles {
@@ -223,7 +330,7 @@ struct ImportPlacesView: View {
             radiusHandling: radiusHandling,
             overwriteExistingMetadata: overwriteExistingMetadata,
             mergeMetadata: mergeMetadata,
-            duplicateDistanceThreshold: duplicateDistanceThreshold
+            duplicateDistanceThreshold: clampedDistanceThreshold
         )
     }
 }
@@ -237,25 +344,25 @@ struct ImportPlacesView: View {
 #Preview("With Files") {
     NavigationView {
         ImportPlacesView(arcBackupCount: 3,
-                        life2GpxFileCount: (files: 2, places: 15),
-                        isLoading: false)
+                         life2GpxFileCount: (files: 2, places: 15),
+                         isLoading: false)
     }
 }
 
 #Preview("Loading") {
     NavigationView {
         ImportPlacesView(arcBackupCount: 0,
-                        life2GpxFileCount: (0, 0),
-                        isLoading: true)
+                         life2GpxFileCount: (0, 0),
+                         isLoading: true)
     }
 }
 
 #Preview("Error") {
     NavigationView {
         ImportPlacesView(arcBackupCount: 0,
-                        life2GpxFileCount: (0, 0),
-                        isLoading: false,
-                        errorMessage: "Failed to scan import directory")
+                         life2GpxFileCount: (0, 0),
+                         isLoading: false,
+                         errorMessage: "Failed to scan import directory")
     }
 }
 
@@ -271,12 +378,12 @@ extension ImportPlacesView {
     }
 }
 
-enum ImportType {
+enum ImportType: Sendable {
     case arcBackup
     case life2Gpx
 }
 
-struct ImportOptions {
+struct ImportOptions: Sendable {
     let ignoreDuplicates: Bool
     let addIdToExisting: Bool
     let radiusHandling: ImportPlacesView.RadiusHandlingOption
@@ -295,11 +402,13 @@ struct ImportProgressView: View {
     @State private var sameNameDifferentLocationCount: Int = 0
     @State private var mergedCount: Int = 0
     @State private var isComplete: Bool = false
+    @State private var wasCanceled: Bool = false
+    @State private var fatalErrorMessage: String?
     @Environment(\.dismiss) private var dismiss
     @State private var duplicateIdCount: Int = 0
     @State private var duplicateNameLocationCount: Int = 0
-    @State private var shouldCancel = false
-    @State private var importErrors: [(filename: String, error: String)] = []
+    @State private var cancelFlag = ImportCancelFlag()
+    @State private var importErrors: [ImportFileError] = []
     @State private var timingReport: [TimerEntry] = []
     @State private var importStartTime: Date?
     @State private var importEndTime: Date?
@@ -320,7 +429,7 @@ struct ImportProgressView: View {
                         .animation(.default, value: progressValue)
                     
                     Button("Cancel", role: .destructive) {
-                        shouldCancel = true
+                        cancelFlag.cancel()
                         progress = "Canceling..."
                     }
                     .frame(maxWidth: .infinity, alignment: .center)
@@ -328,17 +437,31 @@ struct ImportProgressView: View {
                 }
             } else {
                 Section {
-                    Text("Import Complete")
-                        .font(.headline)
+                    if let fatalErrorMessage {
+                        Text("Import Failed")
+                            .font(.headline)
+                            .foregroundStyle(.red)
+                        Text(fatalErrorMessage)
+                            .font(.subheadline)
+                            .foregroundStyle(.red)
+                            .textSelection(.enabled)
+                    } else {
+                        Text(wasCanceled ? "Import Canceled" : "Import Complete")
+                            .font(.headline)
+                    }
                     
+                    let thresholdMeters = Int(importOptions.duplicateDistanceThreshold)
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Places added: \(addedCount)")
+                        if mergedCount > 0 {
+                            Text("Places updated/merged: \(mergedCount)")
+                        }
                         
                         if duplicateCount > 0 {
                             Text(importOptions.ignoreDuplicates ? "Duplicates skipped: \(duplicateCount)" : "Duplicates managed: \(duplicateCount)")
                             Group {
                                 Text("• Same ID: \(duplicateIdCount)")
-                                Text("• Same name within 20m: \(duplicateNameLocationCount)")
+                                Text("• Same name within \(thresholdMeters)m: \(duplicateNameLocationCount)")
                             }
                             .padding(.leading)
                             .font(.subheadline)
@@ -346,7 +469,7 @@ struct ImportProgressView: View {
                         }
                         
                         if sameNameDifferentLocationCount > 0 {
-                            Text("Same name, different location (>20m): \(sameNameDifferentLocationCount)")
+                            Text("Same name, different location (>\(thresholdMeters)m): \(sameNameDifferentLocationCount)")
                                 .foregroundStyle(.secondary)
                         }
                     }
@@ -361,8 +484,8 @@ struct ImportProgressView: View {
             }
             
             if !importErrors.isEmpty {
-                Section("Import Errors") {
-                    ForEach(importErrors, id: \.filename) { error in
+                Section("Import Errors (\(importErrors.count))") {
+                    ForEach(importErrors) { error in
                         VStack(alignment: .leading, spacing: 8) {
                             Text(error.filename)
                                 .font(.system(.body, design: .monospaced))
@@ -384,156 +507,192 @@ struct ImportProgressView: View {
         .interactiveDismissDisabled()
         .navigationBarBackButtonHidden(!isComplete)
         .task {
-            await importPlaces()
+            await runImport()
         }
     }
-    
-    private func importPlaces() async {
-        importStartTime = Date()
+
+    private struct ImportCounters: Sendable {
+        var added = 0
+        var duplicates = 0
+        var duplicateIds = 0
+        var duplicateNameLoc = 0
+        var sameNameDiffLoc = 0
+        var merged = 0
+        var hasPendingBatchChanges = false
+    }
+
+    private func runImport() async {
+        let start = Date()
+        importStartTime = start
         let timer = PerformanceTimer()
-        
-        do {
-            // Check for cancellation
-            guard !shouldCancel else {
-                await MainActor.run {
-                    progress = "Import canceled"
-                    isComplete = true
+        let options = importOptions
+        let type = importType
+        let flag = cancelFlag
+
+        let publishProgress: @Sendable (String, Double, ImportCounters) -> Void = { status, value, counters in
+            Task { @MainActor in
+                self.progress = status
+                self.progressValue = value
+                self.addedCount = counters.added
+                self.duplicateCount = counters.duplicates
+                self.duplicateIdCount = counters.duplicateIds
+                self.duplicateNameLocationCount = counters.duplicateNameLoc
+                self.sameNameDifferentLocationCount = counters.sameNameDiffLoc
+                self.mergedCount = counters.merged
+            }
+        }
+
+        let appendError: @Sendable (String, String) -> Void = { filename, message in
+            Task { @MainActor in
+                self.importErrors.append(ImportFileError(filename: filename, error: message))
+            }
+        }
+
+        let result: Result<(ImportCounters, Bool), Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                if flag.isCancelled {
+                    return .success((ImportCounters(), true))
                 }
-                return
-            }
-            
-            await MainActor.run {
-                progress = "Loading places..."
-                progressValue = 0.05
-            }
-            PlaceManager.shared.reloadPlaces()
-            
-            // First, backup the existing places file
-            let backupStart = Date()
-            let fileManager = FileManager.default
-            let documentsUrl = fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            let placesUrl = documentsUrl.appendingPathComponent("Places/places.json")
-            
-            if fileManager.fileExists(atPath: placesUrl.path) {
-                await MainActor.run {
-                    progress = "Creating backup..."
-                    progressValue = 0.1
+
+                var counters = ImportCounters()
+                publishProgress("Loading places...", 0.05, counters)
+                PlaceManager.shared.reloadPlaces()
+                var placeIndex = ImportPlaceIndex(places: PlaceManager.shared.getAllPlaces())
+
+                let backupStart = Date()
+                let fileManager = FileManager.default
+                let documentsUrl = fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                let placesUrl = documentsUrl.appendingPathComponent("Places/places.json")
+
+                if fileManager.fileExists(atPath: placesUrl.path) {
+                    publishProgress("Creating backup...", 0.1, counters)
+                    LocalBackupManager.shared.backupFileBeforeEdit(
+                        originalFileURL: placesUrl,
+                        date: Date(),
+                        backupType: "Places"
+                    )
                 }
-                LocalBackupManager.shared.backupFileBeforeEdit(originalFileURL: placesUrl, date: Date(), backupType: "Places")
-            }
-            timer.addTime("Backup", Date().timeIntervalSince(backupStart))
-            
-            switch importType {
-            case .arcBackup:
-                try await importArcPlaces(timer: timer)
-                if !shouldCancel {
-                    let cleanupStart = Date()
-                    await MainActor.run {
-                        progress = "Cleaning up..."
+                timer.addTime("Backup", Date().timeIntervalSince(backupStart))
+
+                let dateFormatter = DateFormatter()
+                dateFormatter.locale = Locale(identifier: "en_US_POSIX")
+                dateFormatter.dateFormat = "yy-MM-dd_HH-mm-ss"
+                let timestamp = dateFormatter.string(from: Date())
+
+                let filesToMove: [URL]
+                switch type {
+                case .arcBackup:
+                    filesToMove = try Self.importArcPlaces(
+                        options: options,
+                        placeIndex: &placeIndex,
+                        counters: &counters,
+                        cancelFlag: flag,
+                        timer: timer,
+                        onProgress: publishProgress,
+                        onError: appendError
+                    )
+                case .life2Gpx:
+                    filesToMove = try Self.importLife2GpxPlaces(
+                        options: options,
+                        placeIndex: &placeIndex,
+                        counters: &counters,
+                        cancelFlag: flag,
+                        timer: timer,
+                        onProgress: publishProgress,
+                        onError: appendError
+                    )
+                }
+
+                // Always finalize pending batch edits/additions BEFORE moving files to Import/Done
+                // (even when canceled midway, so already-processed files are safely saved).
+                if counters.hasPendingBatchChanges {
+                    publishProgress("Saving places...", 0.92, counters)
+                    let startFinalize = Date()
+                    try PlaceManager.shared.finalizeBatchOperations()
+                    timer.addTime("Finalize Batch", Date().timeIntervalSince(startFinalize))
+                    counters.hasPendingBatchChanges = false
+                }
+
+                // Only move files whose places have been durably committed to places.json.
+                if !filesToMove.isEmpty {
+                    publishProgress("Moving imported files...", 0.96, counters)
+                    let startMove = Date()
+                    for fileUrl in filesToMove {
+                        do {
+                            try FileManagerUtil.shared.moveFileToImportDone(fileUrl, sessionTimestamp: timestamp)
+                        } catch {
+                            appendError(fileUrl.lastPathComponent, "Imported, but failed to move file: \(error.localizedDescription)")
+                        }
                     }
-                    try FileManagerUtil.shared.cleanupEmptyFolders(in: "Import/Arc/Place")
+                    timer.addTime("Move Files", Date().timeIntervalSince(startMove))
+                }
+
+                if type == .arcBackup && !flag.isCancelled {
+                    let cleanupStart = Date()
+                    publishProgress("Cleaning up...", 0.98, counters)
+                    try? FileManagerUtil.shared.cleanupEmptyFolders(in: "Import/Arc/Place")
                     timer.addTime("Cleanup", Date().timeIntervalSince(cleanupStart))
                 }
-            case .life2Gpx:
-                try await importLife2GpxPlaces(timer: timer)
+
+                return .success((counters, flag.isCancelled))
+            } catch {
+                // Best-effort flush if partial batch work happened before the fatal error.
+                try? PlaceManager.shared.finalizeBatchOperations()
+                return .failure(error)
             }
-            
-            await MainActor.run {
-                progressValue = 1.0
-                isComplete = true
-                timingReport = timer.entries
-                importEndTime = Date()
-            }
-            
-        } catch {
-            await MainActor.run {
-                progress = "Import failed: \(error.localizedDescription)"
-                importEndTime = Date()
-            }
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
+        }.value
+
+        switch result {
+        case .success(let (counters, canceled)):
+            addedCount = counters.added
+            duplicateCount = counters.duplicates
+            duplicateIdCount = counters.duplicateIds
+            duplicateNameLocationCount = counters.duplicateNameLoc
+            sameNameDifferentLocationCount = counters.sameNameDiffLoc
+            mergedCount = counters.merged
+            wasCanceled = canceled
+            progress = canceled
+                ? "Import canceled (\(counters.added) added)"
+                : "Completed: Imported \(counters.added) places, found \(counters.duplicates) duplicates"
+            progressValue = 1.0
+            timingReport = timer.entries
+            importEndTime = Date()
+            isComplete = true
+
+        case .failure(let error):
+            fatalErrorMessage = error.localizedDescription
+            progress = "Import failed: \(error.localizedDescription)"
+            timingReport = timer.entries
+            importEndTime = Date()
+            isComplete = true
         }
     }
-    
-    private func checkForDuplicates(_ place: Place) async throws -> Place? {
-        let existingPlaces = PlaceManager.shared.getAllPlaces()
-        
-        for existingPlace in existingPlaces {
-            if !place.placeId.isEmpty && place.placeId == existingPlace.placeId {
-                duplicateIdCount += 1
-                print("Found places with same ID:")
-                print("  Place 1: \(place.name) - \(place.placeId)")
-                return existingPlace
-            }
-            
-            let normalizedNewName = place.name.trim().lowercased()
-            let normalizedExistingName = existingPlace.name.trim().lowercased()
-            
-            if normalizedNewName == normalizedExistingName {
-                let distance = place.centerCoordinate.distance(to: existingPlace.centerCoordinate)
-                if distance <= importOptions.duplicateDistanceThreshold {
-                    duplicateNameLocationCount += 1
-                    print("Found places with same name within \(Int(importOptions.duplicateDistanceThreshold))m:")
-                    print("  Place 1: \(place.name) - \(place.placeId)")
-                    print("  Place 2: \(existingPlace.name) - \(existingPlace.placeId)")
-                    print("  Distance: \(Int(distance))m")
-                    return existingPlace
-                } else {
-                    sameNameDifferentLocationCount += 1
-                    print("Found places with same name '\(place.name)' but \(Int(distance))m apart:")
-                    print("  Place 1: lat: \(place.center.latitude), lon: \(place.center.longitude)")
-                    print("  Place 2: lat: \(existingPlace.center.latitude), lon: \(existingPlace.center.longitude)")
-                }
-            }
-        }
-        
-        return nil
-    }
-    
-    private func handleDuplicate(place: Place, duplicate: Place, timer: PerformanceTimer) throws -> Bool {
-        let startHandleDuplicate = Date()
-        var updatedPlace = duplicate
+
+    /// Merges an imported duplicate into an existing place while preserving the existing primary `placeId`,
+    /// `perimeterPolygonPoints`, `isActive`, and all provider IDs / category IDs.
+    nonisolated static func mergedPlace(
+        existing duplicate: Place,
+        imported place: Place,
+        options: ImportOptions
+    ) -> (place: Place, changed: Bool) {
+        var editable = Place.EditableCopy(from: duplicate)
         var needsUpdate = false
-        
-        if importOptions.addIdToExisting && !place.placeId.isEmpty &&
-           duplicate.placeId != place.placeId && 
-           !(duplicate.previousIds?.contains(where: { $0 == place.placeId }) ?? false) {
-            var previousIds = duplicate.previousIds ?? []
-            previousIds.append(duplicate.placeId)
-            updatedPlace = Place(
-                placeId: place.placeId,
-                name: duplicate.name,
-                center: duplicate.center,
-                radius: duplicate.radius,
-                streetAddress: duplicate.streetAddress,
-                secondsFromGMT: duplicate.secondsFromGMT,
-                facebookPlaceId: duplicate.facebookPlaceId,
-                mapboxPlaceId: duplicate.mapboxPlaceId,
-                mapboxCategoryId: duplicate.mapboxCategoryId,
-                foursquareVenueId: duplicate.foursquareVenueId,
-                foursquareCategoryId: duplicate.foursquareCategoryId,
-                googlePlacesId: duplicate.googlePlacesId,
-                googlePlacesCategoryId: duplicate.googlePlacesCategoryId,
-                yelpId: duplicate.yelpId,
-                yelpCategoryId: duplicate.yelpCategoryId,
-                applePlaceId: duplicate.applePlaceId,
-                appleCategoryId: duplicate.appleCategoryId,
-                osmNodeId: duplicate.osmNodeId,
-                osmCategoryId: duplicate.osmCategoryId,
-                herePlaceId: duplicate.herePlaceId,
-                hereCategoryId: duplicate.hereCategoryId,
-                gaodePlaceId: duplicate.gaodePlaceId,
-                gaodeCategoryId: duplicate.gaodeCategoryId,
-                previousIds: previousIds,
-                lastVisited: duplicate.lastVisited,
-                isFavorite: duplicate.isFavorite,
-                customIcon: duplicate.customIcon,
-                elevation: duplicate.elevation
-            )
-            needsUpdate = true
+
+        // Keep existing primary placeId intact; record imported placeId in previousIds so GPX lookups find both.
+        if options.addIdToExisting,
+           !place.placeId.isEmpty,
+           duplicate.placeId != place.placeId {
+            let existingPrev = Set((editable.previousIds ?? []).compactMap { $0 })
+            if !existingPrev.contains(place.placeId) {
+                var prev = editable.previousIds ?? []
+                prev.append(place.placeId)
+                editable.previousIds = prev
+                needsUpdate = true
+            }
         }
-        
+
         let newRadius: Double
-        switch importOptions.radiusHandling {
+        switch options.radiusHandling {
         case .smaller:
             newRadius = min(place.radius, duplicate.radius)
         case .bigger:
@@ -543,470 +702,302 @@ struct ImportProgressView: View {
         case .original:
             newRadius = duplicate.radius
         }
-        
-        if newRadius != updatedPlace.radius {
-            updatedPlace = Place(
-                placeId: updatedPlace.placeId,
-                name: updatedPlace.name,
-                center: updatedPlace.center,
-                radius: newRadius,
-                streetAddress: updatedPlace.streetAddress,
-                secondsFromGMT: updatedPlace.secondsFromGMT,
-                lastSaved: nil,
-                facebookPlaceId: updatedPlace.facebookPlaceId,
-                mapboxPlaceId: updatedPlace.mapboxPlaceId,
-                mapboxCategoryId: updatedPlace.mapboxCategoryId,
-                foursquareVenueId: updatedPlace.foursquareVenueId,
-                foursquareCategoryId: updatedPlace.foursquareCategoryId,
-                googlePlacesId: updatedPlace.googlePlacesId,
-                googlePlacesCategoryId: updatedPlace.googlePlacesCategoryId,
-                yelpId: updatedPlace.yelpId,
-                yelpCategoryId: updatedPlace.yelpCategoryId,
-                applePlaceId: updatedPlace.applePlaceId,
-                appleCategoryId: updatedPlace.appleCategoryId,
-                osmNodeId: updatedPlace.osmNodeId,
-                osmCategoryId: updatedPlace.osmCategoryId,
-                herePlaceId: updatedPlace.herePlaceId,
-                hereCategoryId: updatedPlace.hereCategoryId,
-                gaodePlaceId: updatedPlace.gaodePlaceId,
-                gaodeCategoryId: updatedPlace.gaodeCategoryId,
-                previousIds: updatedPlace.previousIds,
-                lastVisited: updatedPlace.lastVisited,
-                isFavorite: updatedPlace.isFavorite,
-                customIcon: updatedPlace.customIcon,
-                elevation: updatedPlace.elevation
-            )
+
+        if newRadius != editable.radius {
+            editable.radius = newRadius
+            editable.lastSaved = nil
             needsUpdate = true
         }
-        
-        if importOptions.overwriteExistingMetadata {
-            updatedPlace = Place(
-                placeId: updatedPlace.placeId,
-                name: updatedPlace.name,
-                center: updatedPlace.center,
-                radius: updatedPlace.radius,
-                streetAddress: place.streetAddress,
-                secondsFromGMT: place.secondsFromGMT,
-                facebookPlaceId: place.facebookPlaceId,
-                mapboxPlaceId: place.mapboxPlaceId,
-                mapboxCategoryId: place.mapboxCategoryId,
-                foursquareVenueId: place.foursquareVenueId,
-                foursquareCategoryId: place.foursquareCategoryId,
-                googlePlacesId: place.googlePlacesId,
-                googlePlacesCategoryId: place.googlePlacesCategoryId,
-                yelpId: place.yelpId,
-                yelpCategoryId: place.yelpCategoryId,
-                applePlaceId: place.applePlaceId,
-                appleCategoryId: place.appleCategoryId,
-                osmNodeId: place.osmNodeId,
-                osmCategoryId: place.osmCategoryId,
-                herePlaceId: place.herePlaceId,
-                hereCategoryId: place.hereCategoryId,
-                gaodePlaceId: place.gaodePlaceId,
-                gaodeCategoryId: place.gaodeCategoryId,
-                previousIds: updatedPlace.previousIds,
-                lastVisited: place.lastVisited,
-                isFavorite: place.isFavorite,
-                customIcon: place.customIcon,
-                elevation: place.elevation
-            )
+
+        if options.overwriteExistingMetadata {
+            editable.streetAddress = place.streetAddress
+            editable.secondsFromGMT = place.secondsFromGMT
+            editable.facebookPlaceId = place.facebookPlaceId
+            editable.mapboxPlaceId = place.mapboxPlaceId
+            editable.mapboxCategoryId = place.mapboxCategoryId
+            editable.foursquareVenueId = place.foursquareVenueId
+            editable.foursquareCategoryId = place.foursquareCategoryId
+            editable.googlePlacesId = place.googlePlacesId
+            editable.googlePlacesCategoryId = place.googlePlacesCategoryId
+            editable.yelpId = place.yelpId
+            editable.yelpCategoryId = place.yelpCategoryId
+            editable.applePlaceId = place.applePlaceId
+            editable.appleCategoryId = place.appleCategoryId
+            editable.osmNodeId = place.osmNodeId
+            editable.osmCategoryId = place.osmCategoryId
+            editable.herePlaceId = place.herePlaceId
+            editable.hereCategoryId = place.hereCategoryId
+            editable.gaodePlaceId = place.gaodePlaceId
+            editable.gaodeCategoryId = place.gaodeCategoryId
+            editable.lastVisited = place.lastVisited
+            editable.isFavorite = place.isFavorite
+            editable.customIcon = place.customIcon
+            editable.elevation = place.elevation
+            if let importedPolygon = place.perimeterPolygonPoints, !importedPolygon.isEmpty {
+                editable.perimeterPolygonPoints = importedPolygon
+            }
+            if let importedActive = place.isActive {
+                editable.isActive = importedActive
+            }
             needsUpdate = true
-        } else if importOptions.mergeMetadata {
-            let mergedStreetAddress = updatedPlace.streetAddress ?? place.streetAddress
-            let mergedSecondsFromGMT = updatedPlace.secondsFromGMT ?? place.secondsFromGMT
-            let mergedFacebookId = updatedPlace.facebookPlaceId ?? place.facebookPlaceId
-            let mergedMapboxId = updatedPlace.mapboxPlaceId ?? place.mapboxPlaceId
-            let mergedMapboxCatId = updatedPlace.mapboxCategoryId ?? place.mapboxCategoryId
-            let mergedFoursquareId = updatedPlace.foursquareVenueId ?? place.foursquareVenueId
-            let mergedFoursquareCatId = updatedPlace.foursquareCategoryId ?? place.foursquareCategoryId
-            let mergedGoogleId = updatedPlace.googlePlacesId ?? place.googlePlacesId
-            let mergedGoogleCatId = updatedPlace.googlePlacesCategoryId ?? place.googlePlacesCategoryId
-            let mergedYelpId = updatedPlace.yelpId ?? place.yelpId
-            let mergedYelpCatId = updatedPlace.yelpCategoryId ?? place.yelpCategoryId
-            let mergedAppleId = updatedPlace.applePlaceId ?? place.applePlaceId
-            let mergedAppleCatId = updatedPlace.appleCategoryId ?? place.appleCategoryId
-            let mergedOsmId = updatedPlace.osmNodeId ?? place.osmNodeId
-            let mergedOsmCatId = updatedPlace.osmCategoryId ?? place.osmCategoryId
-            let mergedHereId = updatedPlace.herePlaceId ?? place.herePlaceId
-            let mergedHereCatId = updatedPlace.hereCategoryId ?? place.hereCategoryId
-            let mergedGaodeId = updatedPlace.gaodePlaceId ?? place.gaodePlaceId
-            let mergedGaodeCatId = updatedPlace.gaodeCategoryId ?? place.gaodeCategoryId
-            let mergedLastVisited = updatedPlace.lastVisited ?? place.lastVisited
-            let mergedIsFavorite = updatedPlace.isFavorite ?? place.isFavorite
-            let mergedCustomIcon = updatedPlace.customIcon ?? place.customIcon
-            let mergedElevation = updatedPlace.elevation ?? place.elevation
-
-            if mergedStreetAddress != updatedPlace.streetAddress ||
-               mergedSecondsFromGMT != updatedPlace.secondsFromGMT ||
-               mergedFacebookId != updatedPlace.facebookPlaceId ||
-               mergedMapboxId != updatedPlace.mapboxPlaceId ||
-               mergedMapboxCatId != updatedPlace.mapboxCategoryId ||
-               mergedFoursquareId != updatedPlace.foursquareVenueId ||
-               mergedFoursquareCatId != updatedPlace.foursquareCategoryId ||
-               mergedGoogleId != updatedPlace.googlePlacesId ||
-               mergedGoogleCatId != updatedPlace.googlePlacesCategoryId ||
-               mergedYelpId != updatedPlace.yelpId ||
-               mergedYelpCatId != updatedPlace.yelpCategoryId ||
-               mergedAppleId != updatedPlace.applePlaceId ||
-               mergedAppleCatId != updatedPlace.appleCategoryId ||
-               mergedOsmId != updatedPlace.osmNodeId ||
-               mergedOsmCatId != updatedPlace.osmCategoryId ||
-               mergedHereId != updatedPlace.herePlaceId ||
-               mergedHereCatId != updatedPlace.hereCategoryId ||
-               mergedGaodeId != updatedPlace.gaodePlaceId ||
-               mergedGaodeCatId != updatedPlace.gaodeCategoryId ||
-               mergedLastVisited != updatedPlace.lastVisited ||
-               mergedIsFavorite != updatedPlace.isFavorite ||
-               mergedCustomIcon != updatedPlace.customIcon ||
-               mergedElevation != updatedPlace.elevation {
-
-                updatedPlace = Place(
-                    placeId: updatedPlace.placeId,
-                    name: updatedPlace.name,
-                    center: updatedPlace.center,
-                    radius: updatedPlace.radius,
-                    streetAddress: mergedStreetAddress,
-                    secondsFromGMT: mergedSecondsFromGMT,
-                    facebookPlaceId: mergedFacebookId,
-                    mapboxPlaceId: mergedMapboxId,
-                    mapboxCategoryId: mergedMapboxCatId,
-                    foursquareVenueId: mergedFoursquareId,
-                    foursquareCategoryId: mergedFoursquareCatId,
-                    googlePlacesId: mergedGoogleId,
-                    googlePlacesCategoryId: mergedGoogleCatId,
-                    yelpId: mergedYelpId,
-                    yelpCategoryId: mergedYelpCatId,
-                    applePlaceId: mergedAppleId,
-                    appleCategoryId: mergedAppleCatId,
-                    osmNodeId: mergedOsmId,
-                    osmCategoryId: mergedOsmCatId,
-                    herePlaceId: mergedHereId,
-                    hereCategoryId: mergedHereCatId,
-                    gaodePlaceId: mergedGaodeId,
-                    gaodeCategoryId: mergedGaodeCatId,
-                    previousIds: updatedPlace.previousIds,
-                    lastVisited: mergedLastVisited,
-                    isFavorite: mergedIsFavorite,
-                    customIcon: mergedCustomIcon,
-                    elevation: mergedElevation
-                )
+        } else if options.mergeMetadata {
+            func fill<T: Equatable>(_ current: inout T?, with incoming: T?) {
+                if current == nil, let incoming {
+                    current = incoming
+                    needsUpdate = true
+                }
+            }
+            fill(&editable.streetAddress, with: place.streetAddress)
+            fill(&editable.secondsFromGMT, with: place.secondsFromGMT)
+            fill(&editable.facebookPlaceId, with: place.facebookPlaceId)
+            fill(&editable.mapboxPlaceId, with: place.mapboxPlaceId)
+            fill(&editable.mapboxCategoryId, with: place.mapboxCategoryId)
+            fill(&editable.foursquareVenueId, with: place.foursquareVenueId)
+            fill(&editable.foursquareCategoryId, with: place.foursquareCategoryId)
+            fill(&editable.googlePlacesId, with: place.googlePlacesId)
+            fill(&editable.googlePlacesCategoryId, with: place.googlePlacesCategoryId)
+            fill(&editable.yelpId, with: place.yelpId)
+            fill(&editable.yelpCategoryId, with: place.yelpCategoryId)
+            fill(&editable.applePlaceId, with: place.applePlaceId)
+            fill(&editable.appleCategoryId, with: place.appleCategoryId)
+            fill(&editable.osmNodeId, with: place.osmNodeId)
+            fill(&editable.osmCategoryId, with: place.osmCategoryId)
+            fill(&editable.herePlaceId, with: place.herePlaceId)
+            fill(&editable.hereCategoryId, with: place.hereCategoryId)
+            fill(&editable.gaodePlaceId, with: place.gaodePlaceId)
+            fill(&editable.gaodeCategoryId, with: place.gaodeCategoryId)
+            fill(&editable.lastVisited, with: place.lastVisited)
+            fill(&editable.isFavorite, with: place.isFavorite)
+            fill(&editable.customIcon, with: place.customIcon)
+            fill(&editable.elevation, with: place.elevation)
+            if (editable.perimeterPolygonPoints?.isEmpty ?? true),
+               let incomingPoly = place.perimeterPolygonPoints, !incomingPoly.isEmpty {
+                editable.perimeterPolygonPoints = incomingPoly
                 needsUpdate = true
             }
         }
-        
-        if needsUpdate {
-            try PlaceManager.shared.editPlace(original: duplicate, edited: updatedPlace, batch: true)
-            mergedCount += 1
-        }
-        timer.addTime("Handle Duplicate", Date().timeIntervalSince(startHandleDuplicate), parent: "Process Place")
-        
-        return needsUpdate
+
+        return (editable.toPlace(), needsUpdate)
     }
-    
-    private func importArcPlaces(timer: PerformanceTimer) async throws {
-        let startImport = Date()  
-        
+
+    nonisolated private static func processPlaces(
+        _ places: [Place],
+        options: ImportOptions,
+        placeIndex: inout ImportPlaceIndex,
+        counters: inout ImportCounters,
+        timer: PerformanceTimer
+    ) throws {
+        for place in places {
+            let startProcessPlace = Date()
+            let startCheck = Date()
+            let match = placeIndex.findDuplicate(for: place, distanceThreshold: options.duplicateDistanceThreshold)
+            timer.addTime("Check Duplicates", Date().timeIntervalSince(startCheck), parent: "Process Place")
+
+            var duplicate: Place?
+            switch match {
+            case .byId(let existing):
+                counters.duplicateIds += 1
+                duplicate = existing
+            case .byNameAndLocation(let existing):
+                counters.duplicateNameLoc += 1
+                duplicate = existing
+            case .sameNameDifferentLocation:
+                counters.sameNameDiffLoc += 1
+                duplicate = nil
+            case .none:
+                duplicate = nil
+            }
+
+            if let duplicate {
+                counters.duplicates += 1
+                if !options.ignoreDuplicates {
+                    let startHandle = Date()
+                    let (updated, changed) = mergedPlace(existing: duplicate, imported: place, options: options)
+                    if changed {
+                        try PlaceManager.shared.editPlace(original: duplicate, edited: updated, batch: true)
+                        placeIndex.update(original: duplicate, edited: updated)
+                        counters.merged += 1
+                        counters.hasPendingBatchChanges = true
+                    }
+                    timer.addTime("Handle Duplicate", Date().timeIntervalSince(startHandle), parent: "Process Place")
+                }
+            } else {
+                let startAdd = Date()
+                try PlaceManager.shared.addPlace(place, batch: true)
+                placeIndex.insert(place)
+                counters.added += 1
+                counters.hasPendingBatchChanges = true
+                timer.addTime("Add New Place", Date().timeIntervalSince(startAdd), parent: "Process Place")
+            }
+
+            timer.addTime("Process Place", Date().timeIntervalSince(startProcessPlace), parent: "Process File")
+        }
+    }
+
+    nonisolated private static func importArcPlaces(
+        options: ImportOptions,
+        placeIndex: inout ImportPlaceIndex,
+        counters: inout ImportCounters,
+        cancelFlag: ImportCancelFlag,
+        timer: PerformanceTimer,
+        onProgress: @Sendable (String, Double, ImportCounters) -> Void,
+        onError: @Sendable (String, String) -> Void
+    ) throws -> [URL] {
+        let startImport = Date()
         timer.addTime("Main Processing", 0)
-        
+
         let startCountFiles = Date()
         let fileManager = FileManager.default
         let documentsUrl = fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let arcFolderUrl = documentsUrl.appendingPathComponent("Import/Arc/Place")
-        
-        let enumerator = fileManager.enumerator(at: arcFolderUrl,
-                                              includingPropertiesForKeys: [.isRegularFileKey],
-                                              options: [.skipsHiddenFiles])
-        var totalFiles = 0
-        while let fileUrl = enumerator?.nextObject() as? URL {
-            if fileUrl.pathExtension == "json" {
-                totalFiles += 1
-            }
+
+        guard let enumerator = fileManager.enumerator(
+            at: arcFolderUrl,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            throw NSError(domain: "ImportError", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey: "Could not access Arc Place folder"])
         }
-        timer.addTime("Count Files", Date().timeIntervalSince(startCountFiles))
-        
-        let dateFormatter = DateFormatter()
-        dateFormatter.dateFormat = "yy-MM-dd_HH-mm-ss"
-        let timestamp = dateFormatter.string(from: Date())
-        
-        var processedFiles = 0
-        duplicateCount = 0
-        addedCount = 0
-        duplicateIdCount = 0
-        duplicateNameLocationCount = 0
-        sameNameDifferentLocationCount = 0
-        progressValue = 0.1
-        
-        guard let enumerator = fileManager.enumerator(at: arcFolderUrl,
-                                                    includingPropertiesForKeys: [.isRegularFileKey],
-                                                    options: [.skipsHiddenFiles]) else {
-            progress = "Could not access Arc Place folder"
-            throw NSError(domain: "ImportError", code: 2, 
-                         userInfo: [NSLocalizedDescriptionKey: "Could not access Arc Place folder"])
-        }
-        
-        let batchSize = importBatchSize
-        var batchCounter = 0
-        
+
+        var jsonFiles: [URL] = []
         while let fileUrl = enumerator.nextObject() as? URL {
-            guard !shouldCancel else {
-                return
+            if fileUrl.pathExtension.lowercased() == "json" {
+                jsonFiles.append(fileUrl)
             }
-            
-            guard fileUrl.pathExtension == "json" else { continue }
-            
-            await MainActor.run {
-                progress = "Processing file \(processedFiles + 1) of \(totalFiles)"
+        }
+        let totalFiles = jsonFiles.count
+        timer.addTime("Count Files", Date().timeIntervalSince(startCountFiles))
+
+        var committedFiles: [URL] = []
+        var processedFiles = 0
+
+        for fileUrl in jsonFiles {
+            if cancelFlag.isCancelled { break }
+            processedFiles += 1
+
+            if processedFiles == 1 || processedFiles % importBatchSize == 0 || processedFiles == totalFiles {
+                let ratio = totalFiles > 0 ? Double(processedFiles) / Double(totalFiles) : 1.0
+                onProgress("Processing file \(processedFiles) of \(totalFiles)", 0.1 + ratio * 0.8, counters)
             }
-            
+
             do {
                 let startFileProcess = Date()
-                
-                let startReadFile = Date()
+                let startRead = Date()
                 let data = try Data(contentsOf: fileUrl)
-                timer.addTime("Read File", Date().timeIntervalSince(startReadFile), parent: "Process File")
-                
-                let startParseJson = Date()
-                let jsonObject = try JSONSerialization.jsonObject(with: data) as! [String: Any]
-                
+                timer.addTime("Read File", Date().timeIntervalSince(startRead), parent: "Process File")
+
+                let startParse = Date()
+                guard let jsonObject = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    throw NSError(domain: "ImportError", code: 3,
+                                  userInfo: [NSLocalizedDescriptionKey: "Expected a JSON object in Arc place file"])
+                }
+
                 var placeDict: [String: Any] = [:]
                 placeDict["placeId"] = jsonObject["placeId"] as? String ?? fileUrl.deletingPathExtension().lastPathComponent
                 placeDict["name"] = jsonObject["name"] as? String
-                
+
                 if let center = jsonObject["center"] as? [String: Any] {
                     placeDict["center"] = center
                 }
-                
+
                 if let radius = jsonObject["radius"] as? [String: Any],
                    let mean = radius["mean"] as? Double {
                     placeDict["radius"] = mean
                 }
-                
-                if let elevationValue = jsonObject["elevation"] as? Double {
-                     placeDict["elevation"] = elevationValue
-                 } else if let elevationString = jsonObject["elevation"] as? String,
-                           let elevationDouble = Double(elevationString) {
-                     placeDict["elevation"] = elevationDouble
-                 }
 
-                for field in ["streetAddress", "secondsFromGMT", "lastSaved", 
-                             "facebookPlaceId", "mapboxPlaceId", 
-                             "foursquareVenueId", "foursquareCategoryId"] {
+                if let elevationValue = jsonObject["elevation"] as? Double {
+                    placeDict["elevation"] = elevationValue
+                } else if let elevationString = jsonObject["elevation"] as? String,
+                          let elevationDouble = Double(elevationString) {
+                    placeDict["elevation"] = elevationDouble
+                }
+
+                for field in ["streetAddress", "secondsFromGMT", "lastSaved",
+                              "facebookPlaceId", "mapboxPlaceId",
+                              "foursquareVenueId", "foursquareCategoryId"] {
                     if let value = jsonObject[field] {
                         placeDict[field] = value
                     }
                 }
-                
+
                 let cleanedData = try JSONSerialization.data(withJSONObject: [placeDict])
                 let decoder = JSONDecoder()
                 decoder.keyDecodingStrategy = .convertFromSnakeCase
                 let places = try decoder.decode([Place].self, from: cleanedData)
-                timer.addTime("Parse JSON", Date().timeIntervalSince(startParseJson), parent: "Process File")
-                
-                for place in places {
-                    let startProcessPlace = Date()
-                    
-                    let startCheckDuplicates = Date()
-                    let duplicate = try await checkForDuplicates(place)
-                    timer.addTime("Check Duplicates", Date().timeIntervalSince(startCheckDuplicates), parent: "Process Place")
-                    
-                    if let duplicate = duplicate {
-                        duplicateCount += 1
-                        
-                        if importOptions.ignoreDuplicates {
-                            print("Skipping duplicate: \(place.name) (ID: \(place.placeId))")
-                            continue
-                        } else {
-                            _ = try handleDuplicate(place: place, duplicate: duplicate, timer: timer)
-                        }
-                    } else {
-                        let startAddPlace = Date()
-                        try PlaceManager.shared.addPlace(place, batch: true)
-                        timer.addTime("Add New Place", Date().timeIntervalSince(startAddPlace), parent: "Process Place")
-                        addedCount += 1
-                    }
-                    
-                    timer.addTime("Process Place", Date().timeIntervalSince(startProcessPlace), parent: "Process File")
-                }
+                timer.addTime("Parse JSON", Date().timeIntervalSince(startParse), parent: "Process File")
 
-                let startMoveFile = Date()
-                try FileManagerUtil.shared.moveFileToImportDone(fileUrl, sessionTimestamp: timestamp)
-                timer.addTime("Move File", Date().timeIntervalSince(startMoveFile), parent: "Process File")
-                
-                batchCounter += 1
-                if batchCounter >= batchSize {
-                    let startUpdateUI = Date()
-                    await MainActor.run {
-                        processedFiles += batchCounter
-                        progress = "Processing file \(processedFiles) of \(totalFiles)"
-                        progressValue = 0.1 + (Double(processedFiles) / Double(totalFiles)) * 0.8
-                    }
-                    timer.addTime("Update UI", Date().timeIntervalSince(startUpdateUI), parent: "Process File")
-                    batchCounter = 0
-                }
-
+                try processPlaces(places, options: options, placeIndex: &placeIndex, counters: &counters, timer: timer)
+                committedFiles.append(fileUrl)
                 timer.addTime("Process File", Date().timeIntervalSince(startFileProcess), parent: "Main Processing")
-                
             } catch {
-                await MainActor.run {
-                    progress = "Processing files..."
-                    importErrors.append((
-                        filename: fileUrl.lastPathComponent,
-                        error: error.localizedDescription
-                    ))
-                }
+                onError(fileUrl.lastPathComponent, error.localizedDescription)
                 continue
             }
         }
-        
-        if batchCounter > 0 {
-            let startUpdateUI = Date()
-            await MainActor.run {
-                processedFiles += batchCounter
-                progressValue = 0.9
-                progress = "Completed: Imported \(addedCount) places, found \(duplicateCount) duplicates"
-            }
-            timer.addTime("Update UI", Date().timeIntervalSince(startUpdateUI), parent: "Process File")
-        }
-        
-        // leaving 10% for cleanup
-        progressValue = 0.9
-        progress = "Completed: Imported \(addedCount) places, found \(duplicateCount) duplicates"
-        
-        let startFinalize = Date()
-        try PlaceManager.shared.finalizeBatchOperations()
-        timer.addTime("Finalize Batch", Date().timeIntervalSince(startFinalize))
+
         timer.addTime("Main Processing", Date().timeIntervalSince(startImport))
+        return committedFiles
     }
-    
-    private func importLife2GpxPlaces(timer: PerformanceTimer) async throws {
+
+    nonisolated private static func importLife2GpxPlaces(
+        options: ImportOptions,
+        placeIndex: inout ImportPlaceIndex,
+        counters: inout ImportCounters,
+        cancelFlag: ImportCancelFlag,
+        timer: PerformanceTimer,
+        onProgress: @Sendable (String, Double, ImportCounters) -> Void,
+        onError: @Sendable (String, String) -> Void
+    ) throws -> [URL] {
         let startImport = Date()
         timer.addTime("Main Processing", 0)
-        
+
         let startCountFiles = Date()
         let fileManager = FileManager.default
         let documentsUrl = fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let importFolderUrl = documentsUrl.appendingPathComponent("Import")
-        
-        let fileUrls = try fileManager.contentsOfDirectory(at: importFolderUrl,
-                                                         includingPropertiesForKeys: nil,
-                                                         options: [.skipsHiddenFiles])
-        let jsonFiles = fileUrls.filter { $0.pathExtension == "json" }
+
+        let fileUrls = try fileManager.contentsOfDirectory(
+            at: importFolderUrl,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        )
+        let jsonFiles = fileUrls.filter { $0.pathExtension.lowercased() == "json" }
         let totalFiles = jsonFiles.count
         timer.addTime("Count Files", Date().timeIntervalSince(startCountFiles))
-        
-        let dateFormatter = DateFormatter()
-        dateFormatter.dateFormat = "yy-MM-dd_HH-mm-ss"
-        let timestamp = dateFormatter.string(from: Date())
-        
+
+        var committedFiles: [URL] = []
         var processedFiles = 0
-        duplicateCount = 0
-        addedCount = 0
-        duplicateIdCount = 0
-        duplicateNameLocationCount = 0
-        sameNameDifferentLocationCount = 0
-        
-        // Start with 10% progress after backup
-        progressValue = 0.1
-        
-        let batchSize = importBatchSize
-        var batchCounter = 0
-        
+
         for fileUrl in jsonFiles {
-            guard !shouldCancel else {
-                return
-            }
-            
-            await MainActor.run {
-                progress = "Processing file \(processedFiles + 1) of \(totalFiles)"
-            }
-            
+            if cancelFlag.isCancelled { break }
+            processedFiles += 1
+
+            let ratio = totalFiles > 0 ? Double(processedFiles) / Double(totalFiles) : 1.0
+            onProgress("Processing file \(processedFiles) of \(totalFiles)", 0.1 + ratio * 0.8, counters)
+
             do {
                 let startFileProcess = Date()
-                
-                let startReadFile = Date()
+                let startRead = Date()
                 let data = try Data(contentsOf: fileUrl)
-                timer.addTime("Read File", Date().timeIntervalSince(startReadFile), parent: "Process File")
-                
-                let startParseJson = Date()
+                timer.addTime("Read File", Date().timeIntervalSince(startRead), parent: "Process File")
+
+                let startParse = Date()
                 let decoder = JSONDecoder()
                 decoder.keyDecodingStrategy = .convertFromSnakeCase
                 let places = try decoder.decode([Place].self, from: data)
-                timer.addTime("Parse JSON", Date().timeIntervalSince(startParseJson), parent: "Process File")
-                
-                for place in places {
-                    let startProcessPlace = Date()
-                    
-                    let startCheckDuplicates = Date()
-                    let duplicate = try await checkForDuplicates(place)
-                    timer.addTime("Check Duplicates", Date().timeIntervalSince(startCheckDuplicates), parent: "Process Place")
-                    
-                    if let duplicate = duplicate {
-                        duplicateCount += 1
-                        
-                        if importOptions.ignoreDuplicates {
-                            print("Skipping duplicate: \(place.name) (ID: \(place.placeId))")
-                            continue
-                        } else {
-                            _ = try handleDuplicate(place: place, duplicate: duplicate, timer: timer)
-                        }
-                    } else {
-                        let startAddPlace = Date()
-                        try PlaceManager.shared.addPlace(place, batch: true)
-                        timer.addTime("Add New Place", Date().timeIntervalSince(startAddPlace), parent: "Process Place")
-                        addedCount += 1
-                    }
-                    
-                    timer.addTime("Process Place", Date().timeIntervalSince(startProcessPlace), parent: "Process File")
-                }
-                
-                let startMoveFile = Date()
-                try FileManagerUtil.shared.moveFileToImportDone(fileUrl, sessionTimestamp: timestamp)
-                timer.addTime("Move File", Date().timeIntervalSince(startMoveFile), parent: "Process File")
-                
-                batchCounter += 1
-                if batchCounter >= batchSize {
-                    let startUpdateUI = Date()
-                    await MainActor.run {
-                        processedFiles += batchCounter
-                        progress = "Processing file \(processedFiles) of \(totalFiles)"
-                        progressValue = 0.1 + (Double(processedFiles) / Double(totalFiles)) * 0.8
-                    }
-                    timer.addTime("Update UI", Date().timeIntervalSince(startUpdateUI), parent: "Process File")
-                    batchCounter = 0
-                }
-                
+                timer.addTime("Parse JSON", Date().timeIntervalSince(startParse), parent: "Process File")
+
+                try processPlaces(places, options: options, placeIndex: &placeIndex, counters: &counters, timer: timer)
+                committedFiles.append(fileUrl)
                 timer.addTime("Process File", Date().timeIntervalSince(startFileProcess), parent: "Main Processing")
-                
             } catch {
-                await MainActor.run {
-                    progress = "Processing files..."
-                    importErrors.append((
-                        filename: fileUrl.lastPathComponent,
-                        error: error.localizedDescription
-                    ))
-                }
+                onError(fileUrl.lastPathComponent, error.localizedDescription)
                 continue
             }
         }
-        
-        if batchCounter > 0 {
-            let startUpdateUI = Date()
-            await MainActor.run {
-                processedFiles += batchCounter
-                progressValue = 0.9
-                progress = "Completed: Imported \(addedCount) places, found \(duplicateCount) duplicates"
-            }
-            timer.addTime("Update UI", Date().timeIntervalSince(startUpdateUI), parent: "Process File")
-        }
-        
-        // Set to 90% when file processing is done (leaving 10% for cleanup)
-        progressValue = 0.9
-        progress = "Completed: Imported \(addedCount) places, found \(duplicateCount) duplicates"
-        
-        let startFinalize = Date()
-        try PlaceManager.shared.finalizeBatchOperations()
-        timer.addTime("Finalize Batch", Date().timeIntervalSince(startFinalize))
-        
+
         timer.addTime("Main Processing", Date().timeIntervalSince(startImport))
+        return committedFiles
     }
 }
