@@ -84,6 +84,25 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
         setupPedometer()
         loadPreviousSavedLocationAsync()
         currentDate = Date()
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleTimeZoneDidChange),
+            name: .NSSystemTimeZoneDidChange,
+            object: nil
+        )
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    @objc private func handleTimeZoneDidChange() {
+        guard !SettingsManager.shared.disableTracking else { return }
+        LogManager.shared.logData(context: "LocationManager", content: "System timezone changed to \(TimeZone.autoupdatingCurrent.identifier); rescheduling midnight update timer.", verbosity: 3)
+        DispatchQueue.main.async {
+            self.scheduleMidnightUpdate()
+        }
     }
 
     private func persistLastPedometerCheckDate(_ date: Date) {
@@ -140,21 +159,24 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
         midnightTimer?.invalidate()
         midnightTimer = nil
         
-        let calendar = Calendar.current
+        let calendar = Calendar.autoupdatingCurrent
         let now = Date()
         
-        guard let startOfTomorrow = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: now)) else { return }
-        let timeIntervalUntilMidnight = startOfTomorrow.timeIntervalSince(now)
-        let adjustedInterval = max(1.0, timeIntervalUntilMidnight + midnightUpdateGracePeriod)
+        guard let triggerDate = MidnightRolloverPolicy.nextMidnightTriggerDate(
+            after: now,
+            gracePeriod: midnightUpdateGracePeriod,
+            calendar: calendar
+        ) else { return }
+        let adjustedInterval = max(1.0, triggerDate.timeIntervalSince(now))
         
-        LogManager.shared.logData(context: "LocationManager", content: "Scheduling midnight update in \(adjustedInterval) seconds (at \(startOfTomorrow.addingTimeInterval(midnightUpdateGracePeriod))).", verbosity: 4)
+        LogManager.shared.logData(context: "LocationManager", content: "Scheduling midnight update in \(adjustedInterval) seconds (at \(triggerDate)).", verbosity: 4)
         midnightTimer = Timer.scheduledTimer(withTimeInterval: adjustedInterval, repeats: false) { [weak self] _ in
             self?.forceMidnightUpdate()
         }
     }
         
     private func forceMidnightUpdate() {
-        let calendar = Calendar.current
+        let calendar = Calendar.autoupdatingCurrent
         let now = Date()
         
         if let lastMidnight = lastMidnightUpdateDate, calendar.isDate(lastMidnight, inSameDayAs: now) {
@@ -180,8 +202,6 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
         }
         
         isMidnightUpdateInProgress = true
-        lastMidnightUpdateDate = now
-        UserDefaults.standard.set(now, forKey: "lastMidnightUpdateDate")
         currentDate = now
         
         if !filteredByPositionQueue.isEmpty {
@@ -192,6 +212,7 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
         let rawType = UserDefaults.standard.string(forKey: "lastUpdateType") ?? ""
         let updateType = LocationUpdateType(rawValue: rawType) ?? .stationary
         LogManager.shared.logData(context: "LocationManager", content: "ForceMidnightUpdate: Forcing update with type: \(updateType.rawValue).", verbosity: 3)
+        // Note: lastMidnightUpdateDate is persisted only after appendLocationToFile commits successfully.
         appendLocationToFile(type: updateType, debug: "Midnight Update")
         scheduleMidnightUpdate()
     }
@@ -392,18 +413,36 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
         let newUpdateDate = Date()
         LogManager.shared.logData(context: "LocationManager", content: "Received location: (\(newLocation.coordinate.latitude), \(newLocation.coordinate.longitude)), HAcc: \(newLocation.horizontalAccuracy), VAcc: \(newLocation.verticalAccuracy), Alt: \(newLocation.altitude), Speed: \(newLocation.speed), Time: \(newLocation.timestamp)", verbosity: 5)
 
-        // Forcing update if it's the new day and midnight update hasn't run yet today
-        let calendar = Calendar.current
-        let startOfNewDay = calendar.startOfDay(for: newUpdateDate)
-        let hasDoneMidnightUpdateToday = lastMidnightUpdateDate.map { calendar.isDate($0, inSameDayAs: newUpdateDate) } ?? false
+        // Check midnight rollover state using autoupdating calendar so timezone shifts are respected.
+        let calendar = Calendar.autoupdatingCurrent
+        let midnightDecision = MidnightRolloverPolicy.evaluateLocationArrival(
+            now: newUpdateDate,
+            lastMidnightUpdateDate: lastMidnightUpdateDate,
+            isInProgress: isMidnightUpdateInProgress,
+            gracePeriod: midnightUpdateGracePeriod,
+            calendar: calendar
+        )
 
-        if !hasDoneMidnightUpdateToday {
-            if newUpdateDate.timeIntervalSince(startOfNewDay) >= midnightUpdateGracePeriod {
-                LogManager.shared.logData(context: "LocationManager", content: "New day detected without midnight update (after grace period), forcing midnight update.", verbosity: 2)
-                forceMidnightUpdate()
-            } else {
-                LogManager.shared.logData(context: "LocationManager", content: "New day detected, but within grace period. Waiting for scheduled midnight update timer. newUpdateDate: \(newUpdateDate), startOfNewDay: \(startOfNewDay)", verbosity: 4)
+        switch midnightDecision {
+        case .shouldForce:
+            if currentFilteredLocation == nil {
+                currentFilteredLocation = newLocation
             }
+            LogManager.shared.logData(context: "LocationManager", content: "New day detected without midnight update (after grace period), forcing midnight update.", verbosity: 2)
+            forceMidnightUpdate()
+            // Wait for midnight anchor to write before appending regular points for the new day.
+            return
+        case .withinGracePeriod:
+            if currentFilteredLocation == nil {
+                currentFilteredLocation = newLocation
+            }
+            LogManager.shared.logData(context: "LocationManager", content: "New day detected within midnight grace period; deferring regular location write until midnight update completes.", verbosity: 4)
+            return
+        case .inProgress:
+            LogManager.shared.logData(context: "LocationManager", content: "Midnight update in progress; deferring regular location write to avoid duplicates.", verbosity: 4)
+            return
+        case .alreadyDoneToday:
+            break
         }
         // Default to allow update if no previous timestamp; abs to prevent manual change of dates to distant future completely screwing up the eval.
         let timeSinceLastUpdate = abs(lastUpdateTimestamp.map { newUpdateDate.timeIntervalSince($0) } ?? minimumUpdateInterval + 1)
@@ -538,7 +577,7 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
                     if steps > 0 {
                         LogManager.shared.logData(context: "LocationManager", content: "Stationary steps update: fetched \(steps) steps from \(startDate) to \(queryEnd).", verbosity: 4)
                         var didAttachSteps = false
-                        GPXManager.shared.performTransaction(forDate: Date(), createBackup: false, mutate: { loadedGpxWaypoints, loadedGpxTracks in
+                        GPXManager.shared.performTransaction(forDate: queryEnd, createBackup: false, mutate: { loadedGpxWaypoints, loadedGpxTracks in
                             if let lastElement = self.getMostRecentGPXElement(waypoints: loadedGpxWaypoints, tracks: loadedGpxTracks) {
                                 let existingSteps = Int(lastElement.extensions?["Steps"].text ?? "0") ?? 0
                                 let combinedSteps = existingSteps + steps
@@ -613,15 +652,13 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
         let appendId = UUID().uuidString.prefix(8)
         LogManager.shared.logData(context: "GPXAppend", content: "[\(appendId)] Attempting to append point at \(appendAttemptTime). Type: \(type.rawValue), Location: (\(location.coordinate.latitude), \(location.coordinate.longitude)), Debug: '\(debug)'.", verbosity: 3)
 
-        if lastAppendCall != nil {
-            let timeSinceLastAppend = appendAttemptTime.timeIntervalSince(lastAppendCall!)
+        let isMidnightUpdate = (debug == "Midnight Update")
+        if !isMidnightUpdate, let lastAppend = lastAppendCall {
+            let timeSinceLastAppend = appendAttemptTime.timeIntervalSince(lastAppend)
             LogManager.shared.logData(context: "GPXAppend", content: "[\(appendId)] Debounce check: Current time \(appendAttemptTime), lastAppendCall \(String(describing: lastAppendCall)), difference: \(timeSinceLastAppend) seconds.", verbosity: 5)
             if timeSinceLastAppend < gpxAppendDebounceInterval {
                 print ("Cowardly refusing to double append – debouncing.")
                 LogManager.shared.logData(context: "GPXAppend", content: "[\(appendId)] Debounced append call. Type: \(type.rawValue).", verbosity: 4)
-                if debug == "Midnight Update" {
-                    self.isMidnightUpdateInProgress = false
-                }
                 return
             }
         }
@@ -687,8 +724,9 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
         {
             LogManager.shared.logData(context: "GPXAppend", content: "[\(appendId)] Pedometer query finished. Proceeding with GPX file operations.", verbosity: 4)
             let saveDate = Date()
+            let calendar = Calendar.autoupdatingCurrent
+            let startOfSaveDay = calendar.startOfDay(for: saveDate)
             var didConsumeSteps = false
-            var didFilterRoundTrip = false
             var shouldCancelUnknownPlaceNotification = false
             var waypointForUnknownNotification: GPXWaypoint? = nil
             var reverseGeocodeTarget: (time: Date?, coord: CLLocationCoordinate2D)? = nil
@@ -727,7 +765,7 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
                         latitude: location.coordinate.latitude.roundedTo5DecimalPlaces(),
                         longitude: location.coordinate.longitude.roundedTo5DecimalPlaces()
                     )
-                    newTrackPoint.time = Date()
+                    newTrackPoint.time = saveDate
                     newTrackPoint.elevation = location.altitude.roundedTo5DecimalPlaces()
                     
                     var customExtensionData: [String: String] = [
@@ -902,8 +940,7 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
                             if let lastVisitTime = gpxWaypoints.compactMap(\.time).max(), lastVisitTime > wpTime {
                                 wpTime = lastVisitTime
                             }
-                            let startOfToday = Calendar.current.startOfDay(for: Date())
-                            wpTime = max(wpTime, startOfToday)
+                            wpTime = max(wpTime, startOfSaveDay)
                             
                             if let newLat = newTrackPoint.latitude,
                                let newLon = newTrackPoint.longitude,
@@ -979,16 +1016,20 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
                     }
                 }
                 else if type == .stationary {
-                    let filterResult = self.shouldFilterAsRoundTrip(
-                        newLocation: location,
-                        gpxWaypoints: &gpxWaypoints,
-                        gpxTracks: &gpxTracks,
-                        appendId: String(appendId)
-                    )
+                    let filterResult: RoundTripFilterResult
+                    if isMidnightUpdate {
+                        filterResult = .notFiltered
+                    } else {
+                        filterResult = self.shouldFilterAsRoundTrip(
+                            newLocation: location,
+                            gpxWaypoints: &gpxWaypoints,
+                            gpxTracks: &gpxTracks,
+                            appendId: String(appendId)
+                        )
+                    }
                     
                     switch filterResult {
                     case .roundTripFiltered:
-                        didFilterRoundTrip = true
                         return true
                     case .notFiltered, .filteredBeforeFirstWaypoint(_):
                         break
@@ -998,13 +1039,15 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
                         latitude: location.coordinate.latitude.roundedTo5DecimalPlaces(),
                         longitude: location.coordinate.longitude.roundedTo5DecimalPlaces()
                     )
-                    let startOfToday = Calendar.current.startOfDay(for: Date())
-                    if debug == "Midnight Update" {
-                        newWaypoint.time = Date()
-                    } else if case .filteredBeforeFirstWaypoint(let trackStartTime) = filterResult {
-                        newWaypoint.time = max(trackStartTime, startOfToday)
+                    if case .filteredBeforeFirstWaypoint(let trackStartTime) = filterResult {
+                        newWaypoint.time = max(trackStartTime, startOfSaveDay)
                     } else {
-                        newWaypoint.time = max(location.timestamp, startOfToday)
+                        newWaypoint.time = MidnightRolloverPolicy.clampedWaypointTime(
+                            rawTimestamp: location.timestamp,
+                            saveDate: saveDate,
+                            isMidnightUpdate: isMidnightUpdate,
+                            calendar: calendar
+                        )
                     }
                     newWaypoint.elevation = location.altitude.roundedTo5DecimalPlaces()
 
@@ -1101,8 +1144,12 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
                     NotificationManager.shared.checkAndNotifyUnknownTracks(forDate: saveDate)
                 }
 
-                if !didFilterRoundTrip && debug == "Midnight Update" {
+                if isMidnightUpdate {
                     self.isMidnightUpdateInProgress = false
+                    if success {
+                        self.lastMidnightUpdateDate = saveDate
+                        UserDefaults.standard.set(saveDate, forKey: "lastMidnightUpdateDate")
+                    }
                 }
                 let now = Date.now
                 self.updateSharedTrackingState(timestamp: now, type: type)
@@ -1336,5 +1383,60 @@ enum AutomaticTrackMerger {
 
     private static func isUnknownType(_ type: String?) -> Bool {
         normalizedKnownType(type) == nil
+    }
+}
+
+enum MidnightRolloverDecision: Equatable {
+    case alreadyDoneToday
+    case inProgress
+    case withinGracePeriod
+    case shouldForce
+}
+
+/// Pure, calendar-aware scheduling & clamping logic for midnight GPX rollovers.
+enum MidnightRolloverPolicy {
+    static func nextMidnightTriggerDate(
+        after now: Date,
+        gracePeriod: TimeInterval,
+        calendar: Calendar = .autoupdatingCurrent
+    ) -> Date? {
+        let startOfToday = calendar.startOfDay(for: now)
+        guard let startOfTomorrow = calendar.date(byAdding: .day, value: 1, to: startOfToday) else {
+            return nil
+        }
+        return startOfTomorrow.addingTimeInterval(gracePeriod)
+    }
+
+    static func evaluateLocationArrival(
+        now: Date,
+        lastMidnightUpdateDate: Date?,
+        isInProgress: Bool,
+        gracePeriod: TimeInterval,
+        calendar: Calendar = .autoupdatingCurrent
+    ) -> MidnightRolloverDecision {
+        if let lastMidnight = lastMidnightUpdateDate, calendar.isDate(lastMidnight, inSameDayAs: now) {
+            return .alreadyDoneToday
+        }
+        if isInProgress {
+            return .inProgress
+        }
+        let startOfDay = calendar.startOfDay(for: now)
+        if now.timeIntervalSince(startOfDay) < gracePeriod {
+            return .withinGracePeriod
+        }
+        return .shouldForce
+    }
+
+    static func clampedWaypointTime(
+        rawTimestamp: Date,
+        saveDate: Date,
+        isMidnightUpdate: Bool,
+        calendar: Calendar = .autoupdatingCurrent
+    ) -> Date {
+        if isMidnightUpdate {
+            return saveDate
+        }
+        let startOfSaveDay = calendar.startOfDay(for: saveDate)
+        return max(rawTimestamp, startOfSaveDay)
     }
 }

@@ -7,6 +7,8 @@
 
 import XCTest
 import CoreGPX
+import CoreLocation
+import SwiftUI
 @testable import Life2Gpx
 
 final class Life2GpxTests: XCTestCase {
@@ -195,31 +197,15 @@ final class Life2GpxTests: XCTestCase {
     }
 
     func testNextMidnightSchedulingCalculation() {
-        let calendar = Calendar.current
-        var components = DateComponents()
-        components.year = 2026
-        components.month = 8
-        components.day = 23
-        components.hour = 23
-        components.minute = 57
-        components.second = 0
-        
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Europe/Helsinki")!
+
+        // Normal day: 23:57 -> next day 00:00:10 (190 seconds later)
+        var components = DateComponents(year: 2026, month: 8, day: 23, hour: 23, minute: 57, second: 0)
         let now = calendar.date(from: components)!
-        guard let startOfTomorrow = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: now)) else {
-            XCTFail("Failed to get startOfTomorrow")
-            return
-        }
-        
-        let timeIntervalUntilMidnight = startOfTomorrow.timeIntervalSince(now)
-        let gracePeriod: TimeInterval = 10
-        let adjustedInterval = max(1.0, timeIntervalUntilMidnight + gracePeriod)
-        
-        // 3 minutes (180s) + 10s = 190s
-        XCTAssertEqual(timeIntervalUntilMidnight, 180, accuracy: 0.001)
-        XCTAssertEqual(adjustedInterval, 190, accuracy: 0.001)
-        
-        // Fire time should be 00:00:10 of the next day
-        let fireDate = now.addingTimeInterval(adjustedInterval)
+        let fireDate = MidnightRolloverPolicy.nextMidnightTriggerDate(after: now, gracePeriod: 10, calendar: calendar)!
+        XCTAssertEqual(fireDate.timeIntervalSince(now), 190, accuracy: 0.001)
+
         let fireComponents = calendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: fireDate)
         XCTAssertEqual(fireComponents.year, 2026)
         XCTAssertEqual(fireComponents.month, 8)
@@ -227,48 +213,360 @@ final class Life2GpxTests: XCTestCase {
         XCTAssertEqual(fireComponents.hour, 0)
         XCTAssertEqual(fireComponents.minute, 0)
         XCTAssertEqual(fireComponents.second, 10)
+
+        // DST spring-forward (23-hour day in Helsinki: 2026-03-29)
+        components = DateComponents(year: 2026, month: 3, day: 29, hour: 0, minute: 0, second: 10)
+        let dstStart = calendar.date(from: components)!
+        let dstNext = MidnightRolloverPolicy.nextMidnightTriggerDate(after: dstStart, gracePeriod: 10, calendar: calendar)!
+        XCTAssertEqual(dstNext.timeIntervalSince(dstStart), 23 * 3600, accuracy: 0.001)
+
+        // DST fall-back (25-hour day in Helsinki: 2026-10-25)
+        components = DateComponents(year: 2026, month: 10, day: 25, hour: 0, minute: 0, second: 10)
+        let fallStart = calendar.date(from: components)!
+        let fallNext = MidnightRolloverPolicy.nextMidnightTriggerDate(after: fallStart, gracePeriod: 10, calendar: calendar)!
+        XCTAssertEqual(fallNext.timeIntervalSince(fallStart), 25 * 3600, accuracy: 0.001)
     }
 
-    func testMidnightUpdateClampingDoesNotUsePreviousDay() {
-        let calendar = Calendar.current
-        var todayComponents = DateComponents()
-        todayComponents.year = 2026
-        todayComponents.month = 8
-        todayComponents.day = 24
-        todayComponents.hour = 0
-        todayComponents.minute = 0
-        todayComponents.second = 10
-        let todayDate = calendar.date(from: todayComponents)!
-        let startOfToday = calendar.startOfDay(for: todayDate)
+    func testMidnightRolloverPolicyDecisionsAndClamping() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
 
-        // Previous day timestamp (e.g. 23:57 of Aug 23)
-        var staleComponents = DateComponents()
-        staleComponents.year = 2026
-        staleComponents.month = 8
-        staleComponents.day = 23
-        staleComponents.hour = 23
-        staleComponents.minute = 57
-        staleComponents.second = 0
-        let staleLocationTimestamp = calendar.date(from: staleComponents)!
+        let yesterdayMidnight = calendar.date(from: DateComponents(year: 2026, month: 8, day: 23, hour: 0, minute: 0, second: 10))!
+        let gracePeriodTime = calendar.date(from: DateComponents(year: 2026, month: 8, day: 24, hour: 0, minute: 0, second: 4))!
+        let afterGraceTime = calendar.date(from: DateComponents(year: 2026, month: 8, day: 24, hour: 0, minute: 0, second: 12))!
 
-        // Midnight update explicitly sets Date()
-        let midnightUpdateWaypoint = GPXWaypoint(latitude: 40.0, longitude: 10.0)
-        let isMidnightUpdate = true
-        if isMidnightUpdate {
-            midnightUpdateWaypoint.time = todayDate
-        } else {
-            midnightUpdateWaypoint.time = max(staleLocationTimestamp, startOfToday)
+        // Inside grace period -> defer rather than write duplicate "No PreviousLocation"
+        XCTAssertEqual(
+            MidnightRolloverPolicy.evaluateLocationArrival(
+                now: gracePeriodTime,
+                lastMidnightUpdateDate: yesterdayMidnight,
+                isInProgress: false,
+                gracePeriod: 10,
+                calendar: calendar
+            ),
+            .withinGracePeriod
+        )
+
+        // Past grace period -> force midnight update
+        XCTAssertEqual(
+            MidnightRolloverPolicy.evaluateLocationArrival(
+                now: afterGraceTime,
+                lastMidnightUpdateDate: yesterdayMidnight,
+                isInProgress: false,
+                gracePeriod: 10,
+                calendar: calendar
+            ),
+            .shouldForce
+        )
+
+        // While midnight update is in flight -> defer
+        XCTAssertEqual(
+            MidnightRolloverPolicy.evaluateLocationArrival(
+                now: afterGraceTime,
+                lastMidnightUpdateDate: yesterdayMidnight,
+                isInProgress: true,
+                gracePeriod: 10,
+                calendar: calendar
+            ),
+            .inProgress
+        )
+
+        // Already succeeded today -> allow normal tracking
+        XCTAssertEqual(
+            MidnightRolloverPolicy.evaluateLocationArrival(
+                now: afterGraceTime,
+                lastMidnightUpdateDate: afterGraceTime,
+                isInProgress: false,
+                gracePeriod: 10,
+                calendar: calendar
+            ),
+            .alreadyDoneToday
+        )
+
+        // Waypoint clamping: stale yesterday timestamp clamped to start of saveDate's day
+        let staleYesterday = calendar.date(from: DateComponents(year: 2026, month: 8, day: 23, hour: 23, minute: 57, second: 0))!
+        let startOfDay = calendar.startOfDay(for: afterGraceTime)
+
+        let midnightTime = MidnightRolloverPolicy.clampedWaypointTime(
+            rawTimestamp: staleYesterday,
+            saveDate: afterGraceTime,
+            isMidnightUpdate: true,
+            calendar: calendar
+        )
+        XCTAssertEqual(midnightTime, afterGraceTime)
+
+        let clampedTime = MidnightRolloverPolicy.clampedWaypointTime(
+            rawTimestamp: staleYesterday,
+            saveDate: afterGraceTime,
+            isMidnightUpdate: false,
+            calendar: calendar
+        )
+        XCTAssertEqual(clampedTime, startOfDay)
+    }
+
+    func testCoordinateConverterMainlandChinaPolygonAndRoundTrip() {
+        // Inside mainland China
+        let insideCities: [(String, Double, Double)] = [
+            ("Beijing", 39.9042, 116.4074),
+            ("Shanghai", 31.2304, 121.4737),
+            ("Shenzhen", 22.5431, 114.0579),
+            ("Shenzhen Shekou", 22.4950, 113.9150),
+            ("Zhuhai", 22.2710, 113.5767),
+            ("Sanya", 18.2528, 109.5119),
+            ("Mohe", 52.9720, 122.5362),
+            ("Dandong", 40.0005, 124.3544),
+            ("Kashgar", 39.4677, 75.9898),
+            ("Tianjin Binhai", 39.1552, 117.8024),
+        ]
+        for (name, lat, lng) in insideCities {
+            XCTAssertTrue(CoordinateConverter.isInMainlandChina(lat: lat, lng: lng), "\(name) must be inside mainland China")
         }
 
-        XCTAssertEqual(midnightUpdateWaypoint.time, todayDate)
-        XCTAssertGreaterThanOrEqual(midnightUpdateWaypoint.time!, startOfToday)
-        XCTAssertEqual(calendar.component(.day, from: midnightUpdateWaypoint.time!), 24)
+        // Outside mainland China (including neighbors inside the GCJ-02 bounding box)
+        let outsideCities: [(String, Double, Double)] = [
+            ("Hong Kong", 22.2819, 114.1583),
+            ("Hong Kong Airport", 22.3080, 113.9185),
+            ("Macau", 22.1987, 113.5439),
+            ("Taipei", 25.0330, 121.5654),
+            ("Ulaanbaatar", 47.8864, 106.9057),
+            ("Almaty", 43.2220, 76.8512),
+            ("Bishkek", 42.8746, 74.5698),
+            ("Thimphu", 27.4728, 89.6390),
+            ("Myanmar", 19.5903, 96.4440),
+            ("Seoul", 37.5665, 126.9780),
+            ("Helsinki", 60.1699, 24.9384),
+        ]
+        for (name, lat, lng) in outsideCities {
+            XCTAssertFalse(CoordinateConverter.isInMainlandChina(lat: lat, lng: lng), "\(name) must be outside mainland China")
+        }
 
-        // Non-midnight update with stale timestamp is clamped to startOfToday
-        let fallbackWaypoint = GPXWaypoint(latitude: 40.0, longitude: 10.0)
-        fallbackWaypoint.time = max(staleLocationTimestamp, startOfToday)
-        XCTAssertEqual(fallbackWaypoint.time, startOfToday)
-        XCTAssertEqual(calendar.component(.day, from: fallbackWaypoint.time!), 24)
+        // Map display round-trip when forced to GCJ-02: mainland shifts & round-trips, HK/Myanmar stay untouched
+        let originalMode = SettingsManager.shared.mapCoordinateSystemMode
+        defer { SettingsManager.shared.mapCoordinateSystemMode = originalMode }
+        SettingsManager.shared.mapCoordinateSystemMode = .forceGCJ02
+
+        let beijing = CLLocationCoordinate2D(latitude: 39.9042, longitude: 116.4074)
+        let beijingDisplay = CoordinateConverter.forMapDisplay(beijing)
+        XCTAssertGreaterThan(abs(beijingDisplay.longitude - beijing.longitude), 0.001)
+        let beijingRoundTrip = CoordinateConverter.fromMapDisplay(beijingDisplay)
+        XCTAssertEqual(beijingRoundTrip.latitude, beijing.latitude, accuracy: 1e-6)
+        XCTAssertEqual(beijingRoundTrip.longitude, beijing.longitude, accuracy: 1e-6)
+
+        let hk = CLLocationCoordinate2D(latitude: 22.2819, longitude: 114.1583)
+        let hkDisplay = CoordinateConverter.forMapDisplay(hk)
+        XCTAssertEqual(hkDisplay.latitude, hk.latitude, accuracy: 1e-9)
+        XCTAssertEqual(hkDisplay.longitude, hk.longitude, accuracy: 1e-9)
+
+        let myanmar = CLLocationCoordinate2D(latitude: 19.5903, longitude: 96.4440)
+        let myanmarDisplay = CoordinateConverter.forMapDisplay(myanmar)
+        XCTAssertEqual(myanmarDisplay.latitude, myanmar.latitude, accuracy: 1e-9)
+        XCTAssertEqual(myanmarDisplay.longitude, myanmar.longitude, accuracy: 1e-9)
+    }
+
+    func testSimplifyPolygonPreservesClosedSquareLoop() {
+        // Build a closed 40-point square where first == last
+        var ring: [CLLocationCoordinate2D] = []
+        for i in 0..<10 { ring.append(CLLocationCoordinate2D(latitude: 0.0, longitude: Double(i) * 0.001)) }
+        for i in 0..<10 { ring.append(CLLocationCoordinate2D(latitude: Double(i) * 0.001, longitude: 0.01)) }
+        for i in 0..<10 { ring.append(CLLocationCoordinate2D(latitude: 0.01, longitude: 0.01 - Double(i) * 0.001)) }
+        for i in 0..<10 { ring.append(CLLocationCoordinate2D(latitude: 0.01 - Double(i) * 0.001, longitude: 0.0)) }
+        ring.append(ring[0]) // explicit closing point
+
+        let simplified = CoordinateConverter.simplifyPolygon(points: ring, maxPoints: 10)
+        XCTAssertGreaterThanOrEqual(simplified.count, 4, "Closed polygon must not collapse to 2 points")
+        XCTAssertLessThanOrEqual(simplified.count, 10)
+    }
+
+    func testOverpassEscapingAndLiberalRomanSearch() {
+        let escaped = PlaceSearchService.escapedOverpassRegex("Café \"O'Brien\" (1+2)?")
+        XCTAssertEqual(escaped, "Café \\\"O'Brien\\\" \\(1\\+2\\)\\?")
+
+        // Roman input matching non-Roman CJK, Cyrillic, and diacritic strings
+        XCTAssertTrue("北京南站".matchesLiberalSearch("beijing"))
+        XCTAssertTrue("北京南站".matchesLiberalSearch("bei jing nan"))
+        XCTAssertTrue("天坛公园".matchesLiberalSearch("tiantan"))
+        XCTAssertTrue("趵突泉".matchesLiberalSearch("baotu"))
+        XCTAssertTrue("Москва".matchesLiberalSearch("moskva"))
+        XCTAssertTrue("Café Zürich".matchesLiberalSearch("cafe zurich"))
+        XCTAssertFalse("北京南站".matchesLiberalSearch("shanghai"))
+    }
+
+    func testCategorySymbolMapperDiffMergeAndGaodeCodes() {
+        let defaults = [
+            CategoryMapping(id: "bar", sfSymbol: "wineglass.fill", emoji: "🍷", label: "Bar", foursquare: [], google: [], yelp: [], mapbox: [], here: [], osm: [], gaode: ["080304"], apple: [])
+        ]
+        let overrides = [
+            "bar": CategoryIconOverride(sfSymbol: "mug.fill", emoji: "🍺")
+        ]
+        let merged = CategorySymbolMapper.mergeOverrides(overrides, onto: defaults)
+        XCTAssertEqual(merged[0].sfSymbol, "mug.fill")
+        XCTAssertEqual(merged[0].emoji, "🍺")
+        XCTAssertEqual(merged[0].gaode, ["080304"], "Bundle provider IDs must remain intact when applying icon overrides")
+
+        // Verify corrected Gaode codes in bundled symbol-map.json
+        XCTAssertEqual(CategorySymbolMapper.shared.resolveIcon(provider: .gaode, categoryIds: ["080304"]), "wineglass.fill")
+        XCTAssertEqual(CategorySymbolMapper.shared.resolveIcon(provider: .gaode, categoryIds: ["050300"]), "bag.fill")
+        XCTAssertEqual(CategorySymbolMapper.shared.resolveIcon(provider: .gaode, categoryIds: ["160100"]), "banknote.fill")
+        XCTAssertEqual(CategorySymbolMapper.shared.resolveIcon(provider: .gaode, categoryIds: ["090600"]), "cross.case.fill")
+        XCTAssertEqual(CategorySymbolMapper.shared.resolveIcon(provider: .gaode, categoryIds: ["110205"]), "cross.fill")
+    }
+
+    func testActivityRulesMinimumPointsToStopAndWorkoutStrayPoint() {
+        let manager = ActivityRulesManager.shared
+        let savedSplitRules = manager.splitRules
+        let savedWorkoutRule = manager.workoutSplitRule
+        defer {
+            manager.splitRules = savedSplitRules
+            manager.workoutSplitRule = savedWorkoutRule
+        }
+        manager.resetSplitRulesToDefaults()
+
+        // 1) Cycling (min=2, stop=8) should NOT be stopped by 5 walking points, SHOULD be stopped by 8 walking points.
+        let start = Date(timeIntervalSince1970: 50_000)
+        func makeActivityPoint(offset: Int, activityKey: String, workout: String? = nil) -> GPXTrackPoint {
+            let pt = GPXTrackPoint(latitude: 60.17 + Double(offset) * 0.0001, longitude: 24.94)
+            pt.time = start.addingTimeInterval(Double(offset) * 5)
+            var ext: [String: String] = [
+                activityKey: "True",
+                GPXExtensionKey.activityConfidence.rawValue: "High"
+            ]
+            if let workout { ext[GPXExtensionKey.workoutType.rawValue] = workout }
+            GPXUtils.updateExtension(for: pt, with: ext)
+            return pt
+        }
+
+        let briefPauseTrack = GPXTrack()
+        let briefSeg = GPXTrackSegment()
+        for i in 0..<10 { briefSeg.add(trackpoint: makeActivityPoint(offset: i, activityKey: "Cycling")) }
+        for i in 10..<15 { briefSeg.add(trackpoint: makeActivityPoint(offset: i, activityKey: "Walking")) } // 5 pts < stop=8
+        for i in 15..<20 { briefSeg.add(trackpoint: makeActivityPoint(offset: i, activityKey: "Cycling")) }
+        briefPauseTrack.add(trackSegment: briefSeg)
+
+        let briefSplit = manager.split(track: briefPauseTrack)
+        XCTAssertEqual(briefSplit.count, 1, "5 walking points must not break a cycling track with minimumPointsToStop=8")
+        XCTAssertEqual(briefSplit[0].type, "cycling")
+
+        let realSwitchTrack = GPXTrack()
+        let switchSeg = GPXTrackSegment()
+        for i in 0..<10 { switchSeg.add(trackpoint: makeActivityPoint(offset: i, activityKey: "Cycling")) }
+        for i in 10..<18 { switchSeg.add(trackpoint: makeActivityPoint(offset: i, activityKey: "Walking")) } // 8 pts >= stop=8
+        realSwitchTrack.add(trackSegment: switchSeg)
+
+        let switchSplit = manager.split(track: realSwitchTrack)
+        XCTAssertEqual(switchSplit.count, 2, "8 walking points should split out of cycling")
+        XCTAssertEqual(switchSplit[0].type, "cycling")
+        XCTAssertEqual(switchSplit[1].type, "walking")
+
+        // 2) Single stray workout point (< min 3) must NOT contaminate a 10-point walking track.
+        let strayWorkoutTrack = GPXTrack()
+        let straySeg = GPXTrackSegment()
+        for i in 0..<10 {
+            straySeg.add(trackpoint: makeActivityPoint(offset: i, activityKey: "Walking", workout: i == 5 ? "running" : nil))
+        }
+        strayWorkoutTrack.add(trackSegment: straySeg)
+        let straySplit = manager.split(track: strayWorkoutTrack)
+        XCTAssertEqual(straySplit.count, 1)
+        XCTAssertEqual(straySplit[0].type, "walking", "Stray single workout point must not override walking track")
+    }
+
+    func testImportPlacesMergedPlacePreservesPrimaryIdPolygonAndIsActive() {
+        let polygon = [Center(latitude: 60.17, longitude: 24.94), Center(latitude: 60.18, longitude: 24.95), Center(latitude: 60.17, longitude: 24.96)]
+        let existing = Place(
+            placeId: "EXISTING-UUID",
+            name: "Home",
+            center: Center(latitude: 60.17, longitude: 24.94),
+            radius: 50,
+            streetAddress: "Existing St 1",
+            googlePlacesId: "G-123",
+            perimeterPolygonPoints: polygon,
+            isActive: false
+        )
+        let imported = Place(
+            placeId: "IMPORTED-UUID",
+            name: "Home",
+            center: Center(latitude: 60.17, longitude: 24.94),
+            radius: 30,
+            foursquareVenueId: "FSQ-999",
+            foursquareCategoryId: "13032"
+        )
+        let options = ImportOptions(
+            ignoreDuplicates: false,
+            addIdToExisting: true,
+            radiusHandling: .smaller,
+            overwriteExistingMetadata: false,
+            mergeMetadata: true,
+            duplicateDistanceThreshold: 20
+        )
+
+        let (merged, changed) = ImportProgressView.mergedPlace(existing: existing, imported: imported, options: options)
+        XCTAssertTrue(changed)
+        XCTAssertEqual(merged.placeId, "EXISTING-UUID", "Primary placeId must stay intact")
+        XCTAssertEqual(merged.previousIds?.compactMap { $0 }, ["IMPORTED-UUID"])
+        XCTAssertEqual(merged.radius, 30)
+        XCTAssertEqual(merged.googlePlacesId, "G-123")
+        XCTAssertEqual(merged.foursquareVenueId, "FSQ-999")
+        XCTAssertEqual(merged.foursquareCategoryId, "13032")
+        XCTAssertEqual(merged.perimeterPolygonPoints?.count, 3)
+        XCTAssertEqual(merged.isActive, false)
+    }
+
+    func testColorToHexHandlesGrayscaleAndSRGB() {
+        XCTAssertEqual(Color.black.toHex(), "#000000")
+        XCTAssertEqual(Color.white.toHex(), "#FFFFFF")
+        XCTAssertNotNil(Color.gray.toHex())
+        XCTAssertEqual(Color(hex: "#1A2B3C")?.toHex(), "#1A2B3C")
+    }
+
+    func testCharacterIsEmojiHandlesWatchHourglassAndRejectsDigits() {
+        XCTAssertTrue(Character("⌚").isEmoji)
+        XCTAssertTrue(Character("⌛").isEmoji)
+        XCTAssertTrue(Character("🍕").isEmoji)
+        XCTAssertTrue(Character("❤️").isEmoji)
+        XCTAssertTrue(Character("✈️").isEmoji)
+        XCTAssertTrue(Character("1️⃣").isEmoji)
+        XCTAssertTrue(Character("⛰").isEmoji)
+        XCTAssertTrue(Character("🇮🇹").isEmoji)
+
+        XCTAssertFalse(Character("1").isEmoji)
+        XCTAssertFalse(Character("0").isEmoji)
+        XCTAssertFalse(Character("A").isEmoji)
+        XCTAssertFalse(Character("1\u{0301}").isEmoji)
+    }
+
+    func testMergeHelpersPreserveUnknownTypeAndFilterExtensions() {
+        let t0 = Date(timeIntervalSince1970: 100_000)
+        let wp = GPXWaypoint(latitude: 60.17, longitude: 24.94)
+        wp.time = t0
+        GPXUtils.updateExtension(for: wp, with: [
+            GPXExtensionKey.placeId.rawValue: "P1",
+            GPXExtensionKey.address.rawValue: "Test St",
+            GPXExtensionKey.steps.rawValue: "10"
+        ])
+
+        let tp = GPXTrackPoint(latitude: 60.171, longitude: 24.941)
+        tp.time = t0.addingTimeInterval(60)
+        GPXUtils.updateExtension(for: tp, with: [
+            GPXExtensionKey.walking.rawValue: "True",
+            GPXExtensionKey.speed.rawValue: "1.5",
+            GPXExtensionKey.steps.rawValue: "25"
+        ])
+        let rawTrack = GPXTrack()
+        rawTrack.type = nil // unknown
+        let seg = GPXTrackSegment()
+        seg.add(trackpoint: tp)
+        rawTrack.add(trackSegment: seg)
+
+        let visitItem = TimelineObject(type: .waypoint, startDate: t0, endDate: t0, name: "Start", steps: 10, points: [wp])
+        let trackItem = TimelineObject(type: .track, startDate: tp.time, endDate: tp.time, trackType: nil, steps: 25, points: [tp], track: rawTrack)
+
+        let mergedTrackObj = MergeHelpers.buildMergedTrackTimelineObject(from: [visitItem, trackItem])
+        XCTAssertNil(mergedTrackObj.trackType, "Unknown track merged with visit must preserve nil unknown trackType")
+        XCTAssertNil(mergedTrackObj.track?.segments.first?.points.first?.extensions?["PlaceId"].text)
+        XCTAssertNil(mergedTrackObj.track?.segments.first?.points.first?.extensions?["Address"].text)
+
+        let mergedVisitObj = MergeHelpers.buildMergedVisitTimelineObject(at: tp, from: [visitItem, trackItem])
+        XCTAssertNil(mergedVisitObj.points.first?.extensions?["Walking"].text)
+        XCTAssertNil(mergedVisitObj.points.first?.extensions?["Speed"].text)
     }
 
     func testNotificationManagerIsUnknownPlace() {
