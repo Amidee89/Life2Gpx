@@ -10,26 +10,36 @@ import SwiftUI
 
 struct Provider: TimelineProvider {
     let userDefaults = UserDefaults(suiteName: "group.DeltaCygniLabs.Life2Gpx")
-    func placeholder(in context: Context) -> SimpleEntry {
-        SimpleEntry(date: Date(), lastUpdateTimestamp: userDefaults?.object(forKey: "lastUpdateTimestamp") as? Date, lastUpdateType: userDefaults?.string(forKey: "lastUpdateType"))
 
+    func placeholder(in context: Context) -> SimpleEntry {
+        SimpleEntry(date: Date(), lastUpdateTimestamp: Date(), lastUpdateType: "Stationary")
     }
     
     func getSnapshot(in context: Context, completion: @escaping (SimpleEntry) -> Void) {
-        let entry = SimpleEntry(date: Date(), lastUpdateTimestamp: userDefaults?.object(forKey: "lastUpdateTimestamp") as? Date, lastUpdateType: userDefaults?.string(forKey: "lastUpdateType"))
-           completion(entry)
+        if context.isPreview {
+            completion(placeholder(in: context))
+            return
+        }
+        let entry = SimpleEntry(
+            date: Date(),
+            lastUpdateTimestamp: userDefaults?.object(forKey: "lastUpdateTimestamp") as? Date,
+            lastUpdateType: userDefaults?.string(forKey: "lastUpdateType")
+        )
+        completion(entry)
     }
     
-    
-     func getTimeline(in context: Context, completion: @escaping (Timeline<SimpleEntry>) -> Void) {
-         let currentDate = Date()
-         let refreshDate = Calendar.current.date(byAdding: .minute, value: 3, to: currentDate)!
-         let entry = SimpleEntry(date: currentDate, lastUpdateTimestamp: userDefaults?.object(forKey: "lastUpdateTimestamp") as? Date, lastUpdateType: userDefaults?.string(forKey: "lastUpdateType"))
+    func getTimeline(in context: Context, completion: @escaping (Timeline<SimpleEntry>) -> Void) {
+        let currentDate = Date()
+        let refreshDate = Calendar.autoupdatingCurrent.date(byAdding: .minute, value: 15, to: currentDate) ?? currentDate.addingTimeInterval(900)
+        let entry = SimpleEntry(
+            date: currentDate,
+            lastUpdateTimestamp: userDefaults?.object(forKey: "lastUpdateTimestamp") as? Date,
+            lastUpdateType: userDefaults?.string(forKey: "lastUpdateType")
+        )
 
-         let timeline = Timeline(entries: [entry], policy: .after(refreshDate))
-         completion(timeline)
-     }
-
+        let timeline = Timeline(entries: [entry], policy: .after(refreshDate))
+        completion(timeline)
+    }
 }
 
 struct SimpleEntry: TimelineEntry {
@@ -52,7 +62,7 @@ struct Lockscreen_WidgetsEntryView : View {
                        Text("\(lastUpdateType)")
                            .font(.caption)
                    }
-                   Text("\(timestamp, formatter: dateFormatter)")
+                   Text(formattedTimestamp(timestamp))
                        .font(.caption)
                } else {
                    Text("Last update not available")
@@ -60,6 +70,14 @@ struct Lockscreen_WidgetsEntryView : View {
            }
         default:
             Text("Not implemented")
+        }
+    }
+
+    private func formattedTimestamp(_ timestamp: Date) -> String {
+        if Calendar.autoupdatingCurrent.isDateInToday(timestamp) {
+            return timeOnlyFormatter.string(from: timestamp)
+        } else {
+            return dateAndTimeFormatter.string(from: timestamp)
         }
     }
 }
@@ -71,12 +89,21 @@ struct Lockscreen_Widgets: Widget {
             Lockscreen_WidgetsEntryView(entry: entry)
                 .containerBackground(.fill.tertiary, for: .widget)
         }
+        .configurationDisplayName("Life2Gpx Status")
+        .description("Shows your latest tracking state and last recorded update time.")
         .supportedFamilies([.accessoryRectangular])
     }
 }
-private let dateFormatter: DateFormatter = {
+private let timeOnlyFormatter: DateFormatter = {
     let formatter = DateFormatter()
     formatter.dateStyle = .none
+    formatter.timeStyle = .short
+    return formatter
+}()
+
+private let dateAndTimeFormatter: DateFormatter = {
+    let formatter = DateFormatter()
+    formatter.dateStyle = .short
     formatter.timeStyle = .short
     return formatter
 }()
