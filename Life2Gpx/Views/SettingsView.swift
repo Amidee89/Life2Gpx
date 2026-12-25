@@ -407,6 +407,8 @@ struct SettingsNotificationsView: View {
     @AppStorage("unknownPlaceNotificationValue") private var unknownPlaceNotificationValue: Int = SettingsManager.shared.unknownPlaceNotificationValue
     @AppStorage("unknownPlaceNotificationUnit") private var unknownPlaceNotificationUnit: String = SettingsManager.shared.unknownPlaceNotificationUnit
     @AppStorage("enableDeadMansSwitch") private var enableDeadMansSwitch: Bool = SettingsManager.shared.enableDeadMansSwitch
+    @State private var dailyActivityRecapTime: Date = SettingsManager.shared.dailyActivityRecapTime
+    @State private var dailyUnknownItemsRecapTime: Date = SettingsManager.shared.dailyUnknownItemsRecapTime
     @FocusState private var valueFieldIsFocused: Bool
 
     var body: some View {
@@ -418,13 +420,11 @@ struct SettingsNotificationsView: View {
                             .fixedSize(horizontal: false, vertical: true)
                         
                         if dailyActivityRecapEnabled {
-                            DatePicker("Notification time", selection: Binding(
-                                get: { SettingsManager.shared.dailyActivityRecapTime },
-                                set: {
-                                    SettingsManager.shared.dailyActivityRecapTime = $0
+                            DatePicker("Notification time", selection: $dailyActivityRecapTime, displayedComponents: .hourAndMinute)
+                                .onChange(of: dailyActivityRecapTime) { _, newValue in
+                                    SettingsManager.shared.dailyActivityRecapTime = newValue
                                     NotificationManager.shared.scheduleOrUpdateDailyRecapNotifications()
                                 }
-                            ), displayedComponents: .hourAndMinute)
                         }
                         
                         Text("Sends a daily notification recapping your visited places, main activities, and total walked steps.")
@@ -438,13 +438,11 @@ struct SettingsNotificationsView: View {
                             .fixedSize(horizontal: false, vertical: true)
                         
                         if dailyUnknownItemsRecapEnabled {
-                            DatePicker("Notification time", selection: Binding(
-                                get: { SettingsManager.shared.dailyUnknownItemsRecapTime },
-                                set: {
-                                    SettingsManager.shared.dailyUnknownItemsRecapTime = $0
+                            DatePicker("Notification time", selection: $dailyUnknownItemsRecapTime, displayedComponents: .hourAndMinute)
+                                .onChange(of: dailyUnknownItemsRecapTime) { _, newValue in
+                                    SettingsManager.shared.dailyUnknownItemsRecapTime = newValue
                                     NotificationManager.shared.scheduleOrUpdateDailyRecapNotifications()
                                 }
-                            ), displayedComponents: .hourAndMinute)
                         }
                         
                         Text("Sends a daily notification with the number of unknown places and unknown track types today.")
@@ -538,6 +536,7 @@ struct SettingsBackupsView: View {
     @AppStorage("localBackupAlwaysRetainOriginal") private var localBackupAlwaysRetainOriginal: Bool = SettingsManager.shared.localBackupAlwaysRetainOriginal
     
     @ObservedObject private var backupManager = iCloudBackupManager.shared
+    @State private var iCloudBackupDailyTime: Date = SettingsManager.shared.iCloudBackupDailyTime
     @FocusState private var valueFieldIsFocused: Bool
 
     private var formattedLastBackupDate: String {
@@ -564,10 +563,10 @@ struct SettingsBackupsView: View {
                     .pickerStyle(SegmentedPickerStyle())
                     
                     if iCloudBackupMode == "daily" {
-                        DatePicker("Backup Time", selection: Binding(
-                            get: { SettingsManager.shared.iCloudBackupDailyTime },
-                            set: { SettingsManager.shared.iCloudBackupDailyTime = $0 }
-                        ), displayedComponents: .hourAndMinute)
+                        DatePicker("Backup Time", selection: $iCloudBackupDailyTime, displayedComponents: .hourAndMinute)
+                            .onChange(of: iCloudBackupDailyTime) { _, newValue in
+                                SettingsManager.shared.iCloudBackupDailyTime = newValue
+                            }
                     } else {
                         VStack(alignment: .leading) {
                             Text("Backup Interval")
@@ -1155,6 +1154,7 @@ struct SettingsLoggingView: View {
     @State private var diagnosticReportShareItem: DiagnosticReportShareItem?
     @State private var diagnosticReportError: String?
     @State private var showDiagnosticReportError = false
+    @State private var isGeneratingReport = false
 
     var body: some View {
         Form {
@@ -1289,8 +1289,17 @@ struct SettingsLoggingView: View {
 
                 HStack {
                     Button(action: resourceLogDump) {
-                        Label("Resource log dump", systemImage: "doc.text.magnifyingglass")
+                        if isGeneratingReport {
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text("Generating log dump...")
+                            }
+                        } else {
+                            Label("Resource log dump", systemImage: "doc.text.magnifyingglass")
+                        }
                     }
+                    .disabled(isGeneratingReport)
                     Spacer()
                     SettingsOpenFolderButton(url: FileManagerUtil.shared.getDumpsLogsDirectory())
                 }
@@ -1308,22 +1317,33 @@ struct SettingsLoggingView: View {
     }
 
     private func resourceLogDump() {
+        guard !isGeneratingReport else { return }
+        isGeneratingReport = true
         ResourceDiagnostics.logRuntime(
             context: "Diagnostics",
             detail: "Manual resource log dump started from Settings."
         )
 
-        do {
-            let reportURL = try ResourceLogDumpBuilder.writeReport()
-            diagnosticReportShareItem = DiagnosticReportShareItem(url: reportURL)
-        } catch {
-            diagnosticReportError = error.localizedDescription
-            showDiagnosticReportError = true
-            LogManager.shared.logData(
-                context: "Diagnostics",
-                content: "Failed to write resource log report: \(error.localizedDescription)",
-                verbosity: 1
-            )
+        let deviceSnapshot = ResourceLogDumpBuilder.DeviceSnapshot.captureOnMainActor()
+        Task.detached(priority: .userInitiated) {
+            do {
+                let reportURL = try ResourceLogDumpBuilder.writeReport(deviceSnapshot: deviceSnapshot)
+                await MainActor.run {
+                    self.isGeneratingReport = false
+                    self.diagnosticReportShareItem = DiagnosticReportShareItem(url: reportURL)
+                }
+            } catch {
+                await MainActor.run {
+                    self.isGeneratingReport = false
+                    self.diagnosticReportError = error.localizedDescription
+                    self.showDiagnosticReportError = true
+                }
+                LogManager.shared.logData(
+                    context: "Diagnostics",
+                    content: "Failed to write resource log report: \(error.localizedDescription)",
+                    verbosity: 1
+                )
+            }
         }
     }
 }

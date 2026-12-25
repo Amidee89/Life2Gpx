@@ -9,6 +9,7 @@ import SwiftUI
 import Photos
 import UIKit
 import AVKit
+import AVFoundation
 
 private func photoScenePhaseDescription(_ phase: ScenePhase) -> String {
     switch phase {
@@ -224,7 +225,7 @@ struct TimelineSquarePhoto: View {
     @Environment(\.scenePhase) private var scenePhase
 
     let photo: TimelinePhoto
-    @ObservedObject var photoStore: TimelinePhotoStore
+    let photoStore: TimelinePhotoStore
     let size: CGFloat
 
     @State private var loadedImage: UIImage?
@@ -288,7 +289,7 @@ struct TimelineLargePhotoThumbnail: View {
     @Environment(\.scenePhase) private var scenePhase
 
     let photo: TimelinePhoto
-    @ObservedObject var photoStore: TimelinePhotoStore
+    let photoStore: TimelinePhotoStore
     let height: CGFloat
 
     @State private var loadedImage: UIImage?
@@ -356,7 +357,7 @@ struct TimelinePhotoViewer: View {
 
     var body: some View {
         NavigationStack {
-            if let initialPhotoID, let firstPhoto = photos.first(where: { $0.id == initialPhotoID }) ?? photos.first {
+            if let firstPhoto = (initialPhotoID.flatMap { id in photos.first(where: { $0.id == id }) }) ?? photos.first {
                 TimelinePhotoDetailView(
                     photos: photos,
                     initialPhotoID: firstPhoto.id,
@@ -395,6 +396,8 @@ struct TimelinePhotoDetailView: View {
     @State private var selectedPhotoID: String
     @State private var loadedFullImagePhotoID: String?
     @State private var fullImage: UIImage?
+    @State private var isLoadingFullImage = false
+    @State private var fullImageLoadFailed = false
     @State private var player: AVPlayer? = nil
     @State private var isPlayingVideo = false
     @State private var isLoadingVideo = false
@@ -451,9 +454,10 @@ struct TimelinePhotoDetailView: View {
             Color.black.ignoresSafeArea()
 
             ZStack {
-                if let displayImage {
+                if let displayImage, let currentPhoto {
                     TimelineZoomableImageView(
                         image: displayImage,
+                        photoID: currentPhoto.id,
                         onDismissRequest: onClose,
                         onShowPreviousPhoto: canShowPreviousPhoto ? showPreviousPhoto : nil,
                         onShowNextPhoto: canShowNextPhoto ? showNextPhoto : nil
@@ -463,6 +467,8 @@ struct TimelinePhotoDetailView: View {
                 if isPlayingVideo, let player {
                     VideoPlayer(player: player)
                         .onAppear {
+                            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
+                            try? AVAudioSession.sharedInstance().setActive(true)
                             player.play()
                         }
                 }
@@ -487,10 +493,19 @@ struct TimelinePhotoDetailView: View {
                     }
                 }
 
-                if !isPlayingVideo && (displayImage == nil || !canShareFullImage) {
+                if !isPlayingVideo && isLoadingFullImage && !canShareFullImage {
                     ProgressView()
                         .progressViewStyle(.circular)
                         .tint(.white)
+                } else if !isPlayingVideo && displayImage == nil && fullImageLoadFailed {
+                    VStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.icloud")
+                            .font(.largeTitle)
+                            .foregroundColor(.white.opacity(0.75))
+                        Text("Unable to load full photo")
+                            .font(.subheadline)
+                            .foregroundColor(.white.opacity(0.75))
+                    }
                 }
             }
             .padding(.bottom, 100)
@@ -541,17 +556,23 @@ struct TimelinePhotoDetailView: View {
             if let cachedImage = photoStore.fullImage(for: currentPhoto) {
                 loadedFullImagePhotoID = photoID
                 fullImage = cachedImage
+                isLoadingFullImage = false
+                fullImageLoadFailed = false
                 return
             }
 
             loadedFullImagePhotoID = photoID
             fullImage = nil
+            isLoadingFullImage = true
+            fullImageLoadFailed = false
 
             let loadedImage = await photoStore.loadFullImage(for: currentPhoto)
-            guard selectedPhotoID == photoID else { return }
+            guard !Task.isCancelled, selectedPhotoID == photoID else { return }
 
             loadedFullImagePhotoID = photoID
             fullImage = loadedImage
+            isLoadingFullImage = false
+            fullImageLoadFailed = (loadedImage == nil)
         }
         .onChange(of: scenePhase) { oldPhase, newPhase in
             photoStore.setSceneSuspended(newPhase != .active, reason: "TimelinePhotoDetailView scene phase \(photoScenePhaseDescription(oldPhase)) -> \(photoScenePhaseDescription(newPhase))")
@@ -594,18 +615,24 @@ struct TimelinePhotoDetailView: View {
     }
 
     private func playVideo(for photo: TimelinePhoto) async {
-        guard scenePhase == .active else { return }
+        guard scenePhase == .active, !isLoadingVideo else { return }
         let photoID = photo.id
         isLoadingVideo = true
+        defer {
+            if selectedPhotoID == photoID {
+                isLoadingVideo = false
+            }
+        }
         if let playerItem = await photoStore.loadVideoAsset(for: photo) {
-            guard selectedPhotoID == photoID else { return }
+            guard selectedPhotoID == photoID, scenePhase == .active else { return }
+            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
+            try? AVAudioSession.sharedInstance().setActive(true)
             let newPlayer = AVPlayer(playerItem: playerItem)
             self.player = newPlayer
             withAnimation(.easeInOut(duration: 0.25)) {
                 self.isPlayingVideo = true
             }
         }
-        isLoadingVideo = false
     }
 
     private func showPreviousPhoto() {
@@ -685,6 +712,7 @@ struct TimelinePhotoCarousel: View {
 
 struct TimelineZoomableImageView: UIViewRepresentable {
     let image: UIImage
+    let photoID: String
     let onDismissRequest: () -> Void
     let onShowPreviousPhoto: (() -> Void)?
     let onShowNextPhoto: (() -> Void)?
@@ -701,7 +729,7 @@ struct TimelineZoomableImageView: UIViewRepresentable {
         uiView.onDismissRequest = onDismissRequest
         uiView.onShowPreviousPhoto = onShowPreviousPhoto
         uiView.onShowNextPhoto = onShowNextPhoto
-        uiView.setImage(image)
+        uiView.setImage(image, photoID: photoID)
     }
 }
 
@@ -709,6 +737,7 @@ class ZoomableImageContainerView: UIView, UIScrollViewDelegate, UIGestureRecogni
     private let scrollView = UIScrollView()
     private let imageView = UIImageView()
     private var currentImage: UIImage?
+    private var currentPhotoID: String?
     private var needsZoomReset = true
     private var lastBoundsSize: CGSize = .zero
     
@@ -732,11 +761,15 @@ class ZoomableImageContainerView: UIView, UIScrollViewDelegate, UIGestureRecogni
         configure()
     }
 
-    func setImage(_ image: UIImage) {
+    func setImage(_ image: UIImage, photoID: String) {
+        let isSamePhoto = (currentPhotoID == photoID)
+        currentPhotoID = photoID
         if currentImage !== image {
             currentImage = image
             imageView.image = image
-            needsZoomReset = true
+            if !isSamePhoto {
+                needsZoomReset = true
+            }
         }
         setNeedsLayout()
     }

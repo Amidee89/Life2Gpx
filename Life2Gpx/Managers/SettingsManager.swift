@@ -1,5 +1,6 @@
 import Foundation
 import CoreLocation
+import Security
 
 /// How the app decides whether MapKit is using GCJ-02 (Gaode) or WGS-84 tiles.
 enum MapCoordinateSystemMode: String, CaseIterable, Identifiable {
@@ -302,8 +303,8 @@ class SettingsManager {
     private let visuallyConnectTracksModeKey = "visuallyConnectTracksMode"
     
     private init() {
-        registerDefaults()
         migrateOldSettings()
+        registerDefaults()
     }
     
     private func registerDefaults() {
@@ -978,12 +979,81 @@ class SettingsManager {
         set { defaults.set(newValue, forKey: logFitnessDataKey) }
     }
 
+    private static let keychainService = "com.life2gpx.apikeys"
+
     func apiKey(for provider: PlaceProvider) -> String {
-        return defaults.string(forKey: provider.settingsKey) ?? ""
+        if let keychainValue = readKeychainValue(account: provider.settingsKey) {
+            return keychainValue
+        }
+        // Transparent one-time migration from legacy UserDefaults storage to Keychain.
+        if let legacyValue = defaults.string(forKey: provider.settingsKey), !legacyValue.isEmpty {
+            if saveKeychainValue(legacyValue, account: provider.settingsKey) {
+                defaults.removeObject(forKey: provider.settingsKey)
+            }
+            return legacyValue
+        }
+        return ""
     }
 
     func setApiKey(_ key: String, for provider: PlaceProvider) {
-        defaults.set(key, forKey: provider.settingsKey)
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            deleteKeychainValue(account: provider.settingsKey)
+            defaults.removeObject(forKey: provider.settingsKey)
+            return
+        }
+        if saveKeychainValue(trimmed, account: provider.settingsKey) {
+            defaults.removeObject(forKey: provider.settingsKey)
+        } else {
+            // Fallback for environments lacking Keychain entitlements (e.g. unsigned test runner).
+            defaults.set(trimmed, forKey: provider.settingsKey)
+        }
+    }
+
+    private func readKeychainValue(account: String) -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.keychainService,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess, let data = result as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    @discardableResult
+    private func saveKeychainValue(_ value: String, account: String) -> Bool {
+        guard let data = value.data(using: .utf8) else { return false }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.keychainService,
+            kSecAttrAccount as String: account
+        ]
+        let attributes: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock
+        ]
+        let updateStatus = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        if updateStatus == errSecSuccess {
+            return true
+        }
+        var addQuery = query
+        addQuery[kSecValueData as String] = data
+        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+        let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+        return addStatus == errSecSuccess
+    }
+
+    private func deleteKeychainValue(account: String) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.keychainService,
+            kSecAttrAccount as String: account
+        ]
+        SecItemDelete(query as CFDictionary)
     }
 } 
 import Foundation
@@ -1229,22 +1299,33 @@ extension Color {
 
     func toHex() -> String? {
         let uic = UIColor(self)
-        guard let components = uic.cgColor.components, components.count >= 3 else {
-            return nil
-        }
-        let r = Float(components[0])
-        let g = Float(components[1])
-        let b = Float(components[2])
-        var a = Float(1.0)
+        var r: CGFloat = 0
+        var g: CGFloat = 0
+        var b: CGFloat = 0
+        var a: CGFloat = 1
 
-        if components.count >= 4 {
-            a = Float(components[3])
+        if !uic.getRed(&r, green: &g, blue: &b, alpha: &a) {
+            guard let srgb = CGColorSpace(name: CGColorSpace.sRGB),
+                  let converted = uic.cgColor.converted(to: srgb, intent: .defaultIntent, options: nil),
+                  let components = converted.components,
+                  components.count >= 3 else {
+                return nil
+            }
+            r = components[0]
+            g = components[1]
+            b = components[2]
+            a = components.count >= 4 ? components[3] : 1.0
         }
 
-        if a != Float(1.0) {
-            return String(format: "#%02lX%02lX%02lX%02lX", lroundf(r * 255), lroundf(g * 255), lroundf(b * 255), lroundf(a * 255))
+        let cr = Float(min(max(r, 0), 1))
+        let cg = Float(min(max(g, 0), 1))
+        let cb = Float(min(max(b, 0), 1))
+        let ca = Float(min(max(a, 0), 1))
+
+        if ca < 1.0 {
+            return String(format: "#%02lX%02lX%02lX%02lX", lroundf(cr * 255), lroundf(cg * 255), lroundf(cb * 255), lroundf(ca * 255))
         } else {
-            return String(format: "#%02lX%02lX%02lX", lroundf(r * 255), lroundf(g * 255), lroundf(b * 255))
+            return String(format: "#%02lX%02lX%02lX", lroundf(cr * 255), lroundf(cg * 255), lroundf(cb * 255))
         }
     }
 }

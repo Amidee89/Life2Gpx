@@ -3,8 +3,15 @@ import UIKit
 
 extension Character {
     var isEmoji: Bool {
-        guard let scalar = unicodeScalars.first else { return false }
-        return scalar.properties.isEmoji && (scalar.value > 0x238C || unicodeScalars.count > 1)
+        let scalars = unicodeScalars
+        guard let first = scalars.first else { return false }
+        if first.properties.isEmojiPresentation {
+            return true
+        }
+        guard first.properties.isEmoji else { return false }
+        // Accept text-default emoji symbols (>= U+2300, e.g. ⌚/⌛/⛰/⛩/☀️) or ASCII/low codepoints
+        // explicitly styled as emoji via variation selector FE0F or combining enclosing keycap 20E3.
+        return first.value >= 0x2300 || scalars.contains { $0.value == 0xFE0F || $0.value == 0x20E3 }
     }
 }
 

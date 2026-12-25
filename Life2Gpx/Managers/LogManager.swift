@@ -6,24 +6,39 @@ class LogManager {
     private let fileManager = FileManager.default
     private let queue = DispatchQueue(label: "com.life2gpx.logmanager", qos: .background)
     
-    private var writeCount = 0
+    // Accessed strictly on `queue`
+    private var writeCountsByPath: [String: Int] = [:]
+
+    private let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "HH:mm:ss.SSS"
+        return f
+    }()
+
+    private let locationTimestampFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS O"
+        return f
+    }()
+
+    private let fileDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        return f
+    }()
     
     private init() {
         queue.async {
-            self.enforceRetentionPolicies()
+            self.enforceRetentionPoliciesOnQueue()
         }
     }
 
     func logLocation(_ location: CLLocation) {
         guard SettingsManager.shared.logAllReceivedPositions else { return }
-        
-        let dateFormatter = DateFormatter()
-        dateFormatter.dateFormat = "HH:mm:ss.SSS"
-        let logTimestamp = dateFormatter.string(from: Date())
-        
-        let locFormatter = DateFormatter()
-        locFormatter.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS O"
-        let locTimestamp = locFormatter.string(from: location.timestamp)
+        let now = Date()
         
         var details = [String]()
         details.append(String(format: "<%+.6f,%+.6f>", location.coordinate.latitude, location.coordinate.longitude))
@@ -51,135 +66,38 @@ class LogManager {
         }
         
         let detailsStr = details.joined(separator: ", ")
-        let logMessage = "[\(logTimestamp)] \(detailsStr) @ \(locTimestamp)\n"
+        let locTimestampDate = location.timestamp
         
         queue.async {
-            self.writeLocationLog(logMessage)
-        }
-    }
-
-    private func writeLocationLog(_ message: String) {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd"
-        let fileName = formatter.string(from: Date()) + ".log"
-        
-        let logsDirectory = FileManagerUtil.shared.getLocationLogsDirectory()
-        let logFileURL = logsDirectory.appendingPathComponent(fileName)
-        
-        if let data = message.data(using: .utf8) {
-            if fileManager.fileExists(atPath: logFileURL.path) {
-                if let fileHandle = try? FileHandle(forWritingTo: logFileURL) {
-                    fileHandle.seekToEndOfFile()
-                    fileHandle.write(data)
-                    fileHandle.closeFile()
-                } else {
-                    print("[V1] Could not open file handle for \(logFileURL.path)")
-                }
-            } else {
-                do {
-                    try message.write(to: logFileURL, atomically: true, encoding: .utf8)
-                } catch {
-                    print("[V1] Failed to write to \(logFileURL.path): \(error)")
-                }
-            }
-        }
-        
-        // Use the same size limit logic for location logs
-        writeCount += 1
-        if writeCount % 50 == 0 {
-            enforceSizeLimit(for: logFileURL)
+            let logTimestamp = self.timeFormatter.string(from: now)
+            let locTimestamp = self.locationTimestampFormatter.string(from: locTimestampDate)
+            let logMessage = "[\(logTimestamp)] \(detailsStr) @ \(locTimestamp)\n"
+            let url = self.dailyLogURL(in: FileManagerUtil.shared.getLocationLogsDirectory(), date: now)
+            self.appendLine(logMessage, to: url)
         }
     }
 
     func logMotionData(message: String) {
         guard SettingsManager.shared.logMotionData else { return }
-        
-        let dateFormatter = DateFormatter()
-        dateFormatter.dateFormat = "HH:mm:ss.SSS"
-        let logTimestamp = dateFormatter.string(from: Date())
-        
-        let logMessage = "[\(logTimestamp)] \(message)\n"
+        let now = Date()
         
         queue.async {
-            self.writeMotionLog(logMessage)
-        }
-    }
-
-    private func writeMotionLog(_ message: String) {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd"
-        let fileName = formatter.string(from: Date()) + ".log"
-        
-        let logsDirectory = FileManagerUtil.shared.getMotionLogsDirectory()
-        let logFileURL = logsDirectory.appendingPathComponent(fileName)
-        
-        if let data = message.data(using: .utf8) {
-            if fileManager.fileExists(atPath: logFileURL.path) {
-                if let fileHandle = try? FileHandle(forWritingTo: logFileURL) {
-                    fileHandle.seekToEndOfFile()
-                    fileHandle.write(data)
-                    fileHandle.closeFile()
-                } else {
-                    print("[V1] Could not open file handle for \(logFileURL.path)")
-                }
-            } else {
-                do {
-                    try message.write(to: logFileURL, atomically: true, encoding: .utf8)
-                } catch {
-                    print("[V1] Failed to write to \(logFileURL.path): \(error)")
-                }
-            }
-        }
-        
-        writeCount += 1
-        if writeCount % 50 == 0 {
-            enforceSizeLimit(for: logFileURL)
+            let logTimestamp = self.timeFormatter.string(from: now)
+            let logMessage = "[\(logTimestamp)] \(message)\n"
+            let url = self.dailyLogURL(in: FileManagerUtil.shared.getMotionLogsDirectory(), date: now)
+            self.appendLine(logMessage, to: url)
         }
     }
 
     func logFitnessData(message: String) {
         guard SettingsManager.shared.logFitnessData else { return }
-        
-        let dateFormatter = DateFormatter()
-        dateFormatter.dateFormat = "HH:mm:ss.SSS"
-        let logTimestamp = dateFormatter.string(from: Date())
-        
-        let logMessage = "[\(logTimestamp)] \(message)\n"
+        let now = Date()
         
         queue.async {
-            self.writeFitnessLog(logMessage)
-        }
-    }
-
-    private func writeFitnessLog(_ message: String) {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd"
-        let fileName = formatter.string(from: Date()) + ".log"
-        
-        let logsDirectory = FileManagerUtil.shared.getFitnessLogsDirectory()
-        let logFileURL = logsDirectory.appendingPathComponent(fileName)
-        
-        if let data = message.data(using: .utf8) {
-            if fileManager.fileExists(atPath: logFileURL.path) {
-                if let fileHandle = try? FileHandle(forWritingTo: logFileURL) {
-                    fileHandle.seekToEndOfFile()
-                    fileHandle.write(data)
-                    fileHandle.closeFile()
-                } else {
-                    print("[V1] Could not open file handle for \(logFileURL.path)")
-                }
-            } else {
-                do {
-                    try message.write(to: logFileURL, atomically: true, encoding: .utf8)
-                } catch {
-                    print("[V1] Failed to write to \(logFileURL.path): \(error)")
-                }
-            }
-        }
-        
-        writeCount += 1
-        if writeCount % 50 == 0 {
-            enforceSizeLimit(for: logFileURL)
+            let logTimestamp = self.timeFormatter.string(from: now)
+            let logMessage = "[\(logTimestamp)] \(message)\n"
+            let url = self.dailyLogURL(in: FileManagerUtil.shared.getFitnessLogsDirectory(), date: now)
+            self.appendLine(logMessage, to: url)
         }
     }
 
@@ -189,57 +107,52 @@ class LogManager {
             return
         }
 
-        let dateFormatter = DateFormatter()
-        dateFormatter.dateFormat = "HH:mm:ss.SSS"
-        let timestamp = dateFormatter.string(from: Date())
-        let sanitizedContent = content.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ")
-        let logMessage = "\(context) [V\(verbosity)] - \(timestamp) - \(sanitizedContent)\n"
+        let now = Date()
+        let sanitizedContent = content
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
         
         queue.async {
-            self.writeLog(logMessage)
+            let timestamp = self.timeFormatter.string(from: now)
+            let logMessage = "\(context) [V\(verbosity)] - \(timestamp) - \(sanitizedContent)\n"
+            let url = self.dailyLogURL(in: FileManagerUtil.shared.getAppLogsDirectory(), date: now)
+            self.appendLine(logMessage, to: url)
         }
-    }
-    
-    private func getLogFileURL() -> URL {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd"
-        let fileName = formatter.string(from: Date()) + ".log"
-        
-        let logsDirectory = FileManagerUtil.shared.getAppLogsDirectory()
-        return logsDirectory.appendingPathComponent(fileName)
     }
 
-    private func writeLog(_ message: String) {
-        let logFileURL = getLogFileURL()
-        
-        if let data = message.data(using: .utf8) {
+    private func dailyLogURL(in directory: URL, date: Date) -> URL {
+        fileDateFormatter.timeZone = Calendar.autoupdatingCurrent.timeZone
+        let fileName = fileDateFormatter.string(from: date) + ".log"
+        return directory.appendingPathComponent(fileName)
+    }
+
+    private func appendLine(_ message: String, to logFileURL: URL) {
+        guard let data = message.data(using: .utf8) else { return }
+
+        do {
             if fileManager.fileExists(atPath: logFileURL.path) {
-                if let fileHandle = try? FileHandle(forWritingTo: logFileURL) {
-                    fileHandle.seekToEndOfFile()
-                    fileHandle.write(data)
-                    fileHandle.closeFile()
-                } else {
-                    print("[V1] Could not open file handle for \(logFileURL.path)")
-                }
+                let fileHandle = try FileHandle(forWritingTo: logFileURL)
+                defer { try? fileHandle.close() }
+                _ = try fileHandle.seekToEnd()
+                try fileHandle.write(contentsOf: data)
             } else {
-                do {
-                    try message.write(to: logFileURL, atomically: true, encoding: .utf8)
-                } catch {
-                    print("[V1] Failed to write to \(logFileURL.path): \(error)")
-                }
+                try data.write(to: logFileURL, options: .atomic)
             }
+        } catch {
+            print("[V1] Failed to write to \(logFileURL.path): \(error)")
         }
-        
-        writeCount += 1
-        // Periodically check size to enforce limit without impacting performance on every single log line
-        if writeCount % 50 == 0 {
+
+        let path = logFileURL.path
+        let count = (writeCountsByPath[path] ?? 0) + 1
+        writeCountsByPath[path] = count
+        if count % 50 == 0 {
             enforceSizeLimit(for: logFileURL)
         }
     }
     
     private func enforceSizeLimit(for fileURL: URL) {
         let limitMB = SettingsManager.shared.logSizeLimitMB
-        if limitMB == -1 { return } // Infinite
+        guard limitMB > 0 else { return } // -1 = Infinite, <= 0 = disabled
         
         let maxBytes = UInt64(limitMB) * 1024 * 1024
         guard let attributes = try? fileManager.attributesOfItem(atPath: fileURL.path),
@@ -248,49 +161,89 @@ class LogManager {
             return
         }
         
-        // To be performant, if we hit the limit, we discard the oldest 20% of the log file so we don't have to trim continuously.
+        // Discard oldest 20% by streaming in small chunks to a temporary file so peak RAM stays tiny.
         let targetBytes = UInt64(Double(maxBytes) * 0.8)
         let bytesToDrop = fileSize > targetBytes ? fileSize - targetBytes : 0
         guard bytesToDrop > 0 else { return }
-        
-        guard let fileHandle = try? FileHandle(forReadingFrom: fileURL) else { return }
-        
-        fileHandle.seek(toFileOffset: bytesToDrop)
-        let data = fileHandle.readDataToEndOfFile()
-        fileHandle.closeFile()
-        
-        if let newlineIndex = data.firstIndex(of: UInt8(ascii: "\n")) {
-            let validData = data.subdata(in: (newlineIndex + 1)..<data.count)
-            try? validData.write(to: fileURL, options: .atomic)
-        } else {
-            try? data.write(to: fileURL, options: .atomic)
+
+        let tempURL = fileURL.deletingLastPathComponent()
+            .appendingPathComponent(".\(fileURL.lastPathComponent).trim-\(UUID().uuidString)")
+        defer { try? fileManager.removeItem(at: tempURL) }
+
+        do {
+            let reader = try FileHandle(forReadingFrom: fileURL)
+            defer { try? reader.close() }
+            try reader.seek(toOffset: bytesToDrop)
+
+            fileManager.createFile(atPath: tempURL.path, contents: nil)
+            let writer = try FileHandle(forWritingTo: tempURL)
+            defer { try? writer.close() }
+
+            let chunkSize = 64 * 1024
+            var alignedToNewline = false
+
+            while let chunk = try reader.read(upToCount: chunkSize), !chunk.isEmpty {
+                if !alignedToNewline {
+                    if let newlineIndex = chunk.firstIndex(of: UInt8(ascii: "\n")) {
+                        let start = chunk.index(after: newlineIndex)
+                        if start < chunk.endIndex {
+                            try writer.write(contentsOf: chunk[start..<chunk.endIndex])
+                        }
+                        alignedToNewline = true
+                    }
+                    // If no newline found in this chunk yet, continue skipping until the next line boundary
+                    // (unless we've already exceeded a single chunk without newlines, then keep remaining data).
+                    else if chunk.count < chunkSize {
+                        try writer.write(contentsOf: chunk)
+                        alignedToNewline = true
+                    }
+                } else {
+                    try writer.write(contentsOf: chunk)
+                }
+            }
+
+            try writer.synchronize()
+            try writer.close()
+            try reader.close()
+
+            _ = try fileManager.replaceItemAt(fileURL, withItemAt: tempURL)
+        } catch {
+            print("[V1] Failed to trim log file \(fileURL.path): \(error)")
         }
     }
 
     func enforceRetentionPolicies() {
+        queue.async {
+            self.enforceRetentionPoliciesOnQueue()
+        }
+    }
+
+    private func enforceRetentionPoliciesOnQueue() {
         let retentionDays = SettingsManager.shared.logRetentionDays
-        if retentionDays == -1 { return }
+        guard retentionDays > 0 else { return }
         
-        let directories = [
-            FileManagerUtil.shared.getAppLogsDirectory(),
-            FileManagerUtil.shared.getLocationLogsDirectory(),
-            FileManagerUtil.shared.getMotionLogsDirectory(),
-            FileManagerUtil.shared.getFitnessLogsDirectory()
+        let targets: [(directory: URL, extensions: Set<String>)] = [
+            (FileManagerUtil.shared.getAppLogsDirectory(), ["log"]),
+            (FileManagerUtil.shared.getLocationLogsDirectory(), ["log"]),
+            (FileManagerUtil.shared.getMotionLogsDirectory(), ["log"]),
+            (FileManagerUtil.shared.getFitnessLogsDirectory(), ["log"]),
+            (FileManagerUtil.shared.getResourcesLogsDirectory(), ["jsonl"]),
+            (FileManagerUtil.shared.getDumpsLogsDirectory(), ["txt"])
         ]
         
         let cutoffDate = Calendar.current.date(byAdding: .day, value: -retentionDays, to: Date()) ?? Date()
         
-        for logsDirectory in directories {
-            guard let files = try? fileManager.contentsOfDirectory(at: logsDirectory, includingPropertiesForKeys: [.creationDateKey], options: .skipsHiddenFiles) else { continue }
+        for target in targets {
+            guard let files = try? fileManager.contentsOfDirectory(
+                at: target.directory,
+                includingPropertiesForKeys: [.contentModificationDateKey, .creationDateKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
             
-            let logFiles = files.filter { $0.pathExtension == "log" }
-            
-            for file in logFiles {
-                if let attributes = try? fileManager.attributesOfItem(atPath: file.path),
-                   let creationDate = attributes[.creationDate] as? Date {
-                    if creationDate < cutoffDate {
-                        try? fileManager.removeItem(at: file)
-                    }
+            for file in files where target.extensions.contains(file.pathExtension.lowercased()) {
+                let values = try? file.resourceValues(forKeys: [.contentModificationDateKey, .creationDateKey])
+                if let fileDate = values?.contentModificationDate ?? values?.creationDate, fileDate < cutoffDate {
+                    try? fileManager.removeItem(at: file)
                 }
             }
         }

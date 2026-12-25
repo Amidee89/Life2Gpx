@@ -208,7 +208,33 @@ final class DiagnosticsStateStore {
 }
 
 enum ResourceLogDumpBuilder {
-    static func writeReport(trigger: String = "manual settings button") throws -> URL {
+    struct DeviceSnapshot: Sendable {
+        let model: String
+        let systemName: String
+        let systemVersion: String
+        let screenWidth: Int
+        let screenHeight: Int
+        let screenScale: CGFloat
+
+        @MainActor
+        static func captureOnMainActor() -> DeviceSnapshot {
+            let device = UIDevice.current
+            let screen = UIScreen.main
+            return DeviceSnapshot(
+                model: device.model,
+                systemName: device.systemName,
+                systemVersion: device.systemVersion,
+                screenWidth: Int(screen.bounds.width),
+                screenHeight: Int(screen.bounds.height),
+                screenScale: screen.scale
+            )
+        }
+    }
+
+    static func writeReport(
+        trigger: String = "manual settings button",
+        deviceSnapshot: DeviceSnapshot? = nil
+    ) throws -> URL {
         LogManager.shared.logData(
             context: "Diagnostics",
             content: "Resource log report requested. trigger=\(trigger)",
@@ -220,9 +246,10 @@ enum ResourceLogDumpBuilder {
         try FileManager.default.createDirectory(at: reportsDirectory, withIntermediateDirectories: true)
 
         let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
         let reportURL = reportsDirectory.appendingPathComponent("Life2Gpx-resource-dump-\(formatter.string(from: Date())).txt")
-        try buildReport(trigger: trigger).write(to: reportURL, atomically: true, encoding: .utf8)
+        try buildReport(trigger: trigger, deviceSnapshot: deviceSnapshot).write(to: reportURL, atomically: true, encoding: .utf8)
 
         LogManager.shared.logData(
             context: "Diagnostics",
@@ -232,12 +259,10 @@ enum ResourceLogDumpBuilder {
         return reportURL
     }
 
-    private static func buildReport(trigger: String) -> String {
+    private static func buildReport(trigger: String, deviceSnapshot: DeviceSnapshot?) -> String {
         var lines: [String] = []
         let bundle = Bundle.main
-        let device = UIDevice.current
         let processInfo = ProcessInfo.processInfo
-        let screen = UIScreen.main
 
         lines.append("Life2Gpx Resource Log Report")
         lines.append("Generated: \(Date())")
@@ -252,11 +277,18 @@ enum ResourceLogDumpBuilder {
         lines.append("")
 
         lines.append("Device")
-        lines.append("model=\(device.model) system=\(device.systemName) \(device.systemVersion)")
-        lines.append("physicalMemoryMB=\(processInfo.physicalMemory / 1_048_576)")
-        lines.append("processorCount=\(processInfo.processorCount) activeProcessorCount=\(processInfo.activeProcessorCount)")
-        lines.append("lowPowerMode=\(processInfo.isLowPowerModeEnabled) thermal=\(thermalStateDescription(processInfo.thermalState))")
-        lines.append("screenBounds=\(Int(screen.bounds.width))x\(Int(screen.bounds.height)) scale=\(screen.scale)")
+        if let deviceSnapshot {
+            lines.append("model=\(deviceSnapshot.model) system=\(deviceSnapshot.systemName) \(deviceSnapshot.systemVersion)")
+            lines.append("physicalMemoryMB=\(processInfo.physicalMemory / 1_048_576)")
+            lines.append("processorCount=\(processInfo.processorCount) activeProcessorCount=\(processInfo.activeProcessorCount)")
+            lines.append("lowPowerMode=\(processInfo.isLowPowerModeEnabled) thermal=\(thermalStateDescription(processInfo.thermalState))")
+            lines.append("screenBounds=\(deviceSnapshot.screenWidth)x\(deviceSnapshot.screenHeight) scale=\(deviceSnapshot.screenScale)")
+        } else {
+            lines.append("osVersion=\(processInfo.operatingSystemVersionString)")
+            lines.append("physicalMemoryMB=\(processInfo.physicalMemory / 1_048_576)")
+            lines.append("processorCount=\(processInfo.processorCount) activeProcessorCount=\(processInfo.activeProcessorCount)")
+            lines.append("lowPowerMode=\(processInfo.isLowPowerModeEnabled) thermal=\(thermalStateDescription(processInfo.thermalState))")
+        }
         lines.append("")
 
         lines.append("Runtime")
@@ -356,16 +388,27 @@ enum ResourceLogDumpBuilder {
         guard let handle = try? FileHandle(forReadingFrom: url) else {
             return "(could not open log)"
         }
-        defer { handle.closeFile() }
+        defer { try? handle.close() }
 
         let attributes = (try? FileManager.default.attributesOfItem(atPath: url.path)) ?? [:]
         let size = (attributes[.size] as? NSNumber)?.uint64Value ?? 0
-        if size > maxBytes {
-            handle.seek(toFileOffset: size - maxBytes)
+        let truncated = size > maxBytes
+        if truncated {
+            try? handle.seek(toOffset: size - maxBytes)
         }
-        let data = handle.readDataToEndOfFile()
-        let prefix = size > maxBytes ? "(log truncated to final \(maxBytes) bytes)\n" : ""
-        return prefix + (String(data: data, encoding: .utf8) ?? "(log is not valid UTF-8)")
+        guard let rawData = try? handle.readToEnd() ?? Data() else {
+            return "(could not read log)"
+        }
+        // When truncated mid-line/mid-UTF8 sequence, advance past the first newline so decoding starts cleanly.
+        let data: Data
+        if truncated, let newlineIdx = rawData.firstIndex(of: UInt8(ascii: "\n")) {
+            let nextIdx = rawData.index(after: newlineIdx)
+            data = nextIdx < rawData.endIndex ? Data(rawData[nextIdx...]) : rawData
+        } else {
+            data = rawData
+        }
+        let prefix = truncated ? "(log truncated to final \(maxBytes) bytes)\n" : ""
+        return prefix + String(decoding: data, as: UTF8.self)
     }
 
     private static func thermalStateDescription(_ state: ProcessInfo.ThermalState) -> String {
