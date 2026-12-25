@@ -15,17 +15,26 @@ struct EditPlaceView: View {
     )
     @State private var isFavorite: Bool
     @State private var lastVisited: Date
+    @State private var didEditLastVisited: Bool = false
     @State private var customIcon: String
     @State private var facebookPlaceId: String
     @State private var mapboxPlaceId: String
+    @State private var mapboxCategoryId: String
     @State private var foursquareVenueId: String
     @State private var foursquareCategoryId: String
     @State private var googlePlacesId: String
+    @State private var googlePlacesCategoryId: String
     @State private var yelpId: String
+    @State private var yelpCategoryId: String
     @State private var applePlaceId: String
+    @State private var appleCategoryId: String
     @State private var osmNodeId: String
+    @State private var osmCategoryId: String
     @State private var herePlaceId: String
+    @State private var hereCategoryId: String
     @State private var gaodePlaceId: String
+    @State private var gaodeCategoryId: String
+    @State private var isSaving: Bool = false
     @State private var latitudeString: String
     @State private var longitudeString: String
     @State private var isPolygonMode: Bool
@@ -87,14 +96,21 @@ struct EditPlaceView: View {
         
         _facebookPlaceId = State(initialValue: place.facebookPlaceId ?? "")
         _mapboxPlaceId = State(initialValue: place.mapboxPlaceId ?? "")
+        _mapboxCategoryId = State(initialValue: place.mapboxCategoryId ?? "")
         _foursquareVenueId = State(initialValue: place.foursquareVenueId ?? "")
         _foursquareCategoryId = State(initialValue: place.foursquareCategoryId ?? "")
         _googlePlacesId = State(initialValue: place.googlePlacesId ?? "")
+        _googlePlacesCategoryId = State(initialValue: place.googlePlacesCategoryId ?? "")
         _yelpId = State(initialValue: place.yelpId ?? "")
+        _yelpCategoryId = State(initialValue: place.yelpCategoryId ?? "")
         _applePlaceId = State(initialValue: place.applePlaceId ?? "")
+        _appleCategoryId = State(initialValue: place.appleCategoryId ?? "")
         _osmNodeId = State(initialValue: place.osmNodeId ?? "")
+        _osmCategoryId = State(initialValue: place.osmCategoryId ?? "")
         _herePlaceId = State(initialValue: place.herePlaceId ?? "")
+        _hereCategoryId = State(initialValue: place.hereCategoryId ?? "")
         _gaodePlaceId = State(initialValue: place.gaodePlaceId ?? "")
+        _gaodeCategoryId = State(initialValue: place.gaodeCategoryId ?? "")
         
         _latitudeString = State(initialValue: String(format: "%.6f", place.centerCoordinate.latitude))
         _longitudeString = State(initialValue: String(format: "%.6f", place.centerCoordinate.longitude))
@@ -137,10 +153,11 @@ struct EditPlaceView: View {
     private func logSliderValue(from radius: Int) -> Double {
         let minRadius = 5.0
         let maxRadius = 2000.0
+        let clampedRadius = max(minRadius, min(maxRadius, Double(radius)))
         let minLog = log(minRadius)
         let maxLog = log(maxRadius)
         
-        return (log(Double(radius)) - minLog) / (maxLog - minLog)
+        return (log(clampedRadius) - minLog) / (maxLog - minLog)
     }
 
     private func radiusFromLogSlider(_ value: Double) -> Int {
@@ -194,13 +211,16 @@ struct EditPlaceView: View {
                     .pickerStyle(SegmentedPickerStyle())
                     .onChange(of: isPolygonMode) { _, newValue in
                         if newValue && polygonPoints.isEmpty {
-                            let radiusDegrees = Double(radius) / 111320.0
+                            let radiusDegreesLat = Double(max(radius, 5)) / 111320.0
+                            let cosLat = max(1e-6, abs(cos(center.latitude * .pi / 180.0)))
+                            let radiusDegreesLon = radiusDegreesLat / cosLat
                             polygonPoints = [
-                                CLLocationCoordinate2D(latitude: center.latitude + radiusDegrees, longitude: center.longitude - radiusDegrees),
-                                CLLocationCoordinate2D(latitude: center.latitude + radiusDegrees, longitude: center.longitude + radiusDegrees),
-                                CLLocationCoordinate2D(latitude: center.latitude - radiusDegrees, longitude: center.longitude + radiusDegrees),
-                                CLLocationCoordinate2D(latitude: center.latitude - radiusDegrees, longitude: center.longitude - radiusDegrees)
+                                CLLocationCoordinate2D(latitude: center.latitude + radiusDegreesLat, longitude: center.longitude - radiusDegreesLon),
+                                CLLocationCoordinate2D(latitude: center.latitude + radiusDegreesLat, longitude: center.longitude + radiusDegreesLon),
+                                CLLocationCoordinate2D(latitude: center.latitude - radiusDegreesLat, longitude: center.longitude + radiusDegreesLon),
+                                CLLocationCoordinate2D(latitude: center.latitude - radiusDegreesLat, longitude: center.longitude - radiusDegreesLon)
                             ]
+                            updatePolygonCenter()
                         }
                     }
                     ZStack(alignment: .top) {
@@ -229,11 +249,13 @@ struct EditPlaceView: View {
                                             if let closestIdx = closestIdx {
                                                 selectedPointIndex = closestIdx
                                                 polygonHistory.push(currentState: polygonPoints)
+                                            } else {
+                                                selectedPointIndex = nil
                                             }
                                         }
                                         
                                         if state == .began || state == .changed {
-                                            if let idx = selectedPointIndex, let mapCoordinate = reader.convert(touchLoc, from: .local) {
+                                            if let idx = selectedPointIndex, polygonPoints.indices.contains(idx), let mapCoordinate = reader.convert(touchLoc, from: .local) {
                                                 let coordinate = CoordinateConverter.fromMapDisplay(mapCoordinate)
                                                 polygonPoints[idx] = coordinate
                                                 updatePolygonCenter()
@@ -409,8 +431,9 @@ struct EditPlaceView: View {
                             .disabled(selectedPointIndex == nil || polygonPoints.count <= 3 || polygonActionMode != 0)
                             
                             Button(action: {
+                                guard !polygonPoints.isEmpty else { return }
                                 polygonHistory.push(currentState: polygonPoints)
-                                let idx1 = selectedPointIndex ?? 0
+                                let idx1 = min(selectedPointIndex ?? 0, polygonPoints.count - 1)
                                 let idx2 = (idx1 + 1) % polygonPoints.count
                                 let p1 = polygonPoints[idx1]
                                 let p2 = polygonPoints[idx2]
@@ -426,10 +449,10 @@ struct EditPlaceView: View {
                                     Image(systemName: "plus.circle.fill")
                                     Text("Add")
                                 }
-                                .foregroundColor(polygonPoints.count < 20 && polygonActionMode == 0 ? .blue : .gray)
+                                .foregroundColor(!polygonPoints.isEmpty && polygonPoints.count < 20 && polygonActionMode == 0 ? .blue : .gray)
                             }
                             .buttonStyle(BorderlessButtonStyle())
-                            .disabled(polygonPoints.count >= 20 || polygonActionMode != 0)
+                            .disabled(polygonPoints.isEmpty || polygonPoints.count >= 20 || polygonActionMode != 0)
                             
                             Spacer()
                             
@@ -469,10 +492,10 @@ struct EditPlaceView: View {
                     TextField("Name", text: $name)
                     
                     TextField("Latitude", text: $latitudeString)
-                        .keyboardType(.decimalPad)
+                        .keyboardType(.numbersAndPunctuation)
                         .disabled(isPolygonMode)
                         .onChange(of: latitudeString) { _, newValue in
-                            if !isPolygonMode, let lat = Double(newValue), lat >= -90, lat <= 90 {
+                            if !isPolygonMode, let lat = newValue.parsedDecimalDouble(), lat >= -90, lat <= 90 {
                                 center = CLLocationCoordinate2D(
                                     latitude: lat,
                                     longitude: center.longitude
@@ -481,10 +504,10 @@ struct EditPlaceView: View {
                         }
                     
                     TextField("Longitude", text: $longitudeString)
-                        .keyboardType(.decimalPad)
+                        .keyboardType(.numbersAndPunctuation)
                         .disabled(isPolygonMode)
                         .onChange(of: longitudeString) { _, newValue in
-                            if !isPolygonMode, let lon = Double(newValue), lon >= -180, lon <= 180 {
+                            if !isPolygonMode, let lon = newValue.parsedDecimalDouble(), lon >= -180, lon <= 180 {
                                 center = CLLocationCoordinate2D(
                                     latitude: center.latitude,
                                     longitude: lon
@@ -493,7 +516,7 @@ struct EditPlaceView: View {
                         }
                     
                     TextField("Elevation (meters)", text: $elevationString)
-                        .keyboardType(.decimalPad)
+                        .keyboardType(.numbersAndPunctuation)
                     
                     VStack {
                         Text("Radius: \(radius) meters")
@@ -562,6 +585,9 @@ struct EditPlaceView: View {
                         selection: $lastVisited,
                         displayedComponents: [.date, .hourAndMinute]
                     )
+                    .onChange(of: lastVisited) { _, _ in
+                        didEditLastVisited = true
+                    }
                 }
                 
                 Section(header: Text("External IDs")) {
@@ -716,6 +742,7 @@ struct EditPlaceView: View {
                     Button("Save") {
                         savePlace()
                     }
+                    .disabled(isSaving)
                 }
             }
             .alert("Error", isPresented: $showingError) {
@@ -747,23 +774,28 @@ struct EditPlaceView: View {
                             switch result.provider {
                             case .google:
                                 googlePlacesId = result.id
+                                googlePlacesCategoryId = result.primaryCategoryId ?? ""
                             case .foursquare:
                                 foursquareVenueId = result.id
-                                if let catId = result.primaryCategoryId {
-                                    foursquareCategoryId = catId
-                                }
+                                foursquareCategoryId = result.primaryCategoryId ?? ""
                             case .yelp:
                                 yelpId = result.id
+                                yelpCategoryId = result.primaryCategoryId ?? ""
                             case .mapbox:
                                 mapboxPlaceId = result.id
+                                mapboxCategoryId = result.primaryCategoryId ?? ""
                             case .apple:
                                 applePlaceId = result.id
+                                appleCategoryId = result.primaryCategoryId ?? ""
                             case .openStreetMap:
                                 osmNodeId = result.id
+                                osmCategoryId = result.primaryCategoryId ?? ""
                             case .here:
                                 herePlaceId = result.id
+                                hereCategoryId = result.primaryCategoryId ?? ""
                             case .gaode:
                                 gaodePlaceId = result.id
+                                gaodeCategoryId = result.primaryCategoryId ?? ""
                             }
                             if name.isEmpty {
                                 name = result.name
@@ -786,21 +818,28 @@ struct EditPlaceView: View {
                             switch result.provider {
                             case .google:
                                 googlePlacesId = ""
+                                googlePlacesCategoryId = ""
                             case .foursquare:
                                 foursquareVenueId = ""
                                 foursquareCategoryId = ""
                             case .yelp:
                                 yelpId = ""
+                                yelpCategoryId = ""
                             case .mapbox:
                                 mapboxPlaceId = ""
+                                mapboxCategoryId = ""
                             case .apple:
                                 applePlaceId = ""
+                                appleCategoryId = ""
                             case .openStreetMap:
                                 osmNodeId = ""
+                                osmCategoryId = ""
                             case .here:
                                 herePlaceId = ""
+                                hereCategoryId = ""
                             case .gaode:
                                 gaodePlaceId = ""
+                                gaodeCategoryId = ""
                             }
                         }
                     )
@@ -812,7 +851,7 @@ struct EditPlaceView: View {
     }
 
     private func performReverseLookup(completion: (() -> Void)? = nil) {
-        guard let lat = Double(latitudeString.trim()), let lon = Double(longitudeString.trim()) else {
+        guard let lat = latitudeString.parsedDecimalDouble(), let lon = longitudeString.parsedDecimalDouble() else {
             completion?()
             return
         }
@@ -831,7 +870,9 @@ struct EditPlaceView: View {
     }
 
     private func savePlace() {
-        if streetAddress.trim().isEmpty && SettingsManager.shared.autoReverseLookupUnknownVisits {
+        guard !isSaving else { return }
+        isSaving = true
+        if isNewPlace && streetAddress.trim().isEmpty && SettingsManager.shared.autoReverseLookupUnknownVisits {
             performReverseLookup {
                 self.completeSavePlace()
             }
@@ -841,6 +882,35 @@ struct EditPlaceView: View {
     }
 
     private func completeSavePlace() {
+        defer { isSaving = false }
+
+        guard let parsedLat = latitudeString.parsedDecimalDouble(), parsedLat >= -90, parsedLat <= 90 else {
+            errorMessage = "Latitude must be a valid number between -90 and 90."
+            showingError = true
+            return
+        }
+        guard let parsedLon = longitudeString.parsedDecimalDouble(), parsedLon >= -180, parsedLon <= 180 else {
+            errorMessage = "Longitude must be a valid number between -180 and 180."
+            showingError = true
+            return
+        }
+        let trimmedEle = elevationString.trim()
+        let parsedElevation: Double?
+        if trimmedEle.isEmpty {
+            parsedElevation = nil
+        } else if let ele = trimmedEle.parsedDecimalDouble() {
+            parsedElevation = ele
+        } else {
+            errorMessage = "Elevation must be a valid number."
+            showingError = true
+            return
+        }
+        if isPolygonMode && polygonPoints.count < 3 {
+            errorMessage = "A polygon must have at least 3 points."
+            showingError = true
+            return
+        }
+
         var finalPlaceId = editedPlaceId.trim()
         if isOneTimeVisit {
             finalPlaceId = "-1"
@@ -848,38 +918,39 @@ struct EditPlaceView: View {
             // Toggled from one-time to permanent: generate a new ID
             finalPlaceId = UUID().uuidString
         }
+
+        let resolvedLastVisited: Date? = (didEditLastVisited || editablePlace.lastVisited != nil) ? lastVisited : nil
         
         let updatedPlace = Place(
             placeId: finalPlaceId,
             name: name.trim(),
-            center: Center(latitude: Double(latitudeString.trim()) ?? 0,
-                          longitude: Double(longitudeString.trim()) ?? 0),
-            radius: Double(radius),
+            center: Center(latitude: parsedLat, longitude: parsedLon),
+            radius: Double(max(radius, 1)),
             streetAddress: streetAddress.isEmpty ? nil : streetAddress.trim(),
             secondsFromGMT: editablePlace.secondsFromGMT,
             lastSaved: editablePlace.lastSaved,
             facebookPlaceId: facebookPlaceId.isEmpty ? nil : facebookPlaceId.trim(),
             mapboxPlaceId: mapboxPlaceId.isEmpty ? nil : mapboxPlaceId.trim(),
-            mapboxCategoryId: editablePlace.mapboxCategoryId,
+            mapboxCategoryId: mapboxCategoryId.isEmpty ? nil : mapboxCategoryId.trim(),
             foursquareVenueId: foursquareVenueId.isEmpty ? nil : foursquareVenueId.trim(),
             foursquareCategoryId: foursquareCategoryId.isEmpty ? nil : foursquareCategoryId.trim(),
             googlePlacesId: googlePlacesId.isEmpty ? nil : googlePlacesId.trim(),
-            googlePlacesCategoryId: editablePlace.googlePlacesCategoryId,
+            googlePlacesCategoryId: googlePlacesCategoryId.isEmpty ? nil : googlePlacesCategoryId.trim(),
             yelpId: yelpId.isEmpty ? nil : yelpId.trim(),
-            yelpCategoryId: editablePlace.yelpCategoryId,
+            yelpCategoryId: yelpCategoryId.isEmpty ? nil : yelpCategoryId.trim(),
             applePlaceId: applePlaceId.isEmpty ? nil : applePlaceId.trim(),
-            appleCategoryId: editablePlace.appleCategoryId,
+            appleCategoryId: appleCategoryId.isEmpty ? nil : appleCategoryId.trim(),
             osmNodeId: osmNodeId.isEmpty ? nil : osmNodeId.trim(),
-            osmCategoryId: editablePlace.osmCategoryId,
+            osmCategoryId: osmCategoryId.isEmpty ? nil : osmCategoryId.trim(),
             herePlaceId: herePlaceId.isEmpty ? nil : herePlaceId.trim(),
-            hereCategoryId: editablePlace.hereCategoryId,
+            hereCategoryId: hereCategoryId.isEmpty ? nil : hereCategoryId.trim(),
             gaodePlaceId: gaodePlaceId.isEmpty ? nil : gaodePlaceId.trim(),
-            gaodeCategoryId: editablePlace.gaodeCategoryId,
+            gaodeCategoryId: gaodeCategoryId.isEmpty ? nil : gaodeCategoryId.trim(),
             previousIds: editablePlace.previousIds,
-            lastVisited: editablePlace.lastVisited,
+            lastVisited: resolvedLastVisited,
             isFavorite: isFavorite ? true : nil,
             customIcon: customIcon.isEmpty ? nil : customIcon.trim(),
-            elevation: Double(elevationString.trim()),
+            elevation: parsedElevation,
             perimeterPolygonPoints: isPolygonMode ? polygonPoints.map { Center(latitude: $0.latitude, longitude: $0.longitude) } : nil,
             isActive: isActive
         )
@@ -902,7 +973,9 @@ struct EditPlaceView: View {
         } catch PlaceError.invalidPlaceId(let message),
                 PlaceError.invalidName(let message),
                 PlaceError.invalidLatitude(let message),
-                PlaceError.invalidLongitude(let message) {
+                PlaceError.invalidLongitude(let message),
+                PlaceError.invalidRadius(let message),
+                PlaceError.storageCorrupted(let message) {
             errorMessage = message
             showingError = true
         } catch {

@@ -27,10 +27,11 @@ struct SplitItemView: View {
     @State private var customTrack2: GPXTrack?
     @State private var editTarget: EditTarget?
     
-    private let calendar = Calendar.current
+    private let calendar = Calendar.autoupdatingCurrent
     
     private var minTime: Date
     private var maxTime: Date
+    private var canSplit: Bool
     
     init(timelineObject: TimelineObject, fileDate: Date, onSaveChanges: @escaping () -> Void) {
         self.timelineObject = timelineObject
@@ -39,30 +40,40 @@ struct SplitItemView: View {
         
         var minT = Date.distantFuture
         var maxT = Date.distantPast
+        var splittable = true
         
         if timelineObject.type == .waypoint, let point = timelineObject.points.first {
             minT = timelineObject.startDate ?? point.time ?? Date()
             maxT = timelineObject.endDate ?? point.time ?? minT.addingTimeInterval(3600)
-            if minT == maxT {
+            if maxT <= minT {
                 maxT = minT.addingTimeInterval(3600)
             }
         } else if timelineObject.type == .track, let track = timelineObject.track {
+            var timedPointCount = 0
             for segment in track.segments {
                 for point in segment.points {
                     if let t = point.time {
+                        timedPointCount += 1
                         if t < minT { minT = t }
                         if t > maxT { maxT = t }
                     }
                 }
             }
-            if minT > maxT { // Fallback if track points have no time
-                minT = Date()
-                maxT = Date().addingTimeInterval(3600)
+            if timedPointCount < 2 || minT >= maxT {
+                splittable = false
+                let fallbackStart = (minT != Date.distantFuture) ? minT : (timelineObject.startDate ?? Date())
+                minT = fallbackStart
+                maxT = fallbackStart.addingTimeInterval(60)
             }
+        } else {
+            splittable = false
+            minT = Date()
+            maxT = minT.addingTimeInterval(60)
         }
         
         self.minTime = minT
         self.maxTime = maxT
+        self.canSplit = splittable
         let middle = minT.addingTimeInterval(maxT.timeIntervalSince(minT) / 2)
         _splitTime = State(initialValue: middle)
     }
@@ -135,7 +146,13 @@ struct SplitItemView: View {
                     }
                 }
                 
-                if timelineObject.type == .waypoint {
+                if !canSplit {
+                    Section {
+                        Text("This track needs at least 2 points with different timestamps before it can be split.")
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                    }
+                } else if timelineObject.type == .waypoint {
                     visitPreviewSection
                 } else {
                     trackPreviewSection
@@ -146,7 +163,13 @@ struct SplitItemView: View {
             .navigationBarItems(
                 leading: Button("Cancel") { dismiss() },
                 trailing: Button("Save") { saveSplit() }
+                    .disabled(!canSplit)
             )
+            .onChange(of: splitTime) { _, _ in
+                // Split point changed: invalidate track split custom edits since point membership changed
+                customTrack1 = nil
+                customTrack2 = nil
+            }
             .onAppear {
                 if timelineObject.type == .track, let track = timelineObject.track {
                     let coordinates = track.segments.flatMap { $0.points }.compactMap { point -> CLLocationCoordinate2D? in
@@ -207,39 +230,55 @@ struct SplitItemView: View {
         
         if timelineObject.type == .waypoint, let originalWaypoint = timelineObject.points.first {
             let (wp1, wp2) = GPXUtils.splitWaypoint(originalWaypoint, at: splitTime, retainMetadataInFirst: retainMetadataInFirst)
-            let wp = isFirst ? wp1 : wp2
+            let baseWp = isFirst ? wp1 : wp2
             let customWP = isFirst ? customWP1 : customWP2
-            
-            if let customWP = customWP {
-                wp.name = customWP.name
-                wp.desc = customWP.desc
-                wp.extensions = customWP.extensions
+            let wp = customWP.map { GPXUtils.deepCopyAsWaypoint($0) } ?? baseWp
+            if customWP == nil {
+                wp.time = isFirst ? minTime : splitTime
             }
-            return TimelineObject(type: .waypoint, startDate: wp.time, endDate: wp.time, points: [wp])
+            let coord = CLLocationCoordinate2D(latitude: wp.latitude ?? 0, longitude: wp.longitude ?? 0)
+            return TimelineObject(
+                type: .waypoint,
+                startDate: wp.time,
+                endDate: isFirst ? splitTime : maxTime,
+                name: wp.name,
+                coordinates: [IdentifiableCoordinates(coordinates: [coord])],
+                points: [wp]
+            )
             
         } else if timelineObject.type == .track, let originalTrack = timelineObject.track {
             let (tr1, tr2) = GPXUtils.splitTrack(originalTrack, at: splitTime)
-            let tr = isFirst ? tr1 : tr2
+            let baseTr = isFirst ? tr1 : tr2
             let customTr = isFirst ? customTrack1 : customTrack2
-            
-            if let customTr = customTr {
-                tr.name = customTr.name
-                tr.type = customTr.type
-                tr.desc = customTr.desc
-                tr.source = customTr.source
-            }
+            let tr = customTr.map { GPXUtils.deepCopyTrack($0) } ?? baseTr
             
             var tMin: Date? = nil
             var tMax: Date? = nil
+            var allPoints: [GPXWaypoint] = []
+            var coords: [CLLocationCoordinate2D] = []
             for segment in tr.segments {
                 for pt in segment.points {
+                    allPoints.append(pt)
+                    if let lat = pt.latitude, let lon = pt.longitude {
+                        coords.append(CLLocationCoordinate2D(latitude: lat, longitude: lon))
+                    }
                     if let t = pt.time {
                         if tMin == nil || t < tMin! { tMin = t }
                         if tMax == nil || t > tMax! { tMax = t }
                     }
                 }
             }
-            return TimelineObject(type: .track, startDate: tMin, endDate: tMax, trackType: tr.type, name: tr.name, track: tr)
+            return TimelineObject(
+                type: .track,
+                startDate: tMin,
+                endDate: tMax,
+                trackType: tr.type,
+                name: tr.name,
+                numberOfPoints: coords.count,
+                coordinates: coords.isEmpty ? [] : [IdentifiableCoordinates(coordinates: coords)],
+                points: allPoints,
+                track: tr
+            )
         }
         return timelineObject
     }
@@ -305,18 +344,18 @@ struct SplitItemView: View {
                 Map(position: $cameraPosition) {
                     // Track 1
                     ForEach(Array(splitTracks.0.segments.enumerated()), id: \.offset) { _, segment in
-                        let coords = segment.points.compactMap {
+                        let coords = CoordinateConverter.forMapDisplay(segment.points.compactMap {
                             $0.latitude != nil && $0.longitude != nil ? CLLocationCoordinate2D(latitude: $0.latitude!, longitude: $0.longitude!) : nil
-                        }
+                        })
                         MapPolyline(coordinates: coords)
                             .stroke(.blue, style: StrokeStyle(lineWidth: 4, lineCap: .round, lineJoin: .round))
                     }
                     
                     // Track 2
                     ForEach(Array(splitTracks.1.segments.enumerated()), id: \.offset) { _, segment in
-                        let coords = segment.points.compactMap {
+                        let coords = CoordinateConverter.forMapDisplay(segment.points.compactMap {
                             $0.latitude != nil && $0.longitude != nil ? CLLocationCoordinate2D(latitude: $0.latitude!, longitude: $0.longitude!) : nil
-                        }
+                        })
                         MapPolyline(coordinates: coords)
                             .stroke(.green, style: StrokeStyle(lineWidth: 4, lineCap: .round, lineJoin: .round))
                     }
@@ -358,19 +397,16 @@ struct SplitItemView: View {
     
     // MARK: - Save Logic
     private func saveSplit() {
+        guard canSplit else { return }
         if timelineObject.type == .waypoint, let waypoint = timelineObject.points.first {
-            let (wp1, wp2) = GPXUtils.splitWaypoint(waypoint, at: splitTime, retainMetadataInFirst: retainMetadataInFirst)
-            
-            if let c1 = customWP1 {
-                wp1.name = c1.name
-                wp1.desc = c1.desc
-                wp1.extensions = c1.extensions
+            guard splitTime > minTime else {
+                self.splitErrorMessage = "Split time must be strictly after the visit start time."
+                self.showSplitError = true
+                return
             }
-            if let c2 = customWP2 {
-                wp2.name = c2.name
-                wp2.desc = c2.desc
-                wp2.extensions = c2.extensions
-            }
+            let (defaultWp1, defaultWp2) = GPXUtils.splitWaypoint(waypoint, at: splitTime, retainMetadataInFirst: retainMetadataInFirst)
+            let wp1 = customWP1.map { GPXUtils.deepCopyAsWaypoint($0) } ?? defaultWp1
+            let wp2 = customWP2.map { GPXUtils.deepCopyAsWaypoint($0) } ?? defaultWp2
             
             GPXManager.shared.replaceItemWithMultiple(
                 deleteWaypoints: [waypoint],
@@ -390,19 +426,16 @@ struct SplitItemView: View {
                 }
             }
         } else if timelineObject.type == .track, let track = timelineObject.track {
-            let (tr1, tr2) = GPXUtils.splitTrack(track, at: splitTime)
-            
-            if let c1 = customTrack1 {
-                tr1.name = c1.name
-                tr1.type = c1.type
-                tr1.desc = c1.desc
-                tr1.source = c1.source
-            }
-            if let c2 = customTrack2 {
-                tr2.name = c2.name
-                tr2.type = c2.type
-                tr2.desc = c2.desc
-                tr2.source = c2.source
+            let (defaultTr1, defaultTr2) = GPXUtils.splitTrack(track, at: splitTime)
+            let tr1 = customTrack1.map { GPXUtils.deepCopyTrack($0) } ?? defaultTr1
+            let tr2 = customTrack2.map { GPXUtils.deepCopyTrack($0) } ?? defaultTr2
+
+            let pts1 = tr1.segments.reduce(0) { $0 + $1.points.count }
+            let pts2 = tr2.segments.reduce(0) { $0 + $1.points.count }
+            guard pts1 > 0 && pts2 > 0 else {
+                self.splitErrorMessage = "Both resulting tracks must contain at least 1 point. Adjust the split time."
+                self.showSplitError = true
+                return
             }
             
             GPXManager.shared.replaceItemWithMultiple(

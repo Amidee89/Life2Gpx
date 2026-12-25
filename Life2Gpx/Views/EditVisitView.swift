@@ -16,6 +16,7 @@ struct EditVisitView: View {
     @State private var showingNewPlaceSheet = false
     @State private var showingEditPlaceSheet = false
     @State private var region: MKCoordinateRegion = MKCoordinateRegion()
+    @State private var mapCameraPosition: MapCameraPosition = .automatic
     @State private var visitDate: Date
     @State private var latitudeString: String = ""
     @State private var longitudeString: String = ""
@@ -30,6 +31,10 @@ struct EditVisitView: View {
     @State private var editedExtensions: [String: String] = [:]
     @State private var showingAllExtensions = false
     @State private var isLookingUpAddress = false
+    @State private var hasLoadedInitialPlace = false
+    @State private var showLocalSaveError = false
+    @State private var localSaveErrorMessage = ""
+    @State private var isSaving = false
     @FocusState private var isInputActive: Bool
     @State private var selectedTab: EditVisitTab = .place
     
@@ -76,7 +81,11 @@ struct EditVisitView: View {
         _visitDate = State(initialValue: timelineObject.startDate ?? Date())
         _latitudeString = State(initialValue: String(format: "%.6f", self.originalWaypoint?.latitude ?? 0))
         _longitudeString = State(initialValue: String(format: "%.6f", self.originalWaypoint?.longitude ?? 0))
-        _elevationString = State(initialValue: String(format: "%.1f", self.originalWaypoint?.elevation ?? 0))
+        if let ele = self.originalWaypoint?.elevation {
+            _elevationString = State(initialValue: String(format: "%.1f", ele))
+        } else {
+            _elevationString = State(initialValue: "")
+        }
         
         var extDict = [String: String]()
         if let extensions = self.originalWaypoint?.extensions {
@@ -237,21 +246,21 @@ struct EditVisitView: View {
                     
                     LabeledContent("Latitude:") {
                             TextField("", text: $latitudeString)
-                                .keyboardType(.decimalPad)
+                                .keyboardType(.numbersAndPunctuation)
                                 .focused($isInputActive)
                                 .multilineTextAlignment(.trailing)
                         }
                         
                         LabeledContent("Longitude:") {
                             TextField("", text: $longitudeString)
-                                .keyboardType(.decimalPad)
+                                .keyboardType(.numbersAndPunctuation)
                                 .focused($isInputActive)
                                 .multilineTextAlignment(.trailing)
                         }
                         
                         LabeledContent("Elevation (m):") {
                             TextField("", text: $elevationString)
-                                .keyboardType(.decimalPad)
+                                .keyboardType(.numbersAndPunctuation)
                                 .focused($isInputActive)
                                 .multilineTextAlignment(.trailing)
                         }
@@ -289,49 +298,79 @@ struct EditVisitView: View {
                     Button("Cancel") {
                         dismiss()
                     }
+                    .disabled(isSaving)
                 }
-                ToolbarItem(placement: .principal) {
-                    Button(action: {
-                        showingDeleteConfirmation = true
-                    }) {
-                        Image(systemName: "trash")
-                            .foregroundColor(.red)
+                if customSaveAction == nil {
+                    ToolbarItem(placement: .principal) {
+                        Button(action: {
+                            showingDeleteConfirmation = true
+                        }) {
+                            Image(systemName: "trash")
+                                .foregroundColor(.red)
+                        }
+                        .disabled(isSaving)
                     }
                 }
                 
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("Save") {
-                        // Update the working waypoint with the latest values
-                    guard let waypoint = workingWaypoint else { return }
-                    let newLat = Double(latitudeString) ?? 0
-                    let newLon = Double(longitudeString) ?? 0
-                    waypoint.latitude = newLat
-                    waypoint.longitude = newLon
-                    waypoint.time = visitDate
-                    waypoint.elevation = Double(elevationString) ?? 0
-                    
-                    if SettingsManager.shared.suggestIncreasePlaceRadius, let place = selectedPlace {
-                        let visitLocation = CLLocationCoordinate2D(latitude: newLat, longitude: newLon)
-                        let distance = visitLocation.distance(to: place.centerCoordinate)
-                        if distance > place.radius {
-                            requiredRadius = distance
-                            let increase = distance - place.radius
-                            
-                            if increase > 500 {
-                                radiusIncreaseWarning = "This will increase the radius by more than 500m (from \(Int(place.radius))m to \(Int(distance))m)."
-                            } else if distance > place.radius * 2 {
-                                radiusIncreaseWarning = "This will more than double the radius (from \(Int(place.radius))m to \(Int(distance))m)."
-                            } else {
-                                radiusIncreaseWarning = nil
-                            }
-                            
-                            showingRadiusIncreaseAlert = true
+                        guard !isSaving, let waypoint = workingWaypoint else { return }
+                        guard let newLat = latitudeString.parsedDecimalDouble(), newLat >= -90, newLat <= 90 else {
+                            localSaveErrorMessage = "Invalid latitude. Please enter a number between -90 and 90."
+                            showLocalSaveError = true
                             return
                         }
+                        guard let newLon = longitudeString.parsedDecimalDouble(), newLon >= -180, newLon <= 180 else {
+                            localSaveErrorMessage = "Invalid longitude. Please enter a number between -180 and 180."
+                            showLocalSaveError = true
+                            return
+                        }
+                        let trimmedEle = elevationString.trim()
+                        if trimmedEle.isEmpty {
+                            waypoint.elevation = nil
+                        } else if let parsedEle = trimmedEle.parsedDecimalDouble() {
+                            waypoint.elevation = parsedEle
+                        } else {
+                            localSaveErrorMessage = "Invalid elevation value."
+                            showLocalSaveError = true
+                            return
+                        }
+                        waypoint.latitude = newLat
+                        waypoint.longitude = newLon
+                        waypoint.time = visitDate
+                        
+                        if SettingsManager.shared.suggestIncreasePlaceRadius,
+                           let place = selectedPlace,
+                           place.placeId != "-1" {
+                            let visitLocation = CLLocationCoordinate2D(latitude: newLat, longitude: newLon)
+                            let insidePolygon: Bool
+                            if let polygonPoints = place.perimeterPolygonPoints, polygonPoints.count >= 3 {
+                                let polygon = polygonPoints.map { ($0.latitude, $0.longitude) }
+                                insidePolygon = CoordinateConverter.pointInPolygon(lat: newLat, lng: newLon, polygon: polygon)
+                            } else {
+                                insidePolygon = false
+                            }
+                            let distance = visitLocation.distance(to: place.centerCoordinate)
+                            if !insidePolygon && distance > place.radius {
+                                requiredRadius = distance
+                                let increase = distance - place.radius
+                                
+                                if increase > 500 {
+                                    radiusIncreaseWarning = "This will increase the radius by more than 500m (from \(Int(place.radius))m to \(Int(distance))m)."
+                                } else if distance > place.radius * 2 {
+                                    radiusIncreaseWarning = "This will more than double the radius (from \(Int(place.radius))m to \(Int(distance))m)."
+                                } else {
+                                    radiusIncreaseWarning = nil
+                                }
+                                
+                                showingRadiusIncreaseAlert = true
+                                return
+                            }
+                        }
+                        
+                        performSave()
                     }
-                    
-                    performSave()
-                }
+                    .disabled(isSaving)
                 }
                 
                 ToolbarItem(placement: .keyboard) {
@@ -450,16 +489,24 @@ struct EditVisitView: View {
             isPresented: $showingDeleteConfirmation
         ) {
             Button("Delete Visit", role: .destructive) {
-                // Delete the waypoint using the original waypoint
                 if let originalWaypoint = self.originalWaypoint {
-                    GPXManager.shared.deleteWaypoint(originalWaypoint: originalWaypoint, forDate: fileDate)
+                    GPXManager.shared.deleteWaypoint(originalWaypoint: originalWaypoint, forDate: fileDate) { success in
+                        if success {
+                            NotificationManager.shared.cancelUnknownPlaceNotification(forWaypointTime: originalWaypoint.time)
+                            onSave(nil, false)
+                            dismiss()
+                        } else {
+                            localSaveErrorMessage = "Failed to delete visit from GPX file."
+                            showLocalSaveError = true
+                        }
+                    }
+                } else {
+                    dismiss()
                 }
-                
-                onSave(nil, false)
-                dismiss()
             }
             Button("Cancel", role: .cancel) {}
         }
+        .errorBanner(isPresented: $showLocalSaveError, message: localSaveErrorMessage)
         .alert(
             "Increase Place Radius?",
             isPresented: $showingRadiusIncreaseAlert
@@ -485,20 +532,22 @@ struct EditVisitView: View {
             }
             
             if let coordinate = currentCoordinate {
-                region = MKCoordinateRegion(
+                let initialRegion = MKCoordinateRegion(
                     center: CoordinateConverter.forMapDisplay(coordinate),
                     span: MKCoordinateSpan(latitudeDelta: 0.01, longitudeDelta: 0.01)
                 )
+                region = initialRegion
+                mapCameraPosition = .region(initialRegion)
                 
                 nearbyPlaces = PlaceManager.shared.findClosePlaces(to: coordinate)
                 
                 let allPlaces = PlaceManager.shared.getAllPlaces()
                 let waypointPlaceId = self.originalWaypoint?.extensions?["PlaceId"].text
                 
-                if let waypointPlaceId = waypointPlaceId, let matchingPlace = allPlaces.first(where: { $0.placeId == waypointPlaceId }) {
+                if let waypointPlaceId = waypointPlaceId,
+                   let matchingPlace = allPlaces.first(where: { $0.placeId == waypointPlaceId || ($0.previousIds?.contains(waypointPlaceId) ?? false) }) {
                     selectedPlace = matchingPlace
                 } else if waypointPlaceId == "-1" {
-                    // Reconstruct the one-time place metadata from GPX extensions
                     selectedPlace = Place(
                         placeId: "-1",
                         name: timelineObject.name ?? self.originalWaypoint?.name ?? "",
@@ -523,46 +572,73 @@ struct EditVisitView: View {
                         hereCategoryId: self.originalWaypoint?.extensions?["HereCategoryId"].text,
                         gaodePlaceId: self.originalWaypoint?.extensions?["GaodePlaceId"].text,
                         gaodeCategoryId: self.originalWaypoint?.extensions?["GaodeCategoryId"].text,
+                        customIcon: self.originalWaypoint?.symbol,
                         elevation: self.originalWaypoint?.elevation
                     )
                 } else if let visitName = timelineObject.name {
                     selectedPlace = nearbyPlaces.first { $0.name == visitName }
                 }
+                DispatchQueue.main.async {
+                    hasLoadedInitialPlace = true
+                }
+            } else {
+                hasLoadedInitialPlace = true
             }
         }
         .onChange(of: selectedPlace) { _, newPlace in
-            let placeRelatedKeys = [
-                GPXExtensionKey.placeId.rawValue,
-                GPXExtensionKey.address.rawValue,
-                GPXExtensionKey.facebookPlaceId.rawValue,
-                GPXExtensionKey.mapboxPlaceId.rawValue,
-                GPXExtensionKey.foursquareVenueId.rawValue,
-                GPXExtensionKey.foursquareCategoryId.rawValue,
-                GPXExtensionKey.googlePlacesId.rawValue,
-                GPXExtensionKey.yelpId.rawValue,
-                GPXExtensionKey.applePlaceId.rawValue,
-                GPXExtensionKey.osmNodeId.rawValue,
-                GPXExtensionKey.herePlaceId.rawValue,
-                GPXExtensionKey.gaodePlaceId.rawValue
-            ]
-            
-            for key in placeRelatedKeys {
-                editedExtensions.removeValue(forKey: key)
-            }
-            
-            if let place = newPlace {
-                editedExtensions[GPXExtensionKey.placeId.rawValue] = place.placeId
-                if let address = place.streetAddress { editedExtensions[GPXExtensionKey.address.rawValue] = address }
-                if let fbId = place.facebookPlaceId { editedExtensions[GPXExtensionKey.facebookPlaceId.rawValue] = fbId }
-                if let mapboxId = place.mapboxPlaceId { editedExtensions[GPXExtensionKey.mapboxPlaceId.rawValue] = mapboxId }
-                if let foursquareId = place.foursquareVenueId { editedExtensions[GPXExtensionKey.foursquareVenueId.rawValue] = foursquareId }
-                if let categoryId = place.foursquareCategoryId { editedExtensions[GPXExtensionKey.foursquareCategoryId.rawValue] = categoryId }
-                if let googleId = place.googlePlacesId { editedExtensions[GPXExtensionKey.googlePlacesId.rawValue] = googleId }
-                if let yelpId = place.yelpId { editedExtensions[GPXExtensionKey.yelpId.rawValue] = yelpId }
-                if let appleId = place.applePlaceId { editedExtensions[GPXExtensionKey.applePlaceId.rawValue] = appleId }
-                if let osmId = place.osmNodeId { editedExtensions[GPXExtensionKey.osmNodeId.rawValue] = osmId }
-                if let hereId = place.herePlaceId { editedExtensions[GPXExtensionKey.herePlaceId.rawValue] = hereId }
-                if let gaodeId = place.gaodePlaceId { editedExtensions[GPXExtensionKey.gaodePlaceId.rawValue] = gaodeId }
+            if hasLoadedInitialPlace {
+                let placeRelatedKeys = [
+                    GPXExtensionKey.placeId.rawValue,
+                    GPXExtensionKey.address.rawValue,
+                    GPXExtensionKey.facebookPlaceId.rawValue,
+                    GPXExtensionKey.mapboxPlaceId.rawValue,
+                    GPXExtensionKey.mapboxCategoryId.rawValue,
+                    GPXExtensionKey.foursquareVenueId.rawValue,
+                    GPXExtensionKey.foursquareCategoryId.rawValue,
+                    GPXExtensionKey.googlePlacesId.rawValue,
+                    GPXExtensionKey.googlePlacesCategoryId.rawValue,
+                    GPXExtensionKey.yelpId.rawValue,
+                    GPXExtensionKey.yelpCategoryId.rawValue,
+                    GPXExtensionKey.applePlaceId.rawValue,
+                    GPXExtensionKey.appleCategoryId.rawValue,
+                    GPXExtensionKey.osmNodeId.rawValue,
+                    GPXExtensionKey.osmCategoryId.rawValue,
+                    GPXExtensionKey.herePlaceId.rawValue,
+                    GPXExtensionKey.hereCategoryId.rawValue,
+                    GPXExtensionKey.gaodePlaceId.rawValue,
+                    GPXExtensionKey.gaodeCategoryId.rawValue
+                ]
+                
+                for key in placeRelatedKeys {
+                    editedExtensions.removeValue(forKey: key)
+                }
+                
+                if let place = newPlace {
+                    workingWaypoint?.name = place.name
+                    workingWaypoint?.symbol = place.customIcon
+                    editedExtensions[GPXExtensionKey.placeId.rawValue] = place.placeId
+                    if let address = place.streetAddress, !address.isEmpty { editedExtensions[GPXExtensionKey.address.rawValue] = address }
+                    if let fbId = place.facebookPlaceId, !fbId.isEmpty { editedExtensions[GPXExtensionKey.facebookPlaceId.rawValue] = fbId }
+                    if let mapboxId = place.mapboxPlaceId, !mapboxId.isEmpty { editedExtensions[GPXExtensionKey.mapboxPlaceId.rawValue] = mapboxId }
+                    if let mapboxCat = place.mapboxCategoryId, !mapboxCat.isEmpty { editedExtensions[GPXExtensionKey.mapboxCategoryId.rawValue] = mapboxCat }
+                    if let foursquareId = place.foursquareVenueId, !foursquareId.isEmpty { editedExtensions[GPXExtensionKey.foursquareVenueId.rawValue] = foursquareId }
+                    if let categoryId = place.foursquareCategoryId, !categoryId.isEmpty { editedExtensions[GPXExtensionKey.foursquareCategoryId.rawValue] = categoryId }
+                    if let googleId = place.googlePlacesId, !googleId.isEmpty { editedExtensions[GPXExtensionKey.googlePlacesId.rawValue] = googleId }
+                    if let googleCat = place.googlePlacesCategoryId, !googleCat.isEmpty { editedExtensions[GPXExtensionKey.googlePlacesCategoryId.rawValue] = googleCat }
+                    if let yelpId = place.yelpId, !yelpId.isEmpty { editedExtensions[GPXExtensionKey.yelpId.rawValue] = yelpId }
+                    if let yelpCat = place.yelpCategoryId, !yelpCat.isEmpty { editedExtensions[GPXExtensionKey.yelpCategoryId.rawValue] = yelpCat }
+                    if let appleId = place.applePlaceId, !appleId.isEmpty { editedExtensions[GPXExtensionKey.applePlaceId.rawValue] = appleId }
+                    if let appleCat = place.appleCategoryId, !appleCat.isEmpty { editedExtensions[GPXExtensionKey.appleCategoryId.rawValue] = appleCat }
+                    if let osmId = place.osmNodeId, !osmId.isEmpty { editedExtensions[GPXExtensionKey.osmNodeId.rawValue] = osmId }
+                    if let osmCat = place.osmCategoryId, !osmCat.isEmpty { editedExtensions[GPXExtensionKey.osmCategoryId.rawValue] = osmCat }
+                    if let hereId = place.herePlaceId, !hereId.isEmpty { editedExtensions[GPXExtensionKey.herePlaceId.rawValue] = hereId }
+                    if let hereCat = place.hereCategoryId, !hereCat.isEmpty { editedExtensions[GPXExtensionKey.hereCategoryId.rawValue] = hereCat }
+                    if let gaodeId = place.gaodePlaceId, !gaodeId.isEmpty { editedExtensions[GPXExtensionKey.gaodePlaceId.rawValue] = gaodeId }
+                    if let gaodeCat = place.gaodeCategoryId, !gaodeCat.isEmpty { editedExtensions[GPXExtensionKey.gaodeCategoryId.rawValue] = gaodeCat }
+                } else {
+                    workingWaypoint?.name = nil
+                    workingWaypoint?.symbol = nil
+                }
             }
 
             if let place = newPlace, let coordinate = currentCoordinate {
@@ -571,29 +647,31 @@ struct EditVisitView: View {
                 let radiusInDegrees = (place.radius * 2.2) / 111000.0
                 let minimumSpan = 0.005 
                 
-                let latDelta = max(
+                let latDelta = min(180.0, max(
                     abs(displayCoord.latitude - displayPlace.latitude) * 2.2,
                     radiusInDegrees,
                     minimumSpan
-                )
-                let lonDelta = max(
+                ))
+                let lonDelta = min(360.0, max(
                     abs(displayCoord.longitude - displayPlace.longitude) * 2.2,
                     radiusInDegrees,
                     minimumSpan
-                )
+                ))
                 
                 let center = CLLocationCoordinate2D(
                     latitude: (displayCoord.latitude + displayPlace.latitude) / 2,
                     longitude: (displayCoord.longitude + displayPlace.longitude) / 2
                 )
                 
-                region = MKCoordinateRegion(
+                let newRegion = MKCoordinateRegion(
                     center: center,
                     span: MKCoordinateSpan(
                         latitudeDelta: latDelta,
                         longitudeDelta: lonDelta
                     )
                 )
+                region = newRegion
+                mapCameraPosition = .region(newRegion)
             }
         }
     }
@@ -638,6 +716,8 @@ struct EditVisitView: View {
     }
 
     private func performSave(updatePlaceRadius: Bool = false) {
+        guard !isSaving else { return }
+        isSaving = true
         if (editedExtensions[GPXExtensionKey.address.rawValue]?.isEmpty ?? true) &&
             SettingsManager.shared.autoReverseLookupUnknownVisits &&
             (selectedPlace == nil || selectedPlace?.placeId == "-1") {
@@ -650,18 +730,22 @@ struct EditVisitView: View {
     }
 
     private func completePerformSave(updatePlaceRadius: Bool = false) {
-        guard let waypoint = workingWaypoint else { return }
+        guard let waypoint = workingWaypoint else {
+            isSaving = false
+            return
+        }
         
         waypoint.extensions = nil
-        if !editedExtensions.isEmpty {
+        let nonEmptyExtensions = editedExtensions.filter { !$0.value.isEmpty }
+        if !nonEmptyExtensions.isEmpty {
             let newExtensions = GPXExtensions()
-            newExtensions.append(at: nil, contents: editedExtensions)
+            newExtensions.append(at: nil, contents: nonEmptyExtensions)
             waypoint.extensions = newExtensions
         }
         
         var finalPlace = selectedPlace
         
-        if updatePlaceRadius, let place = finalPlace {
+        if updatePlaceRadius, let place = finalPlace, place.placeId != "-1" {
             let updatedPlace = Place(
                 placeId: place.placeId,
                 name: place.name,
@@ -692,6 +776,7 @@ struct EditVisitView: View {
                 isFavorite: place.isFavorite,
                 customIcon: place.customIcon,
                 elevation: place.elevation,
+                perimeterPolygonPoints: place.perimeterPolygonPoints,
                 isActive: place.isActive
             )
             do {
@@ -701,44 +786,55 @@ struct EditVisitView: View {
             } catch {
                 print("Failed to update place radius: \(error)")
                 let msg = "Failed to update place radius: \(error.localizedDescription)"
+                localSaveErrorMessage = msg
+                showLocalSaveError = true
                 NotificationCenter.default.post(name: .gpxSaveFailed, object: nil, userInfo: ["message": msg])
             }
         }
         
-        let finalWaypoint: GPXWaypoint
+        // Preserve manual GPX Information edits; only ensure place name/symbol are set if missing when a place is selected
+        let finalWaypoint = waypoint
         if let place = finalPlace {
-            finalWaypoint = GPXUtils.updateWaypointMetadataFromPlace(updatedWaypoint: waypoint, place: place)
-        } else {
-            waypoint.name = nil
-            finalWaypoint = waypoint
+            if (finalWaypoint.name ?? "").isEmpty {
+                finalWaypoint.name = place.name
+            }
+            if (finalWaypoint.symbol ?? "").isEmpty, let icon = place.customIcon {
+                finalWaypoint.symbol = icon
+            }
         }
         
         NotificationManager.shared.cancelUnknownPlaceNotification(forWaypointTime: self.originalWaypoint?.time)
         
         if let customSave = customSaveAction {
+            isSaving = false
             customSave(finalWaypoint, finalPlace, wasOriginallyUnknown)
-        } else {
-            timelineObject.startDate = visitDate
-            
-            if let originalWaypoint = self.originalWaypoint {
-                GPXManager.shared.updateWaypoint(originalWaypoint: originalWaypoint, updatedWaypoint: finalWaypoint, forDate: fileDate) { success, errorMsg in
-                    if !success {
-                        let msg = errorMsg ?? "Failed to save visit to GPX file."
-                        NotificationCenter.default.post(name: .gpxSaveFailed, object: nil, userInfo: ["message": msg])
-                    }
+            dismiss()
+        } else if let originalWaypoint = self.originalWaypoint {
+            GPXManager.shared.updateWaypoint(originalWaypoint: originalWaypoint, updatedWaypoint: finalWaypoint, forDate: fileDate) { success, errorMsg in
+                self.isSaving = false
+                if success {
+                    self.timelineObject.startDate = self.visitDate
+                    self.onSave(finalPlace, self.wasOriginallyUnknown)
+                    self.dismiss()
+                } else {
+                    let msg = errorMsg ?? "Failed to save visit to GPX file."
+                    self.localSaveErrorMessage = msg
+                    self.showLocalSaveError = true
+                    NotificationCenter.default.post(name: .gpxSaveFailed, object: nil, userInfo: ["message": msg])
                 }
             }
-            
+        } else {
+            isSaving = false
             onSave(finalPlace, wasOriginallyUnknown)
+            dismiss()
         }
-        dismiss()
     }
 
     private var placeDetailsSection: some View {
         Section("Place Details") {
             ZStack(alignment: .bottomTrailing) {
                 MapReader { reader in
-                    Map(position: .constant(.region(region)), interactionModes: [.pan, .zoom]) {
+                    Map(position: $mapCameraPosition, interactionModes: [.pan, .zoom]) {
                         if let coordinate = currentCoordinate {
                             Annotation("Visit Location", coordinate: CoordinateConverter.forMapDisplay(coordinate)) {
                                 ZStack {
@@ -765,9 +861,16 @@ struct EditVisitView: View {
                                 .frame(width: 24, height: 24)
                             }
 
-                            MapCircle(center: placeDisplayCoord, radius: place.radius)
-                                .stroke(Color.blue.opacity(0.5), lineWidth: 2)
-                                .foregroundStyle(Color.orange.opacity(0.5))
+                            if let polygonPoints = place.perimeterPolygonPoints, polygonPoints.count >= 3 {
+                                let displayPoly = polygonPoints.map { CoordinateConverter.forMapDisplay(CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude)) }
+                                MapPolygon(coordinates: displayPoly)
+                                    .stroke(Color.blue.opacity(0.6), lineWidth: 2)
+                                    .foregroundStyle(Color.orange.opacity(0.35))
+                            } else {
+                                MapCircle(center: placeDisplayCoord, radius: place.radius)
+                                    .stroke(Color.blue.opacity(0.5), lineWidth: 2)
+                                    .foregroundStyle(Color.orange.opacity(0.5))
+                            }
                         }
                     }
                     .onTapGesture { screenCoord in
@@ -778,6 +881,7 @@ struct EditVisitView: View {
                                 waypoint.longitude = coordinate.longitude
                                 latitudeString = String(format: "%.6f", coordinate.latitude)
                                 longitudeString = String(format: "%.6f", coordinate.longitude)
+                                nearbyPlaces = PlaceManager.shared.findClosePlaces(to: coordinate)
                             }
                         }
                     }
@@ -796,10 +900,12 @@ struct EditVisitView: View {
                     .contentShape(Circle())
                     .onTapGesture {
                         withAnimation {
-                            region = MKCoordinateRegion(
+                            let newRegion = MKCoordinateRegion(
                                 center: CoordinateConverter.forMapDisplay(currentCoordinate ?? CLLocationCoordinate2D()),
                                 span: MKCoordinateSpan(latitudeDelta: 0.005, longitudeDelta: 0.005)
                             )
+                            region = newRegion
+                            mapCameraPosition = .region(newRegion)
                         }
                     }
                     .padding(.trailing, 16)
@@ -1043,9 +1149,15 @@ struct EditVisitView: View {
                     }
                 )
                 LabeledContent("Fix:") {
-                    TextField("none, 2d, 3d, dgps, pps", text: binding)
-                        .multilineTextAlignment(.trailing)
-                        .foregroundColor(.secondary)
+                    Picker("Fix", selection: binding) {
+                        Text("Not set").tag("")
+                        Text("none").tag("none")
+                        Text("2d").tag("2d")
+                        Text("3d").tag("3d")
+                        Text("dgps").tag("dgps")
+                        Text("pps").tag("pps")
+                    }
+                    .pickerStyle(.menu)
                 }
             }
         }

@@ -12,50 +12,71 @@ struct MapGestureConfigurator: UIViewRepresentable {
         view.isUserInteractionEnabled = false
         
         DispatchQueue.main.async {
-            if let mapView = findMKMapView(from: view) {
-                // Add our custom 1-finger pan gesture
-                let drawPan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePan(_:)))
-                drawPan.maximumNumberOfTouches = 1
-                drawPan.delegate = context.coordinator
-                mapView.addGestureRecognizer(drawPan)
-                context.coordinator.drawPan = drawPan
-                
-                // Add our custom 1-finger tap gesture
-                let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
-                tap.numberOfTouchesRequired = 1
-                tap.delegate = context.coordinator
-                mapView.addGestureRecognizer(tap)
-                context.coordinator.tap = tap
-                
-                context.coordinator.mapView = mapView
-                updateGestures(mapView: mapView, coordinator: context.coordinator, isEnabled: isEnabled)
-            }
+            attachIfNeeded(from: view, coordinator: context.coordinator)
         }
         
         return view
     }
     
     func updateUIView(_ uiView: UIView, context: Context) {
-        // We also need to update the parent reference in the coordinator
         context.coordinator.parent = self
         
         if let mapView = context.coordinator.mapView {
             updateGestures(mapView: mapView, coordinator: context.coordinator, isEnabled: isEnabled)
         } else {
             DispatchQueue.main.async {
-                if let mapView = findMKMapView(from: uiView) {
-                    context.coordinator.mapView = mapView
-                    updateGestures(mapView: mapView, coordinator: context.coordinator, isEnabled: isEnabled)
-                }
+                attachIfNeeded(from: uiView, coordinator: context.coordinator)
             }
+        }
+    }
+
+    static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
+        guard let mapView = coordinator.mapView else { return }
+        if let drawPan = coordinator.drawPan {
+            mapView.removeGestureRecognizer(drawPan)
+        }
+        if let tap = coordinator.tap {
+            mapView.removeGestureRecognizer(tap)
+        }
+        for (recognizer, originalMinTouches) in coordinator.originalMinimumTouches {
+            recognizer.minimumNumberOfTouches = originalMinTouches
+        }
+        coordinator.originalMinimumTouches.removeAll()
+        coordinator.drawPan = nil
+        coordinator.tap = nil
+        coordinator.mapView = nil
+    }
+
+    private func attachIfNeeded(from view: UIView, coordinator: Coordinator) {
+        if coordinator.mapView == nil {
+            guard let mapView = findMKMapView(from: view) else { return }
+            coordinator.mapView = mapView
+
+            let drawPan = UIPanGestureRecognizer(target: coordinator, action: #selector(Coordinator.handlePan(_:)))
+            drawPan.maximumNumberOfTouches = 1
+            drawPan.delegate = coordinator
+            mapView.addGestureRecognizer(drawPan)
+            coordinator.drawPan = drawPan
+            
+            let tap = UITapGestureRecognizer(target: coordinator, action: #selector(Coordinator.handleTap(_:)))
+            tap.numberOfTouchesRequired = 1
+            tap.delegate = coordinator
+            mapView.addGestureRecognizer(tap)
+            coordinator.tap = tap
+        }
+        if let mapView = coordinator.mapView {
+            updateGestures(mapView: mapView, coordinator: coordinator, isEnabled: coordinator.parent.isEnabled)
         }
     }
     
     private func updateGestures(mapView: MKMapView, coordinator: Coordinator, isEnabled: Bool) {
-        // Adjust map's native pan gesture
         for gesture in mapView.gestureRecognizers ?? [] {
             if let pan = gesture as? UIPanGestureRecognizer, pan !== coordinator.drawPan {
-                pan.minimumNumberOfTouches = isEnabled ? 2 : 1
+                if coordinator.originalMinimumTouches[pan] == nil {
+                    coordinator.originalMinimumTouches[pan] = pan.minimumNumberOfTouches
+                }
+                let original = coordinator.originalMinimumTouches[pan] ?? 1
+                pan.minimumNumberOfTouches = isEnabled ? max(2, original) : original
             }
         }
         
@@ -72,6 +93,7 @@ struct MapGestureConfigurator: UIViewRepresentable {
         weak var mapView: MKMapView?
         weak var drawPan: UIPanGestureRecognizer?
         weak var tap: UITapGestureRecognizer?
+        var originalMinimumTouches: [UIPanGestureRecognizer: Int] = [:]
         
         init(_ parent: MapGestureConfigurator) {
             self.parent = parent
@@ -89,13 +111,10 @@ struct MapGestureConfigurator: UIViewRepresentable {
         }
         
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
-            return false // We want exclusive control for our 1-finger gestures
+            return false
         }
         
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer) -> Bool {
-            // Force the map's gestures to wait for ours.
-            // If our gesture succeeds (1 finger), the map's gesture fails.
-            // If our gesture fails (2 fingers), the map's gesture proceeds!
             if gestureRecognizer == drawPan || gestureRecognizer == tap {
                 return true
             }
@@ -103,13 +122,16 @@ struct MapGestureConfigurator: UIViewRepresentable {
         }
     }
     
+    /// Searches upward within the local SwiftUI container/sheet hierarchy without crossing into UIWindow to avoid hijacking a background view's MKMapView.
     private func findMKMapView(from view: UIView) -> MKMapView? {
-        var current: UIView? = view
-        while let currentView = current {
+        var current: UIView? = view.superview
+        var depth = 0
+        while let currentView = current, !(currentView is UIWindow), depth < 8 {
             if let map = searchForMap(in: currentView) {
                 return map
             }
             current = currentView.superview
+            depth += 1
         }
         return nil
     }

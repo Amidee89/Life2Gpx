@@ -33,6 +33,9 @@ struct EditTrackView: View {
     
     @State private var showingDeleteConfirmation = false
     @State private var showingSecondsPicker = false
+    @State private var showLocalSaveError = false
+    @State private var localSaveErrorMessage = ""
+    @State private var isSaving = false
     @FocusState private var focusedField: String?
     @State private var scrollTarget: String? = nil
     
@@ -77,19 +80,42 @@ struct EditTrackView: View {
         NavigationView {
             ScrollViewReader { proxy in
                 VStack(spacing: 0) {
-                if !isEditing {
-                    editTrackMapView
-                        .frame(height: 300)
+                editTrackMapView
+                    .frame(height: 300)
+
+                if isEditing,
+                   let segIdx = selectedSegmentIndex,
+                   let ptIdx = selectedPointIndex,
+                   let track = workingCopy.track,
+                   track.segments.indices.contains(segIdx),
+                   track.segments[segIdx].points.indices.contains(ptIdx) {
+                    HStack {
+                        Button("Cancel Point") {
+                            cancelActiveTrackpointEdit()
+                        }
+                        .foregroundColor(.red)
+                        
+                        Spacer()
+                        
+                        Text("Editing Point \(ptIdx + 1)")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundColor(.secondary)
+                        
+                        Spacer()
+                        
+                        Button("Done") {
+                            commitActiveTrackpointEdit()
+                        }
+                        .fontWeight(.semibold)
+                        .foregroundColor(.blue)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(Color(.secondarySystemBackground))
+                    Divider()
                 }
                 
                 List {
-                    if isEditing {
-                        editTrackMapView
-                            .frame(height: 300)
-                            .listRowInsets(EdgeInsets())
-                            .listRowBackground(Color.clear)
-                    }
-
                     if !isEditing {
                         Section("Track Info") {
                             NavigationLink {
@@ -133,55 +159,8 @@ struct EditTrackView: View {
                                         if segment.points.indices.contains(pointIndex) {
                                             let point = segment.points[pointIndex]
                                             
-                                            // Point editing rows
-                                            HStack {
-                                                Button("Cancel") {
-                                                    if let segmentIndex = selectedSegmentIndex, 
-                                                       let pointIndex = selectedPointIndex,
-                                                       workingCopy.track?.segments.indices.contains(segmentIndex) == true,
-                                                       workingCopy.track?.segments[segmentIndex].points.indices.contains(pointIndex) == true {
-                                                        if let original = originalPoint {
-                                                            workingCopy.track?.segments[segmentIndex].points[pointIndex] = original
-                                                        }
-                                                        
-                                                        editedExtensions = originalExtensionsDict
-
-                                                        selectedPointLatitude = originalPointLatitude
-                                                        selectedPointLongitude = originalPointLongitude
-                                                        selectedPointElevation = originalPointElevation
-                                                        print("Restored point values: Lat: \(selectedPointLatitude), Lon: \(selectedPointLongitude), Ele: \(selectedPointElevation)")
-                                                    }
-                                                    isEditing = false
-                                                }
-                                                .buttonStyle(BorderlessButtonStyle())
-                                                .foregroundColor(.red)
-                                                
-                                                Spacer()
-                                                
-                                                Button("Done") {
-                                                    if let segmentIndex = selectedSegmentIndex, 
-                                                       let pointIndex = selectedPointIndex,
-                                                       workingCopy.track?.segments.indices.contains(segmentIndex) == true,
-                                                       workingCopy.track?.segments[segmentIndex].points.indices.contains(pointIndex) == true {
-                                                        print("Updating point values: Lat: \(selectedPointLatitude), Lon: \(selectedPointLongitude), Ele: \(selectedPointElevation)")
-                                                        workingCopy.track?.segments[segmentIndex].points[pointIndex].latitude = selectedPointLatitude
-                                                        workingCopy.track?.segments[segmentIndex].points[pointIndex].longitude = selectedPointLongitude
-                                                        workingCopy.track?.segments[segmentIndex].points[pointIndex].elevation = selectedPointElevation
-                                                        
-                                                        let newExtensions = GPXExtensions()
-                                                        newExtensions.append(at: nil, contents: editedExtensions)
-                                                        workingCopy.track?.segments[segmentIndex].points[pointIndex].extensions = newExtensions.children.isEmpty ? nil : newExtensions
-
-                                                        updateDisplayCoordinates()
-                                                    }
-                                                    isEditing = false
-                                                }
-                                                .buttonStyle(BorderlessButtonStyle())
-                                                .foregroundColor(.blue)
-                                            }
-                                            
                                             if let pointTime = point.time {
-                                                let calendar = Calendar.current
+                                                let calendar = Calendar.autoupdatingCurrent
                                                 
                                                 DatePicker("Date", selection: Binding(
                                                     get: { pointTime },
@@ -198,6 +177,7 @@ struct EditTrackView: View {
                                                         mergedComponents.second = timeComponents.second
                                                         
                                                         if let mergedDate = calendar.date(from: mergedComponents) {
+                                                            workingCopy.objectWillChange.send()
                                                             segment.points[pointIndex].time = mergedDate
                                                         }
                                                     }
@@ -220,6 +200,7 @@ struct EditTrackView: View {
                                                             mergedComponents.second = seconds
                                                             
                                                             if let mergedDate = calendar.date(from: mergedComponents) {
+                                                                workingCopy.objectWillChange.send()
                                                                 segment.points[pointIndex].time = mergedDate
                                                             }
                                                         }
@@ -251,6 +232,7 @@ struct EditTrackView: View {
                                                                 components.second = newSeconds
                                                                 
                                                                 if let newDate = calendar.date(from: components) {
+                                                                    workingCopy.objectWillChange.send()
                                                                     workingCopy.track?.segments[segmentIndex].points[pointIndex].time = newDate
                                                                 }
                                                             }
@@ -274,7 +256,7 @@ struct EditTrackView: View {
                                             
                                             LabeledContent("Latitude:") {
                                                 TextField("", value: $selectedPointLatitude, format: .number.precision(.fractionLength(coordinateDisplayPrecision)))
-                                                    .keyboardType(.decimalPad)
+                                                    .keyboardType(.numbersAndPunctuation)
                                                     .focused($focusedField, equals: "latitude")
                                                     .id("latitude")
                                                     .multilineTextAlignment(.trailing)
@@ -283,6 +265,7 @@ struct EditTrackView: View {
                                                            let pointIndex = selectedPointIndex,
                                                            workingCopy.track?.segments.indices.contains(segmentIndex) == true,
                                                            workingCopy.track?.segments[segmentIndex].points.indices.contains(pointIndex) == true {
+                                                            workingCopy.objectWillChange.send()
                                                             workingCopy.track?.segments[segmentIndex].points[pointIndex].latitude = newValue
                                                         }
                                                     }
@@ -290,7 +273,7 @@ struct EditTrackView: View {
                                             
                                             LabeledContent("Longitude:") {
                                                 TextField("", value: $selectedPointLongitude, format: .number.precision(.fractionLength(coordinateDisplayPrecision)))
-                                                    .keyboardType(.decimalPad)
+                                                    .keyboardType(.numbersAndPunctuation)
                                                     .focused($focusedField, equals: "longitude")
                                                     .id("longitude")
                                                     .multilineTextAlignment(.trailing)
@@ -299,6 +282,7 @@ struct EditTrackView: View {
                                                            let pointIndex = selectedPointIndex,
                                                            workingCopy.track?.segments.indices.contains(segmentIndex) == true,
                                                            workingCopy.track?.segments[segmentIndex].points.indices.contains(pointIndex) == true {
+                                                            workingCopy.objectWillChange.send()
                                                             workingCopy.track?.segments[segmentIndex].points[pointIndex].longitude = newValue
                                                         }
                                                     }
@@ -306,7 +290,7 @@ struct EditTrackView: View {
                                             
                                             LabeledContent("Elevation:") {
                                                 TextField("", value: $selectedPointElevation, format: .number.precision(.fractionLength(elevationDisplayPrecision)))
-                                                    .keyboardType(.decimalPad)
+                                                    .keyboardType(.numbersAndPunctuation)
                                                     .focused($focusedField, equals: "elevation")
                                                     .id("elevation")
                                                     .multilineTextAlignment(.trailing)
@@ -315,6 +299,7 @@ struct EditTrackView: View {
                                                            let pointIndex = selectedPointIndex,
                                                            workingCopy.track?.segments.indices.contains(segmentIndex) == true,
                                                            workingCopy.track?.segments[segmentIndex].points.indices.contains(pointIndex) == true {
+                                                            workingCopy.objectWillChange.send()
                                                             workingCopy.track?.segments[segmentIndex].points[pointIndex].elevation = newValue
                                                         }
                                                     }
@@ -341,6 +326,7 @@ struct EditTrackView: View {
                                                    workingCopy.track?.segments.indices.contains(segmentIndex) == true,
                                                    workingCopy.track?.segments[segmentIndex].points.indices.contains(pointIndex) == true {
                                                     
+                                                    workingCopy.objectWillChange.send()
                                                     workingCopy.track?.segments[segmentIndex].points.remove(at: pointIndex)
                                                     
                                                     // If the segment becomes empty after deleting the point, remove the segment
@@ -379,7 +365,7 @@ struct EditTrackView: View {
                                                     handlePointSelection(segmentIndex: segmentIndex, pointIndex: pointIndex, track: track)
                                                 },
                                                 onEdit: {
-                                                    isEditing = true
+                                                    beginEditingPoint(segmentIndex: segmentIndex, pointIndex: pointIndex, track: track)
                                                 }
                                             )
                                             .id("segment_\(segmentIndex)_point_\(pointIndex)")
@@ -408,41 +394,15 @@ struct EditTrackView: View {
             } // closes VStack
             } // closes ScrollViewReader
             .navigationTitle("Edit Track")
-            .navigationBarItems(
-                leading: Button("Cancel") {
-                    dismiss()
-                },
-                trailing: Button("Save") {
-                    guard let originalTrack = timelineObject.track,
-                          let updatedTrack = workingCopy.track else {
-                        print("Error: Original or updated track is missing.")
-                        dismiss()
-                        return
-                    }
-
-                    if workingCopy.trackType == "unknown" {
-                        workingCopy.track?.type = nil
-                    } else {
-                        workingCopy.track?.type = workingCopy.trackType
-                    }
-
-                    if let customSave = customSaveAction {
-                        customSave(updatedTrack)
-                    } else {
-                        GPXManager.shared.updateTrack(originalTrack: originalTrack, updatedTrack: updatedTrack, forDate: fileDate) { success, errorMsg in
-                            if !success {
-                                let msg = errorMsg ?? "Failed to save track to GPX file."
-                                NotificationCenter.default.post(name: .gpxSaveFailed, object: nil, userInfo: ["message": msg])
-                            }
-                        }
-                        onSaveChanges()
-                    }
-
-                    dismiss()
-                }
-            )
             .toolbar {
-                if workingCopy.track != nil {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button("Cancel") {
+                        dismiss()
+                    }
+                    .disabled(isSaving)
+                }
+
+                if workingCopy.track != nil && customSaveAction == nil {
                     ToolbarItem(placement: .principal) {
                         Button(action: {
                             showingDeleteConfirmation = true
@@ -450,7 +410,16 @@ struct EditTrackView: View {
                             Image(systemName: "trash")
                                 .foregroundColor(.red)
                         }
+                        .disabled(isSaving)
                     }
+                }
+
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("Save") {
+                        saveTrack()
+                    }
+                    .fontWeight(.semibold)
+                    .disabled(isSaving)
                 }
                 
                 ToolbarItem(placement: .keyboard) {
@@ -464,11 +433,16 @@ struct EditTrackView: View {
                     .frame(maxWidth: .infinity)
                 }
             }
+            .errorBanner(isPresented: $showLocalSaveError, message: localSaveErrorMessage)
             .onAppear {
                 let coordinates = CoordinateConverter.forMapDisplay(workingCopy.identifiableCoordinates.flatMap { $0.coordinates })
                 if !coordinates.isEmpty {
                     let span = calculateSpan(for: coordinates)
-                    let center = coordinates[coordinates.count / 2]
+                    let minLat = coordinates.map(\.latitude).min()!
+                    let maxLat = coordinates.map(\.latitude).max()!
+                    let minLon = coordinates.map(\.longitude).min()!
+                    let maxLon = coordinates.map(\.longitude).max()!
+                    let center = CLLocationCoordinate2D(latitude: (minLat + maxLat) / 2, longitude: (minLon + maxLon) / 2)
                     cameraPosition = .region(MKCoordinateRegion(
                         center: center,
                         span: span
@@ -480,7 +454,8 @@ struct EditTrackView: View {
                    let segmentIndex = selectedSegmentIndex, 
                    let pointIndex = selectedPointIndex,
                    let track = workingCopy.track,
-                   track.segments.indices.contains(segmentIndex) {
+                   track.segments.indices.contains(segmentIndex),
+                   track.segments[segmentIndex].points.indices.contains(pointIndex) {
                     
                     let segment = track.segments[segmentIndex]
                     
@@ -529,13 +504,130 @@ struct EditTrackView: View {
                     return
                 }
 
-                GPXManager.shared.deleteTrack(originalTrack: originalTrack, forDate: fileDate)
-
-                onSaveChanges()
-
-                dismiss()
+                GPXManager.shared.deleteTrack(originalTrack: originalTrack, forDate: fileDate) { success in
+                    if success {
+                        onSaveChanges()
+                        dismiss()
+                    } else {
+                        localSaveErrorMessage = "Failed to delete track from GPX file."
+                        showLocalSaveError = true
+                    }
+                }
             }
             Button("Cancel", role: .cancel) {}
+        }
+    }
+
+    // MARK: - Trackpoint Edit & Save Helpers
+
+    private func beginEditingPoint(segmentIndex: Int, pointIndex: Int, track: GPXTrack) {
+        guard track.segments.indices.contains(segmentIndex),
+              let safePoint = track.segments[segmentIndex].points[safe: pointIndex] else { return }
+        selectedSegmentIndex = segmentIndex
+        selectedPointIndex = pointIndex
+        originalPointLatitude = safePoint.latitude ?? 0.0
+        originalPointLongitude = safePoint.longitude ?? 0.0
+        originalPointElevation = safePoint.elevation ?? 0.0
+        originalPointTime = safePoint.time
+        originalPoint = GPXUtils.deepCopyPoint(safePoint) as? GPXTrackPoint
+
+        originalExtensionsDict = [:]
+        if let extensions = safePoint.extensions {
+            for child in extensions.children {
+                if let value = child.text {
+                    originalExtensionsDict[child.name] = value
+                }
+            }
+        }
+        editedExtensions = originalExtensionsDict
+        selectedPointLatitude = originalPointLatitude
+        selectedPointLongitude = originalPointLongitude
+        selectedPointElevation = originalPointElevation
+        isEditing = true
+    }
+
+    private func cancelActiveTrackpointEdit() {
+        focusedField = nil
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        if let segmentIndex = selectedSegmentIndex,
+           let pointIndex = selectedPointIndex,
+           workingCopy.track?.segments.indices.contains(segmentIndex) == true,
+           workingCopy.track?.segments[segmentIndex].points.indices.contains(pointIndex) == true {
+            workingCopy.objectWillChange.send()
+            if let original = originalPoint, let freshCopy = GPXUtils.deepCopyPoint(original) as? GPXTrackPoint {
+                workingCopy.track?.segments[segmentIndex].points[pointIndex] = freshCopy
+            }
+            editedExtensions = originalExtensionsDict
+            selectedPointLatitude = originalPointLatitude
+            selectedPointLongitude = originalPointLongitude
+            selectedPointElevation = originalPointElevation
+            updateDisplayCoordinates()
+        }
+        isEditing = false
+    }
+
+    private func commitActiveTrackpointEdit() {
+        focusedField = nil
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        if let segmentIndex = selectedSegmentIndex,
+           let pointIndex = selectedPointIndex,
+           workingCopy.track?.segments.indices.contains(segmentIndex) == true,
+           workingCopy.track?.segments[segmentIndex].points.indices.contains(pointIndex) == true {
+            workingCopy.objectWillChange.send()
+            workingCopy.track?.segments[segmentIndex].points[pointIndex].latitude = selectedPointLatitude
+            workingCopy.track?.segments[segmentIndex].points[pointIndex].longitude = selectedPointLongitude
+            workingCopy.track?.segments[segmentIndex].points[pointIndex].elevation = selectedPointElevation
+            
+            let newExtensions = GPXExtensions()
+            newExtensions.append(at: nil, contents: editedExtensions)
+            workingCopy.track?.segments[segmentIndex].points[pointIndex].extensions = newExtensions.children.isEmpty ? nil : newExtensions
+            updateDisplayCoordinates()
+        }
+        isEditing = false
+    }
+
+    private func saveTrack() {
+        // First commit any active trackpoint edits before saving the track
+        if isEditing {
+            commitActiveTrackpointEdit()
+        }
+
+        guard let originalTrack = timelineObject.track,
+              let updatedTrack = workingCopy.track else {
+            dismiss()
+            return
+        }
+
+        let remainingPoints = updatedTrack.segments.reduce(0) { $0 + $1.points.count }
+        guard remainingPoints > 0 else {
+            localSaveErrorMessage = "Cannot save a track with 0 points. Delete the track instead."
+            showLocalSaveError = true
+            return
+        }
+
+        if workingCopy.trackType == "unknown" {
+            updatedTrack.type = nil
+        } else {
+            updatedTrack.type = workingCopy.trackType
+        }
+
+        if let customSave = customSaveAction {
+            customSave(updatedTrack)
+            dismiss()
+        } else {
+            isSaving = true
+            GPXManager.shared.updateTrack(originalTrack: originalTrack, updatedTrack: updatedTrack, forDate: fileDate) { success, errorMsg in
+                self.isSaving = false
+                if success {
+                    self.onSaveChanges()
+                    self.dismiss()
+                } else {
+                    let msg = errorMsg ?? "Failed to save track to GPX file."
+                    self.localSaveErrorMessage = msg
+                    self.showLocalSaveError = true
+                    NotificationCenter.default.post(name: .gpxSaveFailed, object: nil, userInfo: ["message": msg])
+                }
+            }
         }
     }
     
@@ -719,10 +811,11 @@ struct EditTrackView: View {
         let earthRadius = 6371000.0 // Earth radius in meters
         let dLat = (selectedLat - lat) * .pi / 180
         let dLon = (selectedLon - lon) * .pi / 180
-        let a = sin(dLat/2) * sin(dLat/2) +
+        let rawA = sin(dLat/2) * sin(dLat/2) +
                 cos(lat * .pi / 180) * cos(selectedLat * .pi / 180) *
                 sin(dLon/2) * sin(dLon/2)
-        let c = 2 * atan2(sqrt(a), sqrt(1-a))
+        let a = min(1.0, max(0.0, rawA))
+        let c = 2 * atan2(sqrt(a), sqrt(1 - a))
         let distance = earthRadius * c
 
         return distance < 30
@@ -765,9 +858,12 @@ struct EditTrackView: View {
             
             if !trackCoordinates.isEmpty {
                 workingCopy.identifiableCoordinates = [IdentifiableCoordinates(coordinates: trackCoordinates)]
+            } else {
+                workingCopy.identifiableCoordinates = []
             }
             
             workingCopy.points = track.segments.flatMap { $0.points }
+            workingCopy.objectWillChange.send()
         }
     }
     
@@ -969,6 +1065,7 @@ struct EditTrackView: View {
             let binding = Binding<String>(
                 get: { point.fix?.rawValue ?? "" },
                 set: { newValue in
+                    workingCopy.objectWillChange.send()
                     if let fix = GPXFix(rawValue: newValue) {
                         workingCopy.track?.segments[segmentIndex].points[pointIndex].fix = fix
                     } else if newValue.isEmpty {
@@ -977,9 +1074,15 @@ struct EditTrackView: View {
                 }
             )
             LabeledContent("Fix:") {
-                TextField("none, 2d, 3d, dgps, pps", text: binding)
-                    .multilineTextAlignment(.trailing)
-                    .foregroundColor(.secondary)
+                Picker("Fix", selection: binding) {
+                    Text("Not set").tag("")
+                    Text("none").tag("none")
+                    Text("2d").tag("2d")
+                    Text("3d").tag("3d")
+                    Text("dgps").tag("dgps")
+                    Text("pps").tag("pps")
+                }
+                .pickerStyle(.menu)
             }
         }
     }

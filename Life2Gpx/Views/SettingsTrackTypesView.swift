@@ -8,6 +8,7 @@ struct SettingsTrackTypesView: View {
     @State private var newTypeName = ""
     @State private var newTypeColor = Color.blue
     @State private var newTypeIcon = "figure.walk"
+    @State private var addTypeErrorMessage: String? = nil
     
     var body: some View {
         List {
@@ -36,26 +37,24 @@ struct SettingsTrackTypesView: View {
                     let matchingTypes = preferencesManager.trackTypes.filter { $0.category == category }
                     if !matchingTypes.isEmpty {
                         Section(header: Text(category.rawValue)) {
-                            ForEach($preferencesManager.trackTypes) { $trackType in
-                                if trackType.category == category {
-                                    NavigationLink(destination: EditTrackTypeView(trackType: $trackType)) {
-                                        HStack {
-                                            PlaceIconView(icon: trackType.icon, fallbackColor: trackType.color)
-                                                .frame(width: 30)
-                                            Text(trackType.name)
-                                            Spacer()
-                                            if trackType.isDefault {
-                                                Text("Default")
-                                                    .font(.caption)
-                                                    .foregroundColor(.secondary)
-                                            }
+                            ForEach(matchingTypes) { trackType in
+                                NavigationLink(destination: EditTrackTypeView(trackType: binding(for: trackType))) {
+                                    HStack {
+                                        PlaceIconView(icon: trackType.icon, fallbackColor: trackType.color)
+                                            .frame(width: 30)
+                                        Text(trackType.name)
+                                        Spacer()
+                                        if trackType.isDefault {
+                                            Text("Default")
+                                                .font(.caption)
+                                                .foregroundColor(.secondary)
                                         }
                                     }
                                 }
                             }
-                            .onDelete { offsets in
-                                deleteTrackTypes(at: offsets, in: category)
-                            }
+                            .onDelete(perform: category == .custom ? { offsets in
+                                deleteCustomTrackTypes(at: offsets, from: matchingTypes)
+                            } : nil)
                         }
                     }
                 }
@@ -64,7 +63,10 @@ struct SettingsTrackTypesView: View {
         .navigationTitle("Track Types")
         .toolbar {
             ToolbarItem(placement: .navigationBarTrailing) {
-                Button(action: { showingAddType = true }) {
+                Button(action: {
+                    addTypeErrorMessage = nil
+                    showingAddType = true
+                }) {
                     Image(systemName: "plus")
                 }
             }
@@ -86,45 +88,76 @@ struct SettingsTrackTypesView: View {
                             }
                         }
                     }
+                    if let error = addTypeErrorMessage {
+                        Section {
+                            Text(error)
+                                .foregroundColor(.red)
+                                .font(.caption)
+                        }
+                    }
                 }
                 .navigationTitle("Add Track Type")
                 .navigationBarItems(
-                    leading: Button("Cancel") { showingAddType = false },
+                    leading: Button("Cancel") {
+                        resetNewTypeFields()
+                        showingAddType = false
+                    },
                     trailing: Button("Save") {
+                        let trimmedName = newTypeName.trim()
+                        let trimmedId = newTypeId.trim()
+                        let resolvedId = trimmedId.isEmpty ? UUID().uuidString : trimmedId
+                        if preferencesManager.trackTypes.contains(where: { $0.id.caseInsensitiveCompare(resolvedId) == .orderedSame }) {
+                            addTypeErrorMessage = "A track type with ID '\(resolvedId)' already exists."
+                            return
+                        }
                         let newType = TrackType(
-                            id: newTypeId.isEmpty ? UUID().uuidString : newTypeId,
-                            name: newTypeName.isEmpty ? "New Type" : newTypeName,
+                            id: resolvedId,
+                            name: trimmedName.isEmpty ? "New Type" : trimmedName,
                             colorHex: newTypeColor.toHex() ?? "#000000",
                             icon: newTypeIcon.isEmpty ? "questionmark" : newTypeIcon,
                             isDefault: false
                         )
                         preferencesManager.trackTypes.append(newType)
+                        resetNewTypeFields()
                         showingAddType = false
-                        
-                        // Reset fields
-                        newTypeId = ""
-                        newTypeName = ""
-                        newTypeColor = .blue
-                        newTypeIcon = "figure.walk"
                     }
-                    .disabled(newTypeName.isEmpty)
+                    .disabled(newTypeName.trim().isEmpty)
                 )
             }
         }
     }
+
+    private func resetNewTypeFields() {
+        newTypeId = ""
+        newTypeName = ""
+        newTypeColor = .blue
+        newTypeIcon = "figure.walk"
+        addTypeErrorMessage = nil
+    }
+
+    private func binding(for fallback: TrackType) -> Binding<TrackType> {
+        let targetId = fallback.id
+        return Binding<TrackType>(
+            get: {
+                preferencesManager.trackTypes.first(where: { $0.id == targetId }) ?? fallback
+            },
+            set: { updated in
+                if let idx = preferencesManager.trackTypes.firstIndex(where: { $0.id == targetId }) {
+                    preferencesManager.trackTypes[idx] = updated
+                }
+            }
+        )
+    }
     
-    private func deleteTrackTypes(at offsets: IndexSet, in category: TrackTypeCategory) {
-        let matchingIndices = preferencesManager.trackTypes.enumerated().compactMap { index, type in
-            type.category == category ? index : nil
-        }
-        let realIndices = offsets.map { matchingIndices[$0] }
-        let itemsToDelete = realIndices.map { preferencesManager.trackTypes[$0] }
-        if itemsToDelete.contains(where: { $0.isDefault }) {
-            return
-        }
-        for index in realIndices.sorted(by: >) {
-            preferencesManager.trackTypes.remove(at: index)
-        }
+    private func deleteCustomTrackTypes(at offsets: IndexSet, from matchingTypes: [TrackType]) {
+        let idsToDelete = Set(
+            offsets.compactMap { idx -> String? in
+                guard matchingTypes.indices.contains(idx), !matchingTypes[idx].isDefault else { return nil }
+                return matchingTypes[idx].id
+            }
+        )
+        guard !idsToDelete.isEmpty else { return }
+        preferencesManager.trackTypes.removeAll { idsToDelete.contains($0.id) && !$0.isDefault }
     }
 }
 
@@ -186,10 +219,11 @@ struct EditTrackTypeView: View {
         .navigationTitle(trackType.name)
         .confirmationDialog("Are you sure you want to delete this custom activity?", isPresented: $showingDeleteConfirmation, titleVisibility: .visible) {
             Button("Delete Activity", role: .destructive) {
-                if let index = preferencesManager.trackTypes.firstIndex(where: { $0.id == trackType.id }) {
-                    preferencesManager.trackTypes.remove(at: index)
-                }
+                let idToDelete = trackType.id
                 dismiss()
+                DispatchQueue.main.async {
+                    preferencesManager.trackTypes.removeAll { $0.id == idToDelete && !$0.isDefault }
+                }
             }
             Button("Cancel", role: .cancel) {}
         }
