@@ -638,6 +638,16 @@ extension String {
     func trim() -> String {
         return self.trimmingCharacters(in: .whitespacesAndNewlines)
     }
+
+    func parsedDecimalDouble() -> Double? {
+        let normalized = self
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: ",", with: ".")
+        guard !normalized.isEmpty, let value = Double(normalized), value.isFinite else {
+            return nil
+        }
+        return value
+    }
 }
 
 extension Double {

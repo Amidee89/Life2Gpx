@@ -517,14 +517,21 @@ class GPXUtils {
         if ext("Address") != str(place.streetAddress) { return true }
         if ext("FacebookPlaceId") != str(place.facebookPlaceId) { return true }
         if ext("MapboxPlaceId") != str(place.mapboxPlaceId) { return true }
+        if ext("MapboxCategoryId") != str(place.mapboxCategoryId) { return true }
         if ext("FoursquareVenueId") != str(place.foursquareVenueId) { return true }
         if ext("FoursquareCategoryId") != str(place.foursquareCategoryId) { return true }
         if ext("GooglePlacesId") != str(place.googlePlacesId) { return true }
+        if ext("GooglePlacesCategoryId") != str(place.googlePlacesCategoryId) { return true }
         if ext("YelpId") != str(place.yelpId) { return true }
+        if ext("YelpCategoryId") != str(place.yelpCategoryId) { return true }
         if ext("ApplePlaceId") != str(place.applePlaceId) { return true }
+        if ext("AppleCategoryId") != str(place.appleCategoryId) { return true }
         if ext("OsmNodeId") != str(place.osmNodeId) { return true }
+        if ext("OsmCategoryId") != str(place.osmCategoryId) { return true }
         if ext("HerePlaceId") != str(place.herePlaceId) { return true }
+        if ext("HereCategoryId") != str(place.hereCategoryId) { return true }
         if ext("GaodePlaceId") != str(place.gaodePlaceId) { return true }
+        if ext("GaodeCategoryId") != str(place.gaodeCategoryId) { return true }
 
         return false
     }
@@ -535,9 +542,15 @@ class GPXUtils {
         updatedWaypoint.symbol = place.customIcon
         
         let placeRelatedKeys = [
-            "PlaceId", "Address", "FacebookPlaceId", "MapboxPlaceId",
-            "FoursquareVenueId", "FoursquareCategoryId", "GooglePlacesId",
-            "YelpId", "ApplePlaceId", "OsmNodeId", "HerePlaceId", "GaodePlaceId"
+            "PlaceId", "Address", "FacebookPlaceId",
+            "MapboxPlaceId", "MapboxCategoryId",
+            "FoursquareVenueId", "FoursquareCategoryId",
+            "GooglePlacesId", "GooglePlacesCategoryId",
+            "YelpId", "YelpCategoryId",
+            "ApplePlaceId", "AppleCategoryId",
+            "OsmNodeId", "OsmCategoryId",
+            "HerePlaceId", "HereCategoryId",
+            "GaodePlaceId", "GaodeCategoryId"
         ]
 
         var combinedData = [String: String]()
@@ -554,14 +567,21 @@ class GPXUtils {
         if let address = place.streetAddress, !address.isEmpty { combinedData["Address"] = address }
         if let fbId = place.facebookPlaceId, !fbId.isEmpty { combinedData["FacebookPlaceId"] = fbId }
         if let mapboxId = place.mapboxPlaceId, !mapboxId.isEmpty { combinedData["MapboxPlaceId"] = mapboxId }
+        if let mapboxCat = place.mapboxCategoryId, !mapboxCat.isEmpty { combinedData["MapboxCategoryId"] = mapboxCat }
         if let foursquareId = place.foursquareVenueId, !foursquareId.isEmpty { combinedData["FoursquareVenueId"] = foursquareId }
         if let categoryId = place.foursquareCategoryId, !categoryId.isEmpty { combinedData["FoursquareCategoryId"] = categoryId }
         if let googleId = place.googlePlacesId, !googleId.isEmpty { combinedData["GooglePlacesId"] = googleId }
+        if let googleCat = place.googlePlacesCategoryId, !googleCat.isEmpty { combinedData["GooglePlacesCategoryId"] = googleCat }
         if let yelpId = place.yelpId, !yelpId.isEmpty { combinedData["YelpId"] = yelpId }
+        if let yelpCat = place.yelpCategoryId, !yelpCat.isEmpty { combinedData["YelpCategoryId"] = yelpCat }
         if let appleId = place.applePlaceId, !appleId.isEmpty { combinedData["ApplePlaceId"] = appleId }
+        if let appleCat = place.appleCategoryId, !appleCat.isEmpty { combinedData["AppleCategoryId"] = appleCat }
         if let osmId = place.osmNodeId, !osmId.isEmpty { combinedData["OsmNodeId"] = osmId }
+        if let osmCat = place.osmCategoryId, !osmCat.isEmpty { combinedData["OsmCategoryId"] = osmCat }
         if let hereId = place.herePlaceId, !hereId.isEmpty { combinedData["HerePlaceId"] = hereId }
+        if let hereCat = place.hereCategoryId, !hereCat.isEmpty { combinedData["HereCategoryId"] = hereCat }
         if let gaodeId = place.gaodePlaceId, !gaodeId.isEmpty { combinedData["GaodePlaceId"] = gaodeId }
+        if let gaodeCat = place.gaodeCategoryId, !gaodeCat.isEmpty { combinedData["GaodeCategoryId"] = gaodeCat }
         
         if !combinedData.isEmpty {
             let newExtensions = GPXExtensions()

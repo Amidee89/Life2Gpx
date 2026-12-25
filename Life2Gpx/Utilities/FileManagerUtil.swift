@@ -20,7 +20,7 @@ class FileManagerUtil {
             "Places",
             "Preferences",
             "Backups",
-            "Backups/GPX",
+            "Backups/Gpx",
             "Backups/Places",
             "Logs/App",
             "Logs/Dumps",
@@ -40,6 +40,29 @@ class FileManagerUtil {
                 } catch {
                     LogManager.shared.logData(context: "Setup", content: "Error creating directory \(folder): \(error)", verbosity: 1)
                 }
+            }
+        }
+        migrateLegacyUppercaseGpxBackupFolder(in: documentsUrl, fileManager: fileManager)
+    }
+
+    private func migrateLegacyUppercaseGpxBackupFolder(in documentsUrl: URL, fileManager: FileManager) {
+        let legacyUrl = documentsUrl.appendingPathComponent("Backups/GPX")
+        let canonicalUrl = documentsUrl.appendingPathComponent("Backups/Gpx")
+        guard fileManager.fileExists(atPath: legacyUrl.path),
+              let legacyAttrs = try? fileManager.attributesOfItem(atPath: legacyUrl.path),
+              let canonicalAttrs = try? fileManager.attributesOfItem(atPath: canonicalUrl.path),
+              (legacyAttrs[.systemFileNumber] as? NSNumber) != (canonicalAttrs[.systemFileNumber] as? NSNumber) else {
+            return
+        }
+        if let children = try? fileManager.contentsOfDirectory(at: legacyUrl, includingPropertiesForKeys: nil) {
+            for child in children {
+                let target = canonicalUrl.appendingPathComponent(child.lastPathComponent)
+                if !fileManager.fileExists(atPath: target.path) {
+                    try? fileManager.moveItem(at: child, to: target)
+                }
+            }
+            if (try? fileManager.contentsOfDirectory(at: legacyUrl, includingPropertiesForKeys: nil))?.isEmpty == true {
+                try? fileManager.removeItem(at: legacyUrl)
             }
         }
     }
@@ -95,13 +118,13 @@ class FileManagerUtil {
         
         func removeEmptySubfolders(at url: URL) throws -> Bool {
             LogManager.shared.logData(context: "Cleanup", content: "Checking folder: \(url.lastPathComponent)", verbosity: 5)
-            let contents = try fileManager.contentsOfDirectory(at: url, 
-                                                             includingPropertiesForKeys: nil)
-                .filter { !$0.lastPathComponent.hasPrefix(".") } // Ignore hidden files
+            let rawContents = try fileManager.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)
+            let nonDSStoreHidden = rawContents.filter { $0.lastPathComponent.hasPrefix(".") && $0.lastPathComponent != ".DS_Store" }
+            let contents = rawContents.filter { !$0.lastPathComponent.hasPrefix(".") }
             
             LogManager.shared.logData(context: "Cleanup", content: "Contents of \(url.lastPathComponent): \(contents.map { $0.lastPathComponent })", verbosity: 5)
             
-            var isEmpty = true
+            var isEmpty = nonDSStoreHidden.isEmpty
             
             for contentUrl in contents {
                 var isDirectory: ObjCBool = false
@@ -231,25 +254,34 @@ class FileManagerUtil {
             try? fileManager.createDirectory(at: folderUrl, withIntermediateDirectories: true)
         }
         
-        let path = folderUrl.path
-        if let sharedDocsUrl = URL(string: "shareddocuments://\(path)"), UIApplication.shared.canOpenURL(sharedDocsUrl) {
-            UIApplication.shared.open(sharedDocsUrl)
-        } else {
-            guard let windowScene = UIApplication.shared.connectedScenes.first as? UIWindowScene,
-                  let window = windowScene.windows.first(where: { $0.isKeyWindow }) ?? windowScene.windows.first,
-                  let rootViewController = window.rootViewController else { return }
-            
-            var presenter = rootViewController
-            while let presented = presenter.presentedViewController {
-                presenter = presented
+        let openAction = {
+            var components = URLComponents()
+            components.scheme = "shareddocuments"
+            components.path = folderUrl.path
+            if let sharedDocsUrl = components.url, UIApplication.shared.canOpenURL(sharedDocsUrl) {
+                UIApplication.shared.open(sharedDocsUrl)
+            } else {
+                guard let windowScene = UIApplication.shared.connectedScenes.first as? UIWindowScene,
+                      let window = windowScene.windows.first(where: { $0.isKeyWindow }) ?? windowScene.windows.first,
+                      let rootViewController = window.rootViewController else { return }
+                
+                var presenter = rootViewController
+                while let presented = presenter.presentedViewController {
+                    presenter = presented
+                }
+                
+                let controller = UIActivityViewController(activityItems: [folderUrl], applicationActivities: nil)
+                controller.popoverPresentationController?.sourceView = window
+                controller.popoverPresentationController?.sourceRect = CGRect(x: window.bounds.width / 2, y: window.bounds.height / 2, width: 0, height: 0)
+                controller.popoverPresentationController?.permittedArrowDirections = []
+                
+                presenter.present(controller, animated: true)
             }
-            
-            let controller = UIActivityViewController(activityItems: [folderUrl], applicationActivities: nil)
-            controller.popoverPresentationController?.sourceView = window
-            controller.popoverPresentationController?.sourceRect = CGRect(x: UIScreen.main.bounds.width / 2, y: UIScreen.main.bounds.height / 2, width: 0, height: 0)
-            controller.popoverPresentationController?.permittedArrowDirections = []
-            
-            presenter.present(controller, animated: true)
+        }
+        if Thread.isMainThread {
+            openAction()
+        } else {
+            DispatchQueue.main.async(execute: openAction)
         }
     }
 
@@ -319,10 +351,11 @@ class FileManagerUtil {
         var failed = 0
         
         let dateFormatter = DateFormatter()
+        dateFormatter.locale = Locale(identifier: "en_US_POSIX")
         dateFormatter.dateFormat = "yyyy-MM-dd"
         
-        // Matches "yyyy-MM-dd.gpx N" (Files app duplicate naming, e.g. "2024-05-27.gpx 2")
-        let duplicateSuffixPattern = try! NSRegularExpression(pattern: #"\.gpx \d+$"#, options: .caseInsensitive)
+        // Matches both "yyyy-MM-dd.gpx 2" and "yyyy-MM-dd 2.gpx" duplicate naming
+        let duplicateSuffixPattern = try! NSRegularExpression(pattern: #"(\.gpx \d+$| \d+\.gpx$)"#, options: .caseInsensitive)
         
         for fileUrl in rootFiles {
             let fileName = fileUrl.lastPathComponent
@@ -353,8 +386,7 @@ class FileManagerUtil {
                         if fileManager.fileExists(atPath: destination.path) {
                             switch conflictResolution {
                             case .overwrite:
-                                try fileManager.removeItem(at: destination)
-                                try fileManager.moveItem(at: fileUrl, to: destination)
+                                _ = try fileManager.replaceItemAt(destination, withItemAt: fileUrl)
                             case .keepExisting:
                                 try moveToDuplicates(fileUrl)
                                 duplicates += 1

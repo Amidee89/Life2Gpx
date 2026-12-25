@@ -9,20 +9,27 @@ class iCloudBackupManager: ObservableObject {
     
     private let fileManager = FileManager.default
     private let containerIdentifier: String? = "iCloud.com.DeltaCygniLabs.Life2Gpx" // Uses specific container
+    private let runStateLock = NSLock()
+    private var isBackupInProgress = false
     
     private var currentTotalFiles: Int = 0
     private var currentProcessedFiles: Int = 0
     private var currentFolderName: String = ""
     private var totalSyncedFiles: Int = 0
+    private var totalSkippedFiles: Int = 0
     private var totalFailedFiles: Int = 0
     
     private init() {}
     
     func checkAndRunBackupIfNeeded() {
-        if isBackupDue() && !isBackupRunning {
-            Task {
-                await runBackup()
-            }
+        guard isBackupDue() else { return }
+        runStateLock.lock()
+        let alreadyRunning = isBackupInProgress
+        runStateLock.unlock()
+        guard !alreadyRunning else { return }
+        
+        Task.detached(priority: .utility) {
+            _ = await self.runBackup()
         }
     }
     
@@ -41,13 +48,9 @@ class iCloudBackupManager: ObservableObject {
     }
     
     /// The specific iCloud backup folder for this device.
-    private var iCloudBackupFolderURL: URL? {
+    private func iCloudBackupFolderURL(deviceID: String) -> URL? {
         guard let iCloudDocs = iCloudDocumentsURL else { return nil }
-        
-        let deviceID = UIDevice.current.identifierForVendor?.uuidString ?? "UnknownDevice"
-        let backupFolder = iCloudDocs.appendingPathComponent(deviceID)
-        
-        return backupFolder
+        return iCloudDocs.appendingPathComponent(deviceID)
     }
     
     /// Checks if a backup is due based on user settings.
@@ -58,11 +61,9 @@ class iCloudBackupManager: ObservableObject {
         let now = Date()
         
         if SettingsManager.shared.iCloudBackupMode == "daily" {
-            // Check if we already backed up today after the daily time
-            let calendar = Calendar.current
+            let calendar = Calendar.autoupdatingCurrent
             let targetTime = SettingsManager.shared.iCloudBackupDailyTime
             
-            // Get today's target date
             var targetComponents = calendar.dateComponents([.year, .month, .day], from: now)
             let timeComponents = calendar.dateComponents([.hour, .minute], from: targetTime)
             targetComponents.hour = timeComponents.hour
@@ -74,7 +75,6 @@ class iCloudBackupManager: ObservableObject {
                 return true
             }
             
-            // If now is before today's target time, check if we missed yesterday's
             if now < todaysTarget {
                 guard let yesterdaysTarget = calendar.date(byAdding: .day, value: -1, to: todaysTarget) else { return false }
                 if lastBackupDate < yesterdaysTarget {
@@ -84,7 +84,6 @@ class iCloudBackupManager: ObservableObject {
             
             return false
         } else {
-            // Interval based
             let intervalValue = SettingsManager.shared.iCloudBackupIntervalValue
             let intervalUnit = SettingsManager.shared.iCloudBackupIntervalUnit
             
@@ -114,9 +113,25 @@ class iCloudBackupManager: ObservableObject {
         return count
     }
     
-    /// Runs the backup process.
-    func runBackup() async {
-        DispatchQueue.main.async {
+    /// Runs the backup process. Returns true if the backup completed without errors or cancellation.
+    @discardableResult
+    func runBackup() async -> Bool {
+        runStateLock.lock()
+        if isBackupInProgress {
+            runStateLock.unlock()
+            LogManager.shared.logData(context: "iCloudBackup", content: "Backup already in progress; skipping duplicate invocation.", verbosity: 3)
+            return false
+        }
+        isBackupInProgress = true
+        runStateLock.unlock()
+
+        defer {
+            runStateLock.lock()
+            isBackupInProgress = false
+            runStateLock.unlock()
+        }
+
+        await MainActor.run {
             self.isBackupRunning = true
             self.backupStatusMessage = "Starting iCloud backup..."
         }
@@ -125,39 +140,46 @@ class iCloudBackupManager: ObservableObject {
         
         guard let localDocs = localDocumentsURL else {
             LogManager.shared.logData(context: "iCloudBackup", content: "Could not find local documents directory.", verbosity: 1)
-            DispatchQueue.main.async {
+            await MainActor.run {
                 self.backupStatusMessage = "Failed: Could not find local directory."
                 self.isBackupRunning = false
             }
-            return
+            return false
+        }
+
+        let deviceID = await MainActor.run {
+            UIDevice.current.identifierForVendor?.uuidString ?? "UnknownDevice"
         }
         
-        guard let iCloudBackupFolder = iCloudBackupFolderURL else {
+        guard let iCloudBackupFolder = iCloudBackupFolderURL(deviceID: deviceID) else {
             LogManager.shared.logData(context: "iCloudBackup", content: "Could not find iCloud backup directory. Is iCloud configured?", verbosity: 1)
-            DispatchQueue.main.async {
+            await MainActor.run {
                 self.backupStatusMessage = "Failed: iCloud not configured."
                 self.isBackupRunning = false
             }
-            return
+            return false
         }
         
-        // Ensure iCloud folder exists
         do {
             try fileManager.createDirectory(at: iCloudBackupFolder, withIntermediateDirectories: true, attributes: nil)
         } catch {
             LogManager.shared.logData(context: "iCloudBackup", content: "Failed to create iCloud backup directory: \(error)", verbosity: 1)
-            DispatchQueue.main.async {
+            await MainActor.run {
                 self.backupStatusMessage = "Failed: \(error.localizedDescription)"
                 self.isBackupRunning = false
             }
-            return
+            return false
         }
         
         let foldersToSync = ["Gpx", "Preferences", "Places", "Backups"]
         self.totalSyncedFiles = 0
+        self.totalSkippedFiles = 0
         self.totalFailedFiles = 0
         
         for folderName in foldersToSync {
+            if Task.isCancelled {
+                break
+            }
             let localFolder = localDocs.appendingPathComponent(folderName)
             let remoteFolder = iCloudBackupFolder.appendingPathComponent(folderName)
             
@@ -165,34 +187,55 @@ class iCloudBackupManager: ObservableObject {
                 self.currentFolderName = folderName
                 self.currentTotalFiles = countFiles(at: localFolder)
                 self.currentProcessedFiles = 0
+                let total = self.currentTotalFiles
                 
-                DispatchQueue.main.async {
-                    self.backupStatusMessage = "Syncing \(folderName) (0/\(self.currentTotalFiles))..."
+                await MainActor.run {
+                    self.backupStatusMessage = "Syncing \(folderName) (0/\(total))..."
                 }
                 
                 do {
                     try await syncFolder(localURL: localFolder, remoteURL: remoteFolder)
+                } catch is CancellationError {
+                    LogManager.shared.logData(context: "iCloudBackup", content: "Backup cancelled while syncing \(folderName).", verbosity: 2)
+                    break
                 } catch {
+                    self.totalFailedFiles += 1
                     LogManager.shared.logData(context: "iCloudBackup", content: "Failed to sync folder \(folderName): \(error)", verbosity: 1)
                 }
             } else {
                 LogManager.shared.logData(context: "iCloudBackup", content: "Local folder \(folderName) does not exist, skipping.", verbosity: 4)
             }
         }
+
+        let cancelled = Task.isCancelled
+        let synced = self.totalSyncedFiles
+        let skipped = self.totalSkippedFiles
+        let failed = self.totalFailedFiles
+        let succeeded = !cancelled && failed == 0
         
-        LogManager.shared.logData(context: "iCloudBackup", content: "iCloud backup finished. \(totalSyncedFiles) files synced, \(totalFailedFiles) failed.", verbosity: 3)
+        LogManager.shared.logData(
+            context: "iCloudBackup",
+            content: "iCloud backup \(cancelled ? "cancelled" : "finished"). \(synced) updated, \(skipped) unchanged, \(failed) failed.",
+            verbosity: 3
+        )
         
-        DispatchQueue.main.async {
-            self.backupStatusMessage = "Finished: \(self.totalSyncedFiles) files synced, \(self.totalFailedFiles) failed."
+        await MainActor.run {
+            if cancelled {
+                self.backupStatusMessage = "Cancelled: \(synced) updated, \(failed) failed."
+            } else {
+                self.backupStatusMessage = "Finished: \(synced) updated, \(skipped) unchanged, \(failed) failed."
+            }
             self.isBackupRunning = false
-            if self.totalFailedFiles == 0 {
+            if succeeded {
                 SettingsManager.shared.lastICloudBackupDate = Date()
             }
         }
+        return succeeded
     }
     
     /// Synchronizes a local folder to a remote iCloud folder (rsync style).
     private func syncFolder(localURL: URL, remoteURL: URL) async throws {
+        try Task.checkCancellation()
         if !fileManager.fileExists(atPath: remoteURL.path) {
             try fileManager.createDirectory(at: remoteURL, withIntermediateDirectories: true, attributes: nil)
         }
@@ -200,6 +243,7 @@ class iCloudBackupManager: ObservableObject {
         let localFiles = try fileManager.contentsOfDirectory(at: localURL, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey], options: .skipsHiddenFiles)
         
         for localFile in localFiles {
+            try Task.checkCancellation()
             var isDir: ObjCBool = false
             guard fileManager.fileExists(atPath: localFile.path, isDirectory: &isDir) else { continue }
             
@@ -209,8 +253,14 @@ class iCloudBackupManager: ObservableObject {
                 try await syncFolder(localURL: localFile, remoteURL: remoteFile)
             } else {
                 do {
-                    try await syncFile(localURL: localFile, remoteURL: remoteFile)
-                    self.totalSyncedFiles += 1
+                    let didUpload = try await syncFile(localURL: localFile, remoteURL: remoteFile)
+                    if didUpload {
+                        self.totalSyncedFiles += 1
+                    } else {
+                        self.totalSkippedFiles += 1
+                    }
+                } catch is CancellationError {
+                    throw CancellationError()
                 } catch {
                     self.totalFailedFiles += 1
                     LogManager.shared.logData(context: "iCloudBackup", content: "Failed to sync file \(localFile.lastPathComponent): \(error)", verbosity: 1)
@@ -219,8 +269,9 @@ class iCloudBackupManager: ObservableObject {
         }
     }
     
-    /// Copies a single file if it's new or modified.
-    private func syncFile(localURL: URL, remoteURL: URL) async throws {
+    /// Copies a single file if it's new or modified. Returns true if uploaded, false if unchanged.
+    private func syncFile(localURL: URL, remoteURL: URL) async throws -> Bool {
+        try Task.checkCancellation()
         defer {
             currentProcessedFiles += 1
             let fileName = localURL.lastPathComponent
@@ -232,7 +283,8 @@ class iCloudBackupManager: ObservableObject {
                 self.backupStatusMessage = "Syncing \(folderName) (\(processed)/\(total))...\n\(fileName)"
             }
         }
-        
+
+        var shouldUpload = true
         if fileManager.fileExists(atPath: remoteURL.path) {
             let localAttrs = try fileManager.attributesOfItem(atPath: localURL.path)
             let remoteAttrs = try fileManager.attributesOfItem(atPath: remoteURL.path)
@@ -243,36 +295,34 @@ class iCloudBackupManager: ObservableObject {
             let localSize = localAttrs[.size] as? NSNumber ?? NSNumber(value: 0)
             let remoteSize = remoteAttrs[.size] as? NSNumber ?? NSNumber(value: 0)
             
-            // If the local file is newer or size is different, overwrite
-            if localModDate > remoteModDate || localSize != remoteSize {
-                var fileCoordinatorError: NSError?
-                NSFileCoordinator().coordinate(writingItemAt: remoteURL, options: .forReplacing, error: &fileCoordinatorError) { newURL in
-                    do {
-                        try fileManager.removeItem(at: newURL)
-                        try fileManager.copyItem(at: localURL, to: newURL)
-                    } catch {
-                        LogManager.shared.logData(context: "iCloudBackup", content: "Failed to overwrite file: \(localURL.lastPathComponent)", verbosity: 1)
-                    }
-                }
-                if let error = fileCoordinatorError {
-                    throw error
-                }
-                LogManager.shared.logData(context: "iCloudBackup", content: "Updated file: \(localURL.lastPathComponent)", verbosity: 5)
-            }
-        } else {
-            // File does not exist remotely, just copy
-            var fileCoordinatorError: NSError?
-            NSFileCoordinator().coordinate(writingItemAt: remoteURL, options: .forReplacing, error: &fileCoordinatorError) { newURL in
-                do {
-                    try fileManager.copyItem(at: localURL, to: newURL)
-                } catch {
-                    LogManager.shared.logData(context: "iCloudBackup", content: "Failed to copy file: \(localURL.lastPathComponent)", verbosity: 1)
-                }
-            }
-            if let error = fileCoordinatorError {
-                throw error
-            }
-            LogManager.shared.logData(context: "iCloudBackup", content: "Copied new file: \(localURL.lastPathComponent)", verbosity: 5)
+            shouldUpload = (localModDate > remoteModDate || localSize != remoteSize)
         }
+
+        guard shouldUpload else { return false }
+
+        // Stage a local temporary copy so replaceItemAt never deletes the remote file before a valid copy exists.
+        let stagingURL = fileManager.temporaryDirectory.appendingPathComponent("life2gpx-icloud-\(UUID().uuidString)-\(localURL.lastPathComponent)")
+        defer { try? fileManager.removeItem(at: stagingURL) }
+        try fileManager.copyItem(at: localURL, to: stagingURL)
+
+        var fileCoordinatorError: NSError?
+        var innerError: Error?
+        NSFileCoordinator().coordinate(writingItemAt: remoteURL, options: .forReplacing, error: &fileCoordinatorError) { newURL in
+            do {
+                if fileManager.fileExists(atPath: newURL.path) {
+                    _ = try fileManager.replaceItemAt(newURL, withItemAt: stagingURL)
+                } else {
+                    try fileManager.copyItem(at: stagingURL, to: newURL)
+                }
+            } catch {
+                innerError = error
+                LogManager.shared.logData(context: "iCloudBackup", content: "Failed to write file to iCloud \(localURL.lastPathComponent): \(error.localizedDescription)", verbosity: 1)
+            }
+        }
+        if let error = fileCoordinatorError ?? innerError {
+            throw error
+        }
+        LogManager.shared.logData(context: "iCloudBackup", content: "Synced file: \(localURL.lastPathComponent)", verbosity: 5)
+        return true
     }
 }

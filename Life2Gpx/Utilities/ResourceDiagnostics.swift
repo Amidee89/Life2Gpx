@@ -46,23 +46,10 @@ enum ResourceDiagnostics {
     }
 
     static func cpuUsagePercentage() -> Double {
-        var kernReturn: kern_return_t
-        var taskInfoCount: mach_msg_type_number_t
-
-        var taskInfo = task_basic_info()
-        taskInfoCount = mach_msg_type_number_t(MemoryLayout<task_basic_info>.size / MemoryLayout<integer_t>.size)
-
-        let taskInfoResult = withUnsafeMutablePointer(to: &taskInfo) {
-            $0.withMemoryRebound(to: integer_t.self, capacity: Int(taskInfoCount)) {
-                task_info(mach_task_self_, task_flavor_t(TASK_BASIC_INFO), $0, &taskInfoCount)
-            }
-        }
-        guard taskInfoResult == KERN_SUCCESS else { return -1 }
-
         var threadList: thread_act_array_t?
         var threadCount: mach_msg_type_number_t = 0
 
-        kernReturn = task_threads(mach_task_self_, &threadList, &threadCount)
+        let kernReturn = task_threads(mach_task_self_, &threadList, &threadCount)
         guard kernReturn == KERN_SUCCESS, let threads = threadList else { return -1 }
 
         var totalUsageOfCPU: Double = 0.0
@@ -83,6 +70,8 @@ enum ResourceDiagnostics {
                     totalUsageOfCPU += (Double(threadInfo.cpu_usage) / Double(TH_USAGE_SCALE)) * 100.0
                 }
             }
+
+            mach_port_deallocate(mach_task_self_, threads[i])
         }
 
         vm_deallocate(mach_task_self_, vm_address_t(bitPattern: threads), vm_size_t(Int(threadCount) * MemoryLayout<thread_t>.stride))
@@ -534,6 +523,7 @@ final class NetworkDiagnostics {
 final class MemoryWatchdog {
     static let shared = MemoryWatchdog()
 
+    private let watchdogQueue = DispatchQueue(label: "com.life2gpx.memorywatchdog", qos: .utility)
     private var timer: DispatchSourceTimer?
     private var samples: [Double] = []
     private let sampleInterval: TimeInterval = Constants.memoryWatchdogSampleInterval
@@ -544,24 +534,28 @@ final class MemoryWatchdog {
     private init() {}
 
     func start() {
-        guard timer == nil else { return }
-        let source = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
-        source.schedule(deadline: .now() + sampleInterval, repeating: sampleInterval)
-        source.setEventHandler { [weak self] in
-            self?.sample()
+        watchdogQueue.async { [weak self] in
+            guard let self = self, self.timer == nil else { return }
+            let source = DispatchSource.makeTimerSource(queue: self.watchdogQueue)
+            source.schedule(deadline: .now() + self.sampleInterval, repeating: self.sampleInterval)
+            source.setEventHandler { [weak self] in
+                self?.sample()
+            }
+            source.resume()
+            self.timer = source
+            LogManager.shared.logData(
+                context: "MemoryWatchdog",
+                content: "Started. Sampling every \(Int(self.sampleInterval))s. Warning at <\(Int(self.warningThresholdMB))MB, critical at <\(Int(self.criticalThresholdMB))MB available.",
+                verbosity: 4
+            )
         }
-        source.resume()
-        timer = source
-        LogManager.shared.logData(
-            context: "MemoryWatchdog",
-            content: "Started. Sampling every \(Int(sampleInterval))s. Warning at <\(Int(warningThresholdMB))MB, critical at <\(Int(criticalThresholdMB))MB available.",
-            verbosity: 4
-        )
     }
 
     func stop() {
-        timer?.cancel()
-        timer = nil
+        watchdogQueue.async { [weak self] in
+            self?.timer?.cancel()
+            self?.timer = nil
+        }
     }
 
     private func sample() {
@@ -572,19 +566,19 @@ final class MemoryWatchdog {
             samples.removeFirst(samples.count - trendWindow)
         }
 
-        let declining = samples.count == trendWindow && samples == samples.sorted(by: >)
+        let declining = samples.count == trendWindow && zip(samples, samples.dropFirst()).allSatisfy { $0 > $1 }
 
         if available < criticalThresholdMB {
             LogManager.shared.logData(
                 context: "MemoryWatchdog",
                 content: "🚨 CRITICAL: available=\(String(format: "%.0f", available))MB resident=\(String(format: "%.0f", resident))MB — app likely to be terminated soon. Declining trend: \(declining)",
-                verbosity: 4
+                verbosity: 1
             )
         } else if available < warningThresholdMB {
             LogManager.shared.logData(
                 context: "MemoryWatchdog",
                 content: "⚠️ WARNING: available=\(String(format: "%.0f", available))MB resident=\(String(format: "%.0f", resident))MB — memory pressure building. Declining trend: \(declining)",
-                verbosity: 4
+                verbosity: 2
             )
         } else if declining {
             LogManager.shared.logData(
@@ -613,51 +607,22 @@ struct ResourceEvent: Codable {
 final class ResourceTracker {
     static let shared = ResourceTracker()
 
-    private let queue = DispatchQueue(label: "com.life2gpx.resourcetracker")
+    private let queue = DispatchQueue(label: "com.life2gpx.resourcetracker", qos: .utility)
     private var isBatteryMonitoringStarted = false
 
-    private init() {}
+    private static let fileDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter
+    }()
 
-    private func startBatteryMonitoringIfNeeded() {
-        guard !isBatteryMonitoringStarted else { return }
-        if Thread.isMainThread {
-            UIDevice.current.isBatteryMonitoringEnabled = true
-        } else {
-            DispatchQueue.main.sync {
-                UIDevice.current.isBatteryMonitoringEnabled = true
-            }
-        }
-        isBatteryMonitoringStarted = true
-    }
+    private init() {}
 
     func logResourceEvent(context: String, executionTime: TimeInterval? = nil, extraInfo: [String: String]? = nil) {
         guard SettingsManager.shared.trackResourceUsage else { return }
 
-        startBatteryMonitoringIfNeeded()
-
-        let device = UIDevice.current
-        var batteryLevel: Float = 0
-        var batteryStateRaw = 0
-        
-        if Thread.isMainThread {
-            batteryLevel = device.batteryLevel
-            batteryStateRaw = device.batteryState.rawValue
-        } else {
-            DispatchQueue.main.sync {
-                batteryLevel = device.batteryLevel
-                batteryStateRaw = device.batteryState.rawValue
-            }
-        }
-        
-        let batteryState: String
-        switch UIDevice.BatteryState(rawValue: batteryStateRaw) ?? .unknown {
-        case .unknown: batteryState = "unknown"
-        case .unplugged: batteryState = "unplugged"
-        case .charging: batteryState = "charging"
-        case .full: batteryState = "full"
-        @unknown default: batteryState = "unknown"
-        }
-
+        let eventTimestamp = Date()
         let processInfo = ProcessInfo.processInfo
         let thermalState: String
         switch processInfo.thermalState {
@@ -670,34 +635,49 @@ final class ResourceTracker {
 
         let resident = ResourceDiagnostics.residentMB()
         let available = ResourceDiagnostics.availableMB()
-        
-        var isBackground = false
-        if Thread.isMainThread {
-            isBackground = UIApplication.shared.applicationState == .background
-        } else {
-            DispatchQueue.main.sync {
-                isBackground = UIApplication.shared.applicationState == .background
+        let cpuUsage = ResourceDiagnostics.cpuUsagePercentage()
+
+        let captureUIStateAndWrite: () -> Void = { [weak self] in
+            guard let self = self else { return }
+            let device = UIDevice.current
+            if !self.isBatteryMonitoringStarted {
+                device.isBatteryMonitoringEnabled = true
+                self.isBatteryMonitoringStarted = true
+            }
+            let batteryLevel = device.batteryLevel
+            let batteryState: String
+            switch device.batteryState {
+            case .unknown: batteryState = "unknown"
+            case .unplugged: batteryState = "unplugged"
+            case .charging: batteryState = "charging"
+            case .full: batteryState = "full"
+            @unknown default: batteryState = "unknown"
+            }
+            let isBackground = UIApplication.shared.applicationState == .background
+
+            let event = ResourceEvent(
+                timestamp: eventTimestamp,
+                context: context,
+                batteryLevel: batteryLevel,
+                batteryState: batteryState,
+                thermalState: thermalState,
+                memoryResidentMB: resident,
+                memoryAvailableMB: available,
+                executionTimeSeconds: executionTime,
+                isBackground: isBackground,
+                cpuUsagePercentage: cpuUsage,
+                extraInfo: extraInfo
+            )
+
+            self.queue.async {
+                self.writeEvent(event)
             }
         }
 
-        let cpuUsage = ResourceDiagnostics.cpuUsagePercentage()
-
-        let event = ResourceEvent(
-            timestamp: Date(),
-            context: context,
-            batteryLevel: batteryLevel,
-            batteryState: batteryState,
-            thermalState: thermalState,
-            memoryResidentMB: resident,
-            memoryAvailableMB: available,
-            executionTimeSeconds: executionTime,
-            isBackground: isBackground,
-            cpuUsagePercentage: cpuUsage,
-            extraInfo: extraInfo
-        )
-
-        queue.async {
-            self.writeEvent(event)
+        if Thread.isMainThread {
+            captureUIStateAndWrite()
+        } else {
+            DispatchQueue.main.async(execute: captureUIStateAndWrite)
         }
     }
 
@@ -710,9 +690,9 @@ final class ResourceTracker {
                 try FileManager.default.createDirectory(at: resourcesDirectory, withIntermediateDirectories: true)
             }
             
-            let formatter = DateFormatter()
-            formatter.dateFormat = "yyyy-MM-dd"
-            let fileName = formatter.string(from: Date()) + "-resources.jsonl"
+            let formatter = Self.fileDateFormatter
+            formatter.timeZone = Calendar.autoupdatingCurrent.timeZone
+            let fileName = formatter.string(from: event.timestamp) + "-resources.jsonl"
             let fileURL = resourcesDirectory.appendingPathComponent(fileName)
             
             let encoder = JSONEncoder()
@@ -723,11 +703,11 @@ final class ResourceTracker {
                 let line = jsonString + "\n"
                 if FileManager.default.fileExists(atPath: fileURL.path) {
                     let fileHandle = try FileHandle(forWritingTo: fileURL)
-                    fileHandle.seekToEndOfFile()
+                    defer { try? fileHandle.close() }
+                    _ = try fileHandle.seekToEnd()
                     if let lineData = line.data(using: .utf8) {
-                        fileHandle.write(lineData)
+                        try fileHandle.write(contentsOf: lineData)
                     }
-                    fileHandle.closeFile()
                 } else {
                     try line.write(to: fileURL, atomically: true, encoding: .utf8)
                 }
