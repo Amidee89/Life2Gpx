@@ -283,9 +283,83 @@ final class Life2GpxTests: XCTestCase {
         GPXUtils.updateExtension(for: rejectedPlaceIdWaypoint, with: ["PlaceId": "-1"])
         XCTAssertTrue(NotificationManager.isUnknownPlace(rejectedPlaceIdWaypoint))
 
+        let namedOneTimeVisit = GPXWaypoint(latitude: 40.0, longitude: 10.0)
+        namedOneTimeVisit.name = "Friend's House"
+        GPXUtils.updateExtension(for: namedOneTimeVisit, with: ["PlaceId": "-1"])
+        XCTAssertFalse(NotificationManager.isUnknownPlace(namedOneTimeVisit))
+
         let knownPlaceWaypoint = GPXWaypoint(latitude: 40.0, longitude: 10.0)
         GPXUtils.updateExtension(for: knownPlaceWaypoint, with: ["PlaceId": "place_abc123"])
         XCTAssertFalse(NotificationManager.isUnknownPlace(knownPlaceWaypoint))
+    }
+
+    func testActivityRulesEvaluateMatchesCapitalizedIOSActivityExtension() async {
+        let start = Date(timeIntervalSince1970: 10_000)
+        let track = GPXTrack()
+        track.type = "unknown"
+        let segment = GPXTrackSegment()
+        for idx in 0..<5 {
+            let point = GPXTrackPoint(latitude: 60.1699 + Double(idx) * 0.0001, longitude: 24.9384)
+            point.time = start.addingTimeInterval(Double(idx) * 10)
+            GPXUtils.updateExtension(for: point, with: [
+                GPXExtensionKey.walking.rawValue: "True",
+                GPXExtensionKey.speed.rawValue: "1.4",
+                GPXExtensionKey.activityConfidence.rawValue: "High",
+                GPXExtensionKey.steps.rawValue: "12"
+            ])
+            segment.add(trackpoint: point)
+        }
+        track.add(trackSegment: segment)
+
+        let evaluatedType = await ActivityRulesManager.shared.evaluate(track: track, previousWaypoint: nil, nextWaypoint: nil)
+        XCTAssertEqual(evaluatedType, "walking", "Default walking rule must match capitalized <Walking>True</Walking> GPX extensions")
+    }
+
+    func testParsedDecimalDoubleHandlesCommaAndNegativeNumbers() {
+        XCTAssertEqual("45.12345".parsedDecimalDouble()!, 45.12345, accuracy: 1e-6)
+        XCTAssertEqual("45,12345".parsedDecimalDouble()!, 45.12345, accuracy: 1e-6)
+        XCTAssertEqual(" -73,968285 ".parsedDecimalDouble()!, -73.968285, accuracy: 1e-6)
+        XCTAssertNil("".parsedDecimalDouble())
+        XCTAssertNil("abc".parsedDecimalDouble())
+        XCTAssertNil("NaN".parsedDecimalDouble())
+        XCTAssertNil("inf".parsedDecimalDouble())
+    }
+
+    func testGPXUtilsSyncsAllProviderCategoryIds() {
+        let place = Place(
+            placeId: "cat_test_1",
+            name: "Test Cafe",
+            center: Center(latitude: 60.17, longitude: 24.94),
+            radius: 50,
+            mapboxPlaceId: "mb1",
+            mapboxCategoryId: "mb_cat",
+            foursquareVenueId: "fsq1",
+            foursquareCategoryId: "fsq_cat",
+            googlePlacesId: "g1",
+            googlePlacesCategoryId: "g_cat",
+            yelpId: "y1",
+            yelpCategoryId: "y_cat",
+            applePlaceId: "a1",
+            appleCategoryId: "a_cat",
+            osmNodeId: "o1",
+            osmCategoryId: "o_cat",
+            herePlaceId: "h1",
+            hereCategoryId: "h_cat",
+            gaodePlaceId: "gd1",
+            gaodeCategoryId: "gd_cat"
+        )
+        let wp = GPXWaypoint(latitude: 60.17, longitude: 24.94)
+        _ = GPXUtils.updateWaypointMetadataFromPlace(updatedWaypoint: wp, place: place)
+
+        XCTAssertEqual(wp.extensions?["MapboxCategoryId"].text, "mb_cat")
+        XCTAssertEqual(wp.extensions?["FoursquareCategoryId"].text, "fsq_cat")
+        XCTAssertEqual(wp.extensions?["GooglePlacesCategoryId"].text, "g_cat")
+        XCTAssertEqual(wp.extensions?["YelpCategoryId"].text, "y_cat")
+        XCTAssertEqual(wp.extensions?["AppleCategoryId"].text, "a_cat")
+        XCTAssertEqual(wp.extensions?["OsmCategoryId"].text, "o_cat")
+        XCTAssertEqual(wp.extensions?["HereCategoryId"].text, "h_cat")
+        XCTAssertEqual(wp.extensions?["GaodeCategoryId"].text, "gd_cat")
+        XCTAssertFalse(GPXUtils.isWaypointPlaceInfoOutdated(wp, matchingPlace: place))
     }
 
     func testFormatActivityRecapMessageSingularPlural() {
