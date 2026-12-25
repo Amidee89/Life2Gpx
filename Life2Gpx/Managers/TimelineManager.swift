@@ -11,7 +11,7 @@ func loadTimelineForDate(_ selectedDate: Date, completion: @escaping ([TimelineO
         content: "loadTimelineForDate started for \(selectedDate). \(ResourceDiagnostics.memorySnapshot()), network={\(NetworkDiagnostics.shared.snapshot())}",
         verbosity: 5
     )
-    GPXManager.shared.loadFile(forDate: selectedDate) { gpxWaypoints, gpxTracks in
+    GPXManager.shared.loadFileOffMain(forDate: selectedDate) { gpxWaypoints, gpxTracks in
         var timelineObjects = [TimelineObject]()
         LogManager.shared.logData(
             context: "TimelineManager",
@@ -24,7 +24,9 @@ func loadTimelineForDate(_ selectedDate: Date, completion: @escaping ([TimelineO
                 content: "loadTimelineForDate finished empty for \(selectedDate) in \(String(format: "%.3f", Date().timeIntervalSince(startedAt)))s.",
                 verbosity: 4
             )
-            completion([])
+            DispatchQueue.main.async {
+                completion([])
+            }
             return
         }
 
@@ -67,7 +69,7 @@ func loadTimelineForDate(_ selectedDate: Date, completion: @escaping ([TimelineO
             }
         }
 
-        allCoordinates.sort { $0.time ?? Date.distantPast < $1.time ?? Date.distantPast }
+        allCoordinates.sort { ($0.time ?? Date.distantPast) < ($1.time ?? Date.distantPast) }
 
         let allPlaces = PlaceManager.shared.getAllPlaces()
 
@@ -75,8 +77,8 @@ func loadTimelineForDate(_ selectedDate: Date, completion: @escaping ([TimelineO
             let coordinate = CLLocationCoordinate2D(latitude: waypoint.latitude ?? 0, longitude: waypoint.longitude ?? 0)
             
             var icon: String? = nil
-            if let waypointPlaceId = waypoint.extensions?["PlaceId"].text {
-                if let matchingPlace = allPlaces.first(where: { $0.placeId == waypointPlaceId }) {
+            if let waypointPlaceId = waypoint.extensions?["PlaceId"].text, !waypointPlaceId.isEmpty {
+                if let matchingPlace = allPlaces.first(where: { $0.placeId == waypointPlaceId || ($0.previousIds?.contains(waypointPlaceId) ?? false) }) {
                     icon = matchingPlace.customIcon
                 }
             }
@@ -97,39 +99,52 @@ func loadTimelineForDate(_ selectedDate: Date, completion: @escaping ([TimelineO
         for track in gpxTracks {
             var steps = 0
             var totalDistanceMeters: Double = 0
-            var trackCoordinates = track.segments.flatMap { $0.points }.map { CLLocationCoordinate2D(latitude: $0.latitude!, longitude: $0.longitude!) }
+            let allTrackPoints = track.segments.flatMap { $0.points }
+            var trackCoordinates = allTrackPoints.compactMap { pt -> CLLocationCoordinate2D? in
+                guard let lat = pt.latitude, let lon = pt.longitude else { return nil }
+                return CLLocationCoordinate2D(latitude: lat, longitude: lon)
+            }
             let numberOfPoints = trackCoordinates.count
+            guard numberOfPoints > 0 else { continue }
 
             var extensionToPrevious: [CLLocationCoordinate2D]? = nil
             var extensionToNext: [CLLocationCoordinate2D]? = nil
             let connectMode = SettingsManager.shared.visuallyConnectTracksMode
 
-            if let firstTrackPoint = track.segments.first?.points.first {
-                if let closestPreviousPoint = findClosestPoint(to: firstTrackPoint, in: allCoordinates, before: true) {
+            if let firstTrackPoint = allTrackPoints.first,
+               let firstLat = firstTrackPoint.latitude,
+               let firstLon = firstTrackPoint.longitude {
+                if let closestPreviousPoint = findClosestPoint(to: firstTrackPoint, inSorted: allCoordinates, before: true),
+                   let prevLat = closestPreviousPoint.latitude,
+                   let prevLon = closestPreviousPoint.longitude {
+                    let prevCoord = CLLocationCoordinate2D(latitude: prevLat, longitude: prevLon)
+                    let firstCoord = CLLocationCoordinate2D(latitude: firstLat, longitude: firstLon)
                     if connectMode == .solid {
-                        trackCoordinates.insert(CLLocationCoordinate2D(latitude: closestPreviousPoint.latitude!, longitude: closestPreviousPoint.longitude!), at: 0)
+                        trackCoordinates.insert(prevCoord, at: 0)
                     } else if connectMode == .transparent {
-                        let prevCoord = CLLocationCoordinate2D(latitude: closestPreviousPoint.latitude!, longitude: closestPreviousPoint.longitude!)
-                        let firstCoord = CLLocationCoordinate2D(latitude: firstTrackPoint.latitude!, longitude: firstTrackPoint.longitude!)
                         extensionToPrevious = [prevCoord, firstCoord]
                     }
                 }
             }
 
-            if let lastTrackPoint = track.segments.last?.points.last {
-                if let closestNextPoint = findClosestPoint(to: lastTrackPoint, in: allCoordinates, before: false) {
+            if let lastTrackPoint = allTrackPoints.last,
+               let lastLat = lastTrackPoint.latitude,
+               let lastLon = lastTrackPoint.longitude {
+                if let closestNextPoint = findClosestPoint(to: lastTrackPoint, inSorted: allCoordinates, before: false),
+                   let nextLat = closestNextPoint.latitude,
+                   let nextLon = closestNextPoint.longitude {
+                    let lastCoord = CLLocationCoordinate2D(latitude: lastLat, longitude: lastLon)
+                    let nextCoord = CLLocationCoordinate2D(latitude: nextLat, longitude: nextLon)
                     if connectMode == .solid {
-                        trackCoordinates.append(CLLocationCoordinate2D(latitude: closestNextPoint.latitude!, longitude: closestNextPoint.longitude!))
+                        trackCoordinates.append(nextCoord)
                     } else if connectMode == .transparent {
-                        let lastCoord = CLLocationCoordinate2D(latitude: lastTrackPoint.latitude!, longitude: lastTrackPoint.longitude!)
-                        let nextCoord = CLLocationCoordinate2D(latitude: closestNextPoint.latitude!, longitude: closestNextPoint.longitude!)
                         extensionToNext = [lastCoord, nextCoord]
                     }
                 }
             }
 
-            let trackStartDate = track.segments.first?.points.first?.time ?? Date()
-            let trackEndDate = track.segments.last?.points.last?.time ?? trackStartDate
+            let trackStartDate = allTrackPoints.compactMap(\.time).min()
+            let trackEndDate = allTrackPoints.compactMap(\.time).max() ?? trackStartDate
             var waypoints: [GPXWaypoint] = []
             for trackSegment in track.segments {
                 for (index, trackPoint) in trackSegment.points.enumerated() {
@@ -140,7 +155,14 @@ func loadTimelineForDate(_ selectedDate: Date, completion: @escaping ([TimelineO
                     waypoints.append(trackPoint)
                 }
             }
-            let averageSpeed = (totalDistanceMeters / 1000) / (trackEndDate.timeIntervalSince(trackStartDate) / 3600)
+            let durationHours: Double
+            if let start = trackStartDate, let end = trackEndDate {
+                durationHours = end.timeIntervalSince(start) / 3600.0
+            } else {
+                durationHours = 0
+            }
+            let rawSpeed = durationHours > 0 ? (totalDistanceMeters / 1000.0) / durationHours : 0
+            let averageSpeed = rawSpeed.isFinite ? rawSpeed : 0
             let trackObject = TimelineObject(
                 type: .track,
                 startDate: trackStartDate,
@@ -159,20 +181,24 @@ func loadTimelineForDate(_ selectedDate: Date, completion: @escaping ([TimelineO
             timelineObjects.append(trackObject)
         }
 
-        timelineObjects = timelineObjects.sorted(by: { $0.startDate ?? Date.distantPast < $1.startDate ?? Date.distantPast })
+        timelineObjects = timelineObjects.sorted(by: { ($0.startDate ?? Date.distantPast) < ($1.startDate ?? Date.distantPast) })
 
         for (index, item) in timelineObjects.enumerated() {
             if item.type == .waypoint {
-                if index + 1 < timelineObjects.count {
-                    item.endDate = timelineObjects[index + 1].startDate
+                if index + 1 < timelineObjects.count, let nextStart = timelineObjects[index + 1].startDate {
+                    item.endDate = nextStart
                 } else {
                     item.endDate = adjustDateToEndOfDayIfNeeded(date: Date(), comparedToDate: selectedDate)
                 }
-            }
-            if item.startDate != nil && index + 1 < timelineObjects.count {
-                item.duration = calculateDuration(from: item.startDate!, to: timelineObjects[index + 1].startDate!)
-            } else if (item.startDate != nil && item.endDate != nil) {
-                item.duration = calculateDuration(from: item.startDate!, to: item.endDate!)
+                if let start = item.startDate, let end = item.endDate {
+                    item.duration = calculateDuration(from: start, to: end)
+                }
+            } else {
+                if let start = item.startDate, let end = item.endDate {
+                    item.duration = calculateDuration(from: start, to: end)
+                } else if let start = item.startDate, index + 1 < timelineObjects.count, let nextStart = timelineObjects[index + 1].startDate {
+                    item.duration = calculateDuration(from: start, to: nextStart)
+                }
             }
         }
         let totalTrackPoints = timelineObjects
@@ -186,22 +212,29 @@ func loadTimelineForDate(_ selectedDate: Date, completion: @escaping ([TimelineO
             verbosity: 4
         )
         ResourceTracker.shared.logResourceEvent(context: "TimelineLoad", executionTime: executionTime)
-        completion(timelineObjects)
+        DispatchQueue.main.async {
+            completion(timelineObjects)
+        }
         return
     }
 }
 
 func findClosestPoint(to point: GPXPointProtocol, in points: [GPXPointProtocol], before: Bool) -> GPXPointProtocol? {
-    let sortedPoints = points.sorted { $0.time ?? Date.distantPast < $1.time ?? Date.distantPast }
+    let sortedPoints = points.sorted { ($0.time ?? Date.distantPast) < ($1.time ?? Date.distantPast) }
+    return findClosestPoint(to: point, inSorted: sortedPoints, before: before)
+}
+
+private func findClosestPoint(to point: GPXPointProtocol, inSorted sortedPoints: [GPXPointProtocol], before: Bool) -> GPXPointProtocol? {
+    guard let pointTime = point.time else { return nil }
     if before {
-        return sortedPoints.last { $0.time ?? Date.distantFuture < point.time ?? Date.distantPast }
+        return sortedPoints.last { ($0.time ?? Date.distantFuture) < pointTime }
     } else {
-        return sortedPoints.first { $0.time ?? Date.distantPast > point.time ?? Date.distantFuture }
+        return sortedPoints.first { ($0.time ?? Date.distantPast) > pointTime }
     }
 }
 
 func adjustDateToEndOfDayIfNeeded(date: Date, comparedToDate selectedDate: Date) -> Date {
-    let calendar = Calendar.current
+    let calendar = Calendar.autoupdatingCurrent
     if !calendar.isDate(date, inSameDayAs: selectedDate) {
         var dateComponents = calendar.dateComponents([.year, .month, .day], from: selectedDate)
         dateComponents.hour = 23

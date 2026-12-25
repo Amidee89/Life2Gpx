@@ -17,9 +17,9 @@ struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
 
     @State private var selectedDate = Date()
-    @State private var cameraPosition: MapCameraPosition = MapCameraPosition.region(MKCoordinateRegion(center: CLLocationCoordinate2D(latitude: 0, longitude: 0), span: MKCoordinateSpan(latitudeDelta: 360, longitudeDelta: 360)))
-    @State private var minDate: Date = Date()
-    @State private var maxDate: Date = Date()
+    @State private var cameraPosition: MapCameraPosition = MapCameraPosition.region(MKCoordinateRegion(center: CLLocationCoordinate2D(latitude: 0, longitude: 0), span: MKCoordinateSpan(latitudeDelta: 180, longitudeDelta: 360)))
+    @State private var minDate: Date = Calendar.autoupdatingCurrent.startOfDay(for: Date())
+    @State private var maxDate: Date = Calendar.autoupdatingCurrent.startOfDay(for: Date())
     @State private var lastBackgroundTime: Date? = nil
     @State private var timelineObjects: [TimelineObject] = []
     @State private var selectedTimelineObjectID: UUID?
@@ -47,12 +47,15 @@ struct ContentView: View {
     @State private var showSaveError = false
     @State private var saveErrorMessage = ""
     @State private var showMergeTypePicker = false
-    @State private var showSplitItemView = false
+    @State private var pendingSplitItem: TimelineObject?
     @State private var showMergeVisitLocationPicker = false
+    @State private var pendingActionSnapshotItems: [TimelineObject] = []
+    @State private var pendingActionFileDate: Date = Date()
     @State private var mergedTrackTimelineObject: TimelineObject?
     @State private var mergedVisitTimelineObject: TimelineObject?
     @State private var editingWaypointFromNotification: TimelineObject? = nil
     @State private var editingTrackFromNotification: TimelineObject? = nil
+    @State private var notificationEditFileDate: Date = Date()
     @State private var mergeItemsContiguous: Bool = true
 
     let defaults = UserDefaults.standard
@@ -162,17 +165,25 @@ struct ContentView: View {
                                     .foregroundColor(isEditMode ? .orange : .blue)
                             }
                             
+                            let currentDayStart = Calendar.autoupdatingCurrent.startOfDay(for: selectedDate)
+                            let minDayStart = Calendar.autoupdatingCurrent.startOfDay(for: minDate)
+                            let maxDayStart = Calendar.autoupdatingCurrent.startOfDay(for: maxDate)
+                            let isAtOrBeforeMin = currentDayStart <= minDayStart
+                            let isAtOrAfterMax = currentDayStart >= maxDayStart
+
                             Button(action: {
-                                withAnimation(.easeInOut(duration: 0.25)) {
-                                    self.selectedDate = Calendar.current.date(byAdding: .day, value: -1, to: self.selectedDate)!
+                                if let prev = Calendar.autoupdatingCurrent.date(byAdding: .day, value: -1, to: self.selectedDate) {
+                                    withAnimation(.easeInOut(duration: 0.25)) {
+                                        self.selectedDate = prev
+                                    }
                                 }
                             }) {
                                 Image(systemName: "chevron.left")
                                     .frame(minWidth: 32, minHeight: 32)
                                     .contentShape(Rectangle())
-                                    .foregroundColor(Calendar.current.isDate(selectedDate, equalTo: minDate, toGranularity: .day) ? .gray : .blue)
+                                    .foregroundColor(isAtOrBeforeMin ? .gray : .blue)
                             }
-                            .disabled(Calendar.current.isDate(selectedDate, equalTo: minDate, toGranularity: .day) || isEditMode)
+                            .disabled(isAtOrBeforeMin || isEditMode)
                             .opacity(isEditMode ? 0.4 : 1)
                             
                             if isEditMode {
@@ -182,22 +193,24 @@ struct ContentView: View {
                                     .frame(minWidth: 100)
                                     .multilineTextAlignment(.center)
                             } else {
-                                DatePicker("", selection: $selectedDate, in: minDate...maxDate, displayedComponents: .date)
+                                DatePicker("", selection: $selectedDate, in: minDayStart...max(minDayStart, maxDayStart), displayedComponents: .date)
                                     .fixedSize()
                                     .labelsHidden()
                             }
                             
                             Button(action: {
-                                withAnimation(.easeInOut(duration: 0.25)) {
-                                    self.selectedDate = Calendar.current.date(byAdding: .day, value: 1, to: self.selectedDate)!
+                                if let next = Calendar.autoupdatingCurrent.date(byAdding: .day, value: 1, to: self.selectedDate) {
+                                    withAnimation(.easeInOut(duration: 0.25)) {
+                                        self.selectedDate = next
+                                    }
                                 }
                             }) {
                                 Image(systemName: "chevron.right")
                                     .frame(minWidth: 32, minHeight: 32)
                                     .contentShape(Rectangle())
-                                    .foregroundColor(Calendar.current.isDate(selectedDate, equalTo: maxDate, toGranularity: .day) ? .gray : .blue)
+                                    .foregroundColor(isAtOrAfterMax ? .gray : .blue)
                             }
-                            .disabled(Calendar.current.isDate(selectedDate, equalTo: maxDate, toGranularity: .day) || isEditMode)
+                            .disabled(isAtOrAfterMax || isEditMode)
                             .opacity(isEditMode ? 0.4 : 1)
 
                             Button(action: {
@@ -263,7 +276,9 @@ struct ContentView: View {
                                 selectAndCenterGroup(items)
                             },
                             selectedDate: $selectedDate,
-                            onEditVisit: handleVisitEdit,
+                            onEditVisit: { obj, place, wasUnknown in
+                                handleVisitEdit(timelineObject: obj, place: place, wasUnknown: wasUnknown)
+                            },
                             onRecenter: centerAllData,
                             isEditMode: isEditMode,
                             selectedEditItems: $selectedEditItems
@@ -276,9 +291,11 @@ struct ContentView: View {
                                 let selectedItem = isSingleItem ? timelineObjects.first(where: { $0.id == selectedEditItems.first }) : nil
                                 let canConvert = selectedItem?.type == .track
 
-                                if isSingleItem, selectedItem != nil {
+                                if isSingleItem, let selectedItem {
                                     if canConvert {
                                         Button(action: {
+                                            pendingActionSnapshotItems = [selectedItem]
+                                            pendingActionFileDate = selectedDate
                                             showMergeVisitLocationPicker = true
                                         }) {
                                             VStack {
@@ -295,7 +312,8 @@ struct ContentView: View {
                                     }
                                     
                                     Button(action: {
-                                        showSplitItemView = true
+                                        pendingActionFileDate = selectedDate
+                                        pendingSplitItem = selectedItem
                                     }) {
                                         VStack {
                                             Image(systemName: "scissors")
@@ -310,6 +328,8 @@ struct ContentView: View {
                                     }
                                     
                                     Button(action: {
+                                        pendingActionSnapshotItems = [selectedItem]
+                                        pendingActionFileDate = selectedDate
                                         showDeleteConfirmation = true
                                     }) {
                                         VStack {
@@ -325,6 +345,9 @@ struct ContentView: View {
                                     }
                                 } else {
                                     Button(action: {
+                                        let snapshot = timelineObjects.filter { selectedEditItems.contains($0.id) }
+                                        pendingActionSnapshotItems = snapshot
+                                        pendingActionFileDate = selectedDate
                                         mergeItemsContiguous = MergeHelpers.areItemsContiguous(
                                             selectedIDs: selectedEditItems,
                                             allItems: timelineObjects
@@ -345,6 +368,8 @@ struct ContentView: View {
                                     .disabled(selectedEditItems.count < 2)
 
                                     Button(action: {
+                                        pendingActionSnapshotItems = timelineObjects.filter { selectedEditItems.contains($0.id) }
+                                        pendingActionFileDate = selectedDate
                                         showDeleteConfirmation = true
                                     }) {
                                         VStack {
@@ -386,11 +411,20 @@ struct ContentView: View {
             .coordinateSpace(name: mapTimelineSplitCoordinateSpace)
             .onReceive(locationManager.$dataHasBeenUpdated) { needsRefresh in
                 if needsRefresh {
-                    refreshData()
                     locationManager.dataHasBeenUpdated = false
+                    let today = Date()
+                    TimelineDataStore.shared.invalidate(for: today)
+                    let isEditingSheetActive = showMergeTypePicker || pendingSplitItem != nil || showMergeVisitLocationPicker || mergedTrackTimelineObject != nil || mergedVisitTimelineObject != nil || editingWaypointFromNotification != nil || editingTrackFromNotification != nil
+                    if Calendar.autoupdatingCurrent.isDateInToday(selectedDate) && !isEditingSheetActive {
+                        refreshData()
+                    }
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: .loadTodayData)) { _ in
+                if editingWaypointFromNotification != nil || editingTrackFromNotification != nil || NotificationManager.shared.hasRecentOrPendingNotificationNavigation {
+                    LogManager.shared.logData(context: "ContentView", content: "Ignoring loadTodayData because a notification navigation/edit is active.", verbosity: 2)
+                    return
+                }
                 let currentTime = Date()
                 LogManager.shared.logData(context: "ContentView", content: "🔔 Received loadTodayData notification at \(currentTime). Current selectedDate: \(selectedDate), switching to today's date.", verbosity: 1)
                 logContentSnapshot("Before handling loadTodayData notification")
@@ -398,7 +432,7 @@ struct ContentView: View {
                 scrollPositions.removeAll()
                 showSettings = false
                 showOrganizePrompt = false
-                showSplitItemView = false
+                pendingSplitItem = nil
                 showMergeTypePicker = false
                 showMergeVisitLocationPicker = false
                 exitEditMode()
@@ -411,16 +445,23 @@ struct ContentView: View {
         .onAppear {
             _ = FileManagerUtil.shared
             logContentSnapshot("ContentView appeared")
-            refreshData()
-            centerAllData()
-            checkForRootGpxFiles()
-            checkPendingNotification()
+            let handledNotification = checkPendingNotification()
+            if !handledNotification {
+                refreshData()
+                centerAllData()
+                checkForRootGpxFiles()
+            } else {
+                refreshDateRangeOnly()
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: .openEditVisitForUnknownPlace)) { _ in
-            checkPendingNotification()
+            _ = checkPendingNotification()
         }
         .onReceive(NotificationCenter.default.publisher(for: .openEditTrackForUnknownTrack)) { _ in
-            checkPendingNotification()
+            _ = checkPendingNotification()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .openDayFromNotification)) { _ in
+            _ = checkPendingNotification()
         }
         .onReceive(NotificationCenter.default.publisher(for: .gpxSaveFailed)) { notification in
             if let message = notification.userInfo?["message"] as? String {
@@ -429,8 +470,9 @@ struct ContentView: View {
             }
         }
         .onChange(of: selectedDate) { oldDate, newDate in
-            let normalizedOld = Calendar.current.startOfDay(for: oldDate)
-            let normalizedNew = Calendar.current.startOfDay(for: newDate)
+            let calendar = Calendar.autoupdatingCurrent
+            let normalizedOld = calendar.startOfDay(for: oldDate)
+            let normalizedNew = calendar.startOfDay(for: newDate)
             guard normalizedOld != normalizedNew else { return }
 
             updateCurrentGpxShareURL()
@@ -439,6 +481,7 @@ struct ContentView: View {
                 centerAllData()
             } else {
                 TimelineDataStore.shared.loadTimeline(for: normalizedNew) { objects in
+                    guard calendar.isDate(self.selectedDate, inSameDayAs: normalizedNew) else { return }
                     self.timelineObjects = objects
                     self.centerAllData()
                 }
@@ -502,15 +545,15 @@ struct ContentView: View {
                 isContiguous: mergeItemsContiguous,
                 onSelect: { mergeType in
                     showMergeTypePicker = false
-                    let selectedItems = timelineObjects.filter { selectedEditItems.contains($0.id) }
+                    let selectedItems = pendingActionSnapshotItems
                     switch mergeType {
                     case .track:
                         let mergedObject = MergeHelpers.buildMergedTrackTimelineObject(from: selectedItems)
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
                             mergedTrackTimelineObject = mergedObject
                         }
                     case .visit:
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
                             showMergeVisitLocationPicker = true
                         }
                     }
@@ -523,33 +566,32 @@ struct ContentView: View {
         }) { mergedObject in
             EditTrackView(
                 timelineObject: mergedObject,
-                fileDate: selectedDate,
+                fileDate: pendingActionFileDate,
                 onSaveChanges: {},
                 customSaveAction: { updatedTrack in
                     performMergeTrackSave(updatedTrack: updatedTrack)
                 }
             )
         }
-        .sheet(isPresented: $showSplitItemView) {
-            if let selectedId = selectedEditItems.first,
-               let selectedItem = timelineObjects.first(where: { $0.id == selectedId }) {
-                SplitItemView(timelineObject: selectedItem, fileDate: selectedDate) {
-                    showSplitItemView = false
-                    selectedEditItems.removeAll()
-                    isEditMode = false
-                    refreshData()
-                }
+        .sheet(item: $pendingSplitItem, onDismiss: {
+            pendingSplitItem = nil
+        }) { selectedItem in
+            SplitItemView(timelineObject: selectedItem, fileDate: pendingActionFileDate) {
+                pendingSplitItem = nil
+                selectedEditItems.removeAll()
+                isEditMode = false
+                TimelineDataStore.shared.invalidate(for: pendingActionFileDate)
+                refreshData()
             }
         }
         .sheet(isPresented: $showMergeVisitLocationPicker) {
-            let selectedItems = timelineObjects.filter { selectedEditItems.contains($0.id) }
+            let selectedItems = pendingActionSnapshotItems
             MergeLocationPickerView(
                 items: selectedItems,
                 onSelect: { selectedPoint in
                     showMergeVisitLocationPicker = false
-                    let items = timelineObjects.filter { selectedEditItems.contains($0.id) }
-                    let mergedObject = MergeHelpers.buildMergedVisitTimelineObject(at: selectedPoint, from: items)
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                    let mergedObject = MergeHelpers.buildMergedVisitTimelineObject(at: selectedPoint, from: selectedItems)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
                         mergedVisitTimelineObject = mergedObject
                     }
                 }
@@ -560,7 +602,7 @@ struct ContentView: View {
         }) { mergedObject in
             EditVisitView(
                 timelineObject: mergedObject,
-                fileDate: selectedDate,
+                fileDate: pendingActionFileDate,
                 onSave: { _, _ in },
                 customSaveAction: { updatedWaypoint, place, wasUnknown in
                     performMergeVisitSave(updatedWaypoint: updatedWaypoint)
@@ -570,24 +612,27 @@ struct ContentView: View {
         .sheet(item: $editingWaypointFromNotification, onDismiss: {
             editingWaypointFromNotification = nil
         }) { timelineObject in
+            let fileDate = notificationEditFileDate
             EditVisitView(
                 timelineObject: timelineObject,
-                fileDate: selectedDate,
+                fileDate: fileDate,
                 onSave: { place, wasUnknown in
-                    handleVisitEdit(timelineObject: timelineObject, place: place, wasUnknown: wasUnknown)
+                    handleVisitEdit(timelineObject: timelineObject, place: place, wasUnknown: wasUnknown, forDate: fileDate)
                 }
             )
         }
         .sheet(item: $editingTrackFromNotification, onDismiss: {
             editingTrackFromNotification = nil
         }) { timelineObject in
+            let fileDate = notificationEditFileDate
             EditTrackView(
                 timelineObject: timelineObject,
-                fileDate: selectedDate,
+                fileDate: fileDate,
                 onSaveChanges: {
+                    TimelineDataStore.shared.invalidate(for: fileDate)
                     refreshData()
                     centerAllData()
-                    NotificationManager.shared.checkAndNotifyUnknownTracks(forDate: selectedDate)
+                    NotificationManager.shared.updateOrCancelUnknownTrackNotification(forDate: fileDate)
                 }
             )
         }
@@ -742,16 +787,32 @@ struct ContentView: View {
 
     
     
+    private func refreshDateRangeOnly() {
+        let cal = Calendar.autoupdatingCurrent
+        GPXManager.shared.getDateRange { earliest, latest in
+            if let earliestDate = earliest, let latestDate = latest {
+                let normEarliest = cal.startOfDay(for: earliestDate)
+                let normLatest = max(cal.startOfDay(for: latestDate), cal.startOfDay(for: self.selectedDate))
+                self.minDate = min(normEarliest, cal.startOfDay(for: self.selectedDate))
+                self.maxDate = normLatest
+                TimelineDataStore.shared.maintainThreeDayBuffer(for: self.selectedDate, minDate: self.minDate, maxDate: self.maxDate)
+            }
+        }
+    }
+
     private func refreshData() {
-        let requestedDate = Calendar.current.startOfDay(for: selectedDate)
+        let cal = Calendar.autoupdatingCurrent
+        let requestedDate = cal.startOfDay(for: selectedDate)
         let startedAt = Date()
         logContentSnapshot("refreshData started for \(requestedDate)")
         updateCurrentGpxShareURL()
         GPXManager.shared.getDateRange { earliest, latest in
             if let earliestDate = earliest, let latestDate = latest {
-                self.minDate = earliestDate
-                self.maxDate = latestDate
-                TimelineDataStore.shared.maintainThreeDayBuffer(for: requestedDate, minDate: earliestDate, maxDate: latestDate)
+                let normEarliest = cal.startOfDay(for: earliestDate)
+                let normLatest = cal.startOfDay(for: latestDate)
+                self.minDate = min(normEarliest, cal.startOfDay(for: self.selectedDate))
+                self.maxDate = max(normLatest, cal.startOfDay(for: self.selectedDate))
+                TimelineDataStore.shared.maintainThreeDayBuffer(for: cal.startOfDay(for: self.selectedDate), minDate: self.minDate, maxDate: self.maxDate)
                 LogManager.shared.logData(
                     context: "ContentView",
                     content: "Date range refreshed for \(requestedDate). minDate=\(earliestDate), maxDate=\(latestDate)",
@@ -766,6 +827,14 @@ struct ContentView: View {
             }
         }
         TimelineDataStore.shared.loadTimeline(for: requestedDate, forceRefresh: true) { loadedObjects in
+            guard cal.isDate(self.selectedDate, inSameDayAs: requestedDate) else {
+                LogManager.shared.logData(
+                    context: "ContentView",
+                    content: "Discarded stale refreshData callback for \(requestedDate); current selectedDate is \(self.selectedDate).",
+                    verbosity: 4
+                )
+                return
+            }
             self.timelineObjects = loadedObjects
             self.centerAllData()
             let elapsed = Date().timeIntervalSince(startedAt)
@@ -810,13 +879,12 @@ struct ContentView: View {
         "\(String(format: "%.1f", size.width))x\(String(format: "%.1f", size.height))"
     }
     
-    private func handleVisitEdit(timelineObject: TimelineObject, place: Place?, wasUnknown: Bool) {
+    private func handleVisitEdit(timelineObject: TimelineObject, place: Place?, wasUnknown: Bool, forDate editDate: Date? = nil) {
+        let targetDate = editDate ?? selectedDate
         if wasUnknown, let place = place {
-            // Find other unknown waypoint objects in the current timeline that match geographically
             let matchingObjects = timelineObjects.filter { obj in
                 guard obj.type == .waypoint, obj.id != timelineObject.id else { return false }
                 
-                // Exclude the current visit even if its UUID changed due to a background refresh
                 if let objPoint = obj.points.first, let targetPoint = timelineObject.points.first,
                    GPXUtils.arePointsTheSame(objPoint, targetPoint, confidenceLevel: 3) {
                     return false
@@ -825,12 +893,13 @@ struct ContentView: View {
                 guard obj.isUnknownPlace else { return false }
                 
                 if let coord = obj.identifiableCoordinates.first?.coordinates.first {
-                    let displayCoord = CoordinateConverter.forMapDisplay(coord)
-                    let placeCoord = CoordinateConverter.forMapDisplay(place.centerCoordinate)
-                    let clCoord = CLLocation(latitude: displayCoord.latitude, longitude: displayCoord.longitude)
-                    let clPlaceCoord = CLLocation(latitude: placeCoord.latitude, longitude: placeCoord.longitude)
-                    let distance = clCoord.distance(from: clPlaceCoord)
-                    return distance <= place.radius
+                    if let polygonPoints = place.perimeterPolygonPoints, polygonPoints.count >= 3 {
+                        let polygon = polygonPoints.map { ($0.latitude, $0.longitude) }
+                        return CoordinateConverter.pointInPolygon(lat: coord.latitude, lng: coord.longitude, polygon: polygon)
+                    }
+                    let clCoord = CLLocation(latitude: coord.latitude, longitude: coord.longitude)
+                    let clPlaceCoord = CLLocation(latitude: place.centerCoordinate.latitude, longitude: place.centerCoordinate.longitude)
+                    return clCoord.distance(from: clPlaceCoord) <= place.radius
                 }
                 return false
             }
@@ -840,7 +909,7 @@ struct ContentView: View {
             }
         }
         
-        TimelineDataStore.shared.invalidate(for: selectedDate)
+        TimelineDataStore.shared.invalidate(for: targetDate)
         refreshData()
         centerAllData()
     }
@@ -909,18 +978,22 @@ struct ContentView: View {
     }
 
     private func performBulkDelete() {
-        let selectedItems = timelineObjects.filter { selectedEditItems.contains($0.id) }
+        let selectedItems = pendingActionSnapshotItems.isEmpty
+            ? timelineObjects.filter { selectedEditItems.contains($0.id) }
+            : pendingActionSnapshotItems
+        let targetDate = pendingActionFileDate
         guard !selectedItems.isEmpty else { return }
 
         let (waypoints, tracks) = MergeHelpers.collectItemsForDeletion(from: selectedItems)
-        GPXManager.shared.deleteItems(waypointsToDelete: waypoints, tracksToDelete: tracks, forDate: selectedDate) { success in
+        pendingActionSnapshotItems = []
+        GPXManager.shared.deleteItems(waypointsToDelete: waypoints, tracksToDelete: tracks, forDate: targetDate) { success in
             DispatchQueue.main.async {
                 self.exitEditMode()
                 if !success {
                     self.mergeErrorMessage = "Failed to match the selected items in the file. The file may have been modified. Please refresh and try again."
                     self.showMergeError = true
                 }
-                TimelineDataStore.shared.invalidate(for: self.selectedDate)
+                TimelineDataStore.shared.invalidate(for: targetDate)
                 self.refreshData()
                 self.centerAllData()
             }
@@ -928,25 +1001,33 @@ struct ContentView: View {
     }
 
     private func performMergeTrackSave(updatedTrack: GPXTrack) {
-        let selectedItems = timelineObjects.filter { selectedEditItems.contains($0.id) }
+        let selectedItems = pendingActionSnapshotItems
+        let targetDate = pendingActionFileDate
+        guard !selectedItems.isEmpty else {
+            self.mergeErrorMessage = "Merge aborted because the original selection could not be found."
+            self.showMergeError = true
+            return
+        }
         let (waypoints, tracks) = MergeHelpers.collectItemsForDeletion(from: selectedItems)
+        pendingActionSnapshotItems = []
 
         GPXManager.shared.replaceItems(
             deleteWaypoints: waypoints,
             deleteTracks: tracks,
             addWaypoint: nil,
             addTrack: updatedTrack,
-            forDate: selectedDate
+            forDate: targetDate
         ) { success in
             DispatchQueue.main.async {
                 self.exitEditMode()
                 if success {
                     self.mergedTrackTimelineObject = nil
+                    NotificationManager.shared.updateOrCancelUnknownTrackNotification(forDate: targetDate)
                 } else {
                     self.mergeErrorMessage = "Merge failed. The selected items could not be reliably matched in the file. This usually happens if the file was modified in the background. Please refresh and try again."
                     self.showMergeError = true
                 }
-                TimelineDataStore.shared.invalidate(for: self.selectedDate)
+                TimelineDataStore.shared.invalidate(for: targetDate)
                 self.refreshData()
                 self.centerAllData()
             }
@@ -954,15 +1035,22 @@ struct ContentView: View {
     }
 
     private func performMergeVisitSave(updatedWaypoint: GPXWaypoint) {
-        let selectedItems = timelineObjects.filter { selectedEditItems.contains($0.id) }
+        let selectedItems = pendingActionSnapshotItems
+        let targetDate = pendingActionFileDate
+        guard !selectedItems.isEmpty else {
+            self.mergeErrorMessage = "Merge aborted because the original selection could not be found."
+            self.showMergeError = true
+            return
+        }
         let (waypoints, tracks) = MergeHelpers.collectItemsForDeletion(from: selectedItems)
+        pendingActionSnapshotItems = []
 
         GPXManager.shared.replaceItems(
             deleteWaypoints: waypoints,
             deleteTracks: tracks,
             addWaypoint: updatedWaypoint,
             addTrack: nil,
-            forDate: selectedDate
+            forDate: targetDate
         ) { success in
             DispatchQueue.main.async {
                 self.exitEditMode()
@@ -972,49 +1060,95 @@ struct ContentView: View {
                     self.mergeErrorMessage = "Merge failed. The selected items could not be reliably matched in the file. This usually happens if the file was modified in the background. Please refresh and try again."
                     self.showMergeError = true
                 }
-                TimelineDataStore.shared.invalidate(for: self.selectedDate)
+                TimelineDataStore.shared.invalidate(for: targetDate)
                 self.refreshData()
                 self.centerAllData()
             }
         }
     }
 
-    private func checkPendingNotification() {
+    @discardableResult
+    private func checkPendingNotification() -> Bool {
         if let userInfo = NotificationManager.shared.pendingUnknownPlaceUserInfo {
             NotificationManager.shared.pendingUnknownPlaceUserInfo = nil
             handleIncomingUnknownPlaceNotification(userInfo: userInfo)
+            return true
         }
         if let userInfo = NotificationManager.shared.pendingUnknownTrackUserInfo {
             NotificationManager.shared.pendingUnknownTrackUserInfo = nil
             handleIncomingUnknownTrackNotification(userInfo: userInfo)
+            return true
         }
+        if let recapDate = NotificationManager.shared.pendingDailyRecapDate {
+            NotificationManager.shared.pendingDailyRecapDate = nil
+            handleIncomingDailyRecapNotification(date: recapDate)
+            return true
+        }
+        return false
+    }
+
+    private func prepareForNotificationNavigation(to targetDate: Date) -> Date {
+        let cal = Calendar.autoupdatingCurrent
+        let targetDay = cal.startOfDay(for: targetDate)
+        showSettings = false
+        showOrganizePrompt = false
+        showMergeTypePicker = false
+        showMergeVisitLocationPicker = false
+        pendingSplitItem = nil
+        exitEditMode()
+
+        if targetDay < cal.startOfDay(for: minDate) {
+            minDate = targetDay
+        }
+        if targetDay > cal.startOfDay(for: maxDate) {
+            maxDate = targetDay
+        }
+        selectedDate = targetDay
+        updateCurrentGpxShareURL()
+        return targetDay
+    }
+
+    private func handleIncomingDailyRecapNotification(date: Date) {
+        let targetDay = prepareForNotificationNavigation(to: date)
+        LogManager.shared.logData(context: "ContentView", content: "Handling daily recap notification for date: \(targetDay)", verbosity: 3)
+
+        TimelineDataStore.shared.loadTimeline(for: targetDay, forceRefresh: true) { loadedObjects in
+            guard Calendar.autoupdatingCurrent.isDate(self.selectedDate, inSameDayAs: targetDay) else { return }
+            self.timelineObjects = loadedObjects
+            self.centerAllData()
+        }
+        TimelineDataStore.shared.maintainThreeDayBuffer(for: targetDay, minDate: minDate, maxDate: maxDate)
     }
 
     private func handleIncomingUnknownPlaceNotification(userInfo: [AnyHashable: Any]) {
         guard let timestampVal = userInfo["waypointTimestamp"] as? TimeInterval else { return }
         let targetDate = Date(timeIntervalSince1970: timestampVal)
+        let targetDay = prepareForNotificationNavigation(to: targetDate)
         
         LogManager.shared.logData(context: "ContentView", content: "Handling unknown place notification for timestamp: \(targetDate)", verbosity: 3)
         
-        // 1. Set the selected date to match the target date
-        self.selectedDate = targetDate
-        
-        // 2. Fetch the timeline objects for this day
-        TimelineDataStore.shared.loadTimeline(for: targetDate) { loadedObjects in
+        TimelineDataStore.shared.loadTimeline(for: targetDay, forceRefresh: true) { loadedObjects in
+            guard Calendar.autoupdatingCurrent.isDate(self.selectedDate, inSameDayAs: targetDay) else { return }
             self.timelineObjects = loadedObjects
+            self.centerAllData()
             
-            // 3. Find the matching waypoint
-            if let matchingObj = loadedObjects.first(where: { obj in
+            let matchingObj = loadedObjects.first(where: { obj in
                 guard obj.type == .waypoint, let start = obj.startDate else { return false }
                 return abs(start.timeIntervalSince(targetDate)) < unknownPlaceDeepLinkTimeThreshold
-            }) {
-                // 4. Open the edit sheet
+            }) ?? loadedObjects.first(where: { obj in
+                guard obj.type == .waypoint, let start = obj.startDate else { return false }
+                return abs(start.timeIntervalSince(targetDate)) < 60.0 && obj.isUnknownPlace
+            })
+            
+            if let matchingObj {
+                self.notificationEditFileDate = targetDay
                 self.editingWaypointFromNotification = matchingObj
                 LogManager.shared.logData(context: "ContentView", content: "Deep-linked to EditVisitView for waypoint: \(matchingObj.id)", verbosity: 3)
             } else {
                 LogManager.shared.logData(context: "ContentView", content: "Failed to find matching waypoint in loaded timeline for \(targetDate)", verbosity: 2)
             }
         }
+        TimelineDataStore.shared.maintainThreeDayBuffer(for: targetDay, minDate: minDate, maxDate: maxDate)
     }
 
     private func handleIncomingUnknownTrackNotification(userInfo: [AnyHashable: Any]) {
@@ -1028,17 +1162,15 @@ struct ContentView: View {
         }
         
         let trackTimestamp = userInfo["trackTimestamp"] as? TimeInterval
+        let targetDay = prepareForNotificationNavigation(to: targetDate)
         
-        LogManager.shared.logData(context: "ContentView", content: "Handling unknown track notification for date: \(targetDate), trackTimestamp: \(String(describing: trackTimestamp))", verbosity: 3)
+        LogManager.shared.logData(context: "ContentView", content: "Handling unknown track notification for date: \(targetDay), trackTimestamp: \(String(describing: trackTimestamp))", verbosity: 3)
         
-        // 1. Set the selected date to match the target date
-        self.selectedDate = targetDate
-        
-        // 2. Fetch the timeline objects for this day
-        TimelineDataStore.shared.loadTimeline(for: targetDate) { loadedObjects in
+        TimelineDataStore.shared.loadTimeline(for: targetDay, forceRefresh: true) { loadedObjects in
+            guard Calendar.autoupdatingCurrent.isDate(self.selectedDate, inSameDayAs: targetDay) else { return }
             self.timelineObjects = loadedObjects
+            self.centerAllData()
             
-            // 3. Find the matching unknown track
             let unknownTracks = loadedObjects.filter { obj in
                 guard obj.type == .track else { return false }
                 let type = obj.trackType?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -1059,13 +1191,14 @@ struct ContentView: View {
             }
             
             if let targetTrack = matchingTrack {
-                // 4. Open the edit track sheet
+                self.notificationEditFileDate = targetDay
                 self.editingTrackFromNotification = targetTrack
                 LogManager.shared.logData(context: "ContentView", content: "Deep-linked to EditTrackView for track: \(targetTrack.id)", verbosity: 3)
             } else {
-                LogManager.shared.logData(context: "ContentView", content: "Failed to find matching unknown track in loaded timeline for \(targetDate)", verbosity: 2)
+                LogManager.shared.logData(context: "ContentView", content: "Failed to find matching unknown track in loaded timeline for \(targetDay)", verbosity: 2)
             }
         }
+        TimelineDataStore.shared.maintainThreeDayBuffer(for: targetDay, minDate: minDate, maxDate: maxDate)
     }
 }
 
@@ -1176,13 +1309,16 @@ public func calculateSpan(for coordinates: [CLLocationCoordinate2D], mapSize: CG
         let lonScale = mapSize.width / usableWidth
         let latScale = mapSize.height / usableHeight
         return MKCoordinateSpan(
-            latitudeDelta: rawLatDelta * latScale * mapAutoZoomPaddingFactor,
-            longitudeDelta: rawLonDelta * lonScale * mapAutoZoomPaddingFactor
+            latitudeDelta: min(180.0, rawLatDelta * latScale * mapAutoZoomPaddingFactor),
+            longitudeDelta: min(360.0, rawLonDelta * lonScale * mapAutoZoomPaddingFactor)
         )
     }
 
     // Fallback: uniform padding
-    return MKCoordinateSpan(latitudeDelta: rawLatDelta * mapSelectionPaddingFactor, longitudeDelta: rawLonDelta * mapSelectionPaddingFactor)
+    return MKCoordinateSpan(
+        latitudeDelta: min(180.0, rawLatDelta * mapSelectionPaddingFactor),
+        longitudeDelta: min(360.0, rawLonDelta * mapSelectionPaddingFactor)
+    )
 }
 
 extension Date {
@@ -1243,6 +1379,7 @@ struct GpxOrganizePromptView: View {
 struct ErrorBannerModifier: ViewModifier {
     @Binding var isPresented: Bool
     let message: String
+    @State private var autoDismissTask: Task<Void, Never>?
     
     func body(content: Content) -> some View {
         ZStack(alignment: .top) {
@@ -1258,6 +1395,7 @@ struct ErrorBannerModifier: ViewModifier {
                             .foregroundColor(.white)
                         Spacer()
                         Button(action: {
+                            autoDismissTask?.cancel()
                             withAnimation {
                                 isPresented = false
                             }
@@ -1294,11 +1432,26 @@ struct ErrorBannerModifier: ViewModifier {
                 .transition(.move(edge: .top).combined(with: .opacity))
                 .zIndex(100)
                 .onAppear {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
-                        withAnimation {
-                            isPresented = false
-                        }
-                    }
+                    scheduleAutoDismiss()
+                }
+                .onChange(of: message) { _, _ in
+                    scheduleAutoDismiss()
+                }
+                .onDisappear {
+                    autoDismissTask?.cancel()
+                }
+            }
+        }
+    }
+
+    private func scheduleAutoDismiss() {
+        autoDismissTask?.cancel()
+        autoDismissTask = Task {
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                withAnimation {
+                    isPresented = false
                 }
             }
         }

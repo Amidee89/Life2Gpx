@@ -19,16 +19,19 @@ final class TimelineDataStore: ObservableObject {
     @Published private(set) var updateSequence: Int = 0
 
     private var inFlightTasks: [String: Task<[TimelineObject], Never>] = [:]
+    private var inFlightTokens: [String: UUID] = [:]
 
     private static let dayFormatter: DateFormatter = {
         let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd"
-        formatter.timeZone = .current
         return formatter
     }()
 
     func dayKey(for date: Date) -> String {
-        Self.dayFormatter.string(from: date)
+        let formatter = Self.dayFormatter
+        formatter.timeZone = Calendar.autoupdatingCurrent.timeZone
+        return formatter.string(from: date)
     }
 
     func timeline(for date: Date) -> [TimelineObject]? {
@@ -64,7 +67,11 @@ final class TimelineDataStore: ObservableObject {
             return
         }
 
-        if let existingTask = inFlightTasks[key] {
+        if forceRefresh, let existingTask = inFlightTasks[key] {
+            existingTask.cancel()
+            inFlightTasks.removeValue(forKey: key)
+            inFlightTokens.removeValue(forKey: key)
+        } else if let existingTask = inFlightTasks[key] {
             LogManager.shared.logData(
                 context: "TimelineDataStore",
                 content: "Timeline load already in flight for \(key). Awaiting existing task.",
@@ -78,13 +85,15 @@ final class TimelineDataStore: ObservableObject {
         }
 
         loadingDates.insert(key)
+        let token = UUID()
+        inFlightTokens[key] = token
         LogManager.shared.logData(
             context: "TimelineDataStore",
             content: "Starting timeline load for \(key) (forceRefresh=\(forceRefresh), priority=\(priority))",
             verbosity: 4
         )
 
-        let task = Task<[TimelineObject], Never>(priority: priority) { @MainActor in
+        let task = Task.detached(priority: priority) { () -> [TimelineObject] in
             await withCheckedContinuation { continuation in
                 loadTimelineForDate(date) { objects in
                     continuation.resume(returning: objects)
@@ -95,9 +104,18 @@ final class TimelineDataStore: ObservableObject {
 
         Task(priority: priority) { @MainActor in
             let objects = await task.value
+            guard !task.isCancelled, self.inFlightTokens[key] == token else {
+                LogManager.shared.logData(
+                    context: "TimelineDataStore",
+                    content: "Discarded stale/cancelled timeline load for \(key).",
+                    verbosity: 4
+                )
+                return
+            }
             self.timelines[key] = objects
             self.loadingDates.remove(key)
             self.inFlightTasks.removeValue(forKey: key)
+            self.inFlightTokens.removeValue(forKey: key)
             self.updateSequence &+= 1
             LogManager.shared.logData(
                 context: "TimelineDataStore",
@@ -109,7 +127,7 @@ final class TimelineDataStore: ObservableObject {
     }
 
     func maintainThreeDayBuffer(for date: Date, minDate: Date? = nil, maxDate: Date? = nil) {
-        let calendar = Calendar.current
+        let calendar = Calendar.autoupdatingCurrent
         let normalized = calendar.startOfDay(for: date)
         let normalizedMin = minDate.map { calendar.startOfDay(for: $0) }
         let normalizedMax = maxDate.map { calendar.startOfDay(for: $0) }
@@ -129,7 +147,6 @@ final class TimelineDataStore: ObservableObject {
             if let normalizedMin = normalizedMin, normalizedMin < normalized {
                 shouldSkipPrev = normalizedPrev < normalizedMin
             } else {
-                // If minDate is uninitialized or equal to date, do not block preloading yesterday
                 shouldSkipPrev = false
             }
 
@@ -149,7 +166,6 @@ final class TimelineDataStore: ObservableObject {
             if let normalizedMax = normalizedMax, normalizedMax > normalized {
                 shouldSkipNext = normalizedNext > normalizedMax
             } else if let normalizedMax = normalizedMax, normalizedMax == normalized && normalized >= calendar.startOfDay(for: Date()) {
-                // If maxDate is today, tomorrow has no data
                 shouldSkipNext = true
             } else {
                 shouldSkipNext = false
@@ -165,11 +181,12 @@ final class TimelineDataStore: ObservableObject {
         }
 
         // Unload any cached days outside the 3-day window
-        let keysToPurge = timelines.keys.filter { !validKeys.contains($0) }
+        let keysToPurge = Set(timelines.keys).union(inFlightTasks.keys).filter { !validKeys.contains($0) }
         for key in keysToPurge {
             timelines.removeValue(forKey: key)
             inFlightTasks[key]?.cancel()
             inFlightTasks.removeValue(forKey: key)
+            inFlightTokens.removeValue(forKey: key)
             loadingDates.remove(key)
         }
     }
@@ -194,6 +211,7 @@ final class TimelineDataStore: ObservableObject {
         timelines.removeValue(forKey: key)
         inFlightTasks[key]?.cancel()
         inFlightTasks.removeValue(forKey: key)
+        inFlightTokens.removeValue(forKey: key)
         loadingDates.remove(key)
         updateSequence &+= 1
         LogManager.shared.logData(
@@ -209,6 +227,7 @@ final class TimelineDataStore: ObservableObject {
             task.cancel()
         }
         inFlightTasks.removeAll()
+        inFlightTokens.removeAll()
         loadingDates.removeAll()
         updateSequence &+= 1
         LogManager.shared.logData(

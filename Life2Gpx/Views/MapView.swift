@@ -31,7 +31,7 @@ struct MapView: View {
         case .always:
             return true
         case .onlyToday:
-            return calendar.isDate(selectedDate, inSameDayAs: Date())
+            return Calendar.autoupdatingCurrent.isDate(selectedDate, inSameDayAs: Date())
         case .never:
             return false
         }
@@ -142,8 +142,8 @@ struct MapView: View {
             }
         }
         
-        let p1 = CGPoint.zero
-        let p2 = CGPoint(x: 22, y: 0)
+        let p1 = screenPoint
+        let p2 = CGPoint(x: screenPoint.x + 22, y: screenPoint.y)
         let toleranceInMeters: Double
         if let c1 = proxy.convert(p1, from: .local),
            let c2 = proxy.convert(p2, from: .local) {
@@ -214,18 +214,15 @@ struct MapView: View {
                     }
                 }
                 ForEach(timelineObjects.filter { $0.type == .track && isSelected($0.id) }, id: \.id) { selectedObject in
-                    let selectedIdentifiableCoordinates = selectedObject.identifiableCoordinates.map { coordinates in
-                        IdentifiableCoordinates(coordinates: CoordinateConverter.forMapDisplay(coordinates.coordinates))
-                    }
-
-                    ForEach(selectedIdentifiableCoordinates, id: \.id) { identifiableCoordinates in
-                        MapPolyline(coordinates: identifiableCoordinates.coordinates)
+                    ForEach(selectedObject.identifiableCoordinates, id: \.id) { identifiableCoordinates in
+                        let displayCoords = CoordinateConverter.forMapDisplay(identifiableCoordinates.coordinates)
+                        MapPolyline(coordinates: displayCoords)
                             .stroke(.white,
                                     style: StrokeStyle(lineWidth: 11, lineCap: .round, lineJoin: .miter, miterLimit: 1))
-                        MapPolyline(coordinates: identifiableCoordinates.coordinates)
+                        MapPolyline(coordinates: displayCoords)
                             .stroke(.black,
                                     style: StrokeStyle(lineWidth: 8, lineCap: .round, lineJoin: .miter, miterLimit: 1))
-                        MapPolyline(coordinates: identifiableCoordinates.coordinates)
+                        MapPolyline(coordinates: displayCoords)
                             .stroke(PreferencesManager.shared.color(for: selectedObject.trackType),
                                    style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .miter, miterLimit: 1))
                     }
@@ -308,6 +305,7 @@ struct MapView: View {
                     var diff = rawHeading - lastRaw
                     if diff > 180 { diff -= 360 }
                     else if diff < -180 { diff += 360 }
+                    guard abs(diff) >= 0.5 else { return }
                     mapHeading += diff
                 } else {
                     mapHeading = rawHeading

@@ -640,6 +640,33 @@ final class TimelinePhotoStore: ObservableObject {
     }
 
 
+    private final class ContinuationResumeGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var resumed = false
+        private var timeoutTask: Task<Void, Never>?
+
+        func tryClaim() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !resumed else { return false }
+            resumed = true
+            let task = timeoutTask
+            timeoutTask = nil
+            task?.cancel()
+            return true
+        }
+
+        func setTimeoutTask(_ task: Task<Void, Never>) {
+            lock.lock()
+            defer { lock.unlock() }
+            if resumed {
+                task.cancel()
+            } else {
+                timeoutTask = task
+            }
+        }
+    }
+
     private func requestImage(for asset: PHAsset, targetSize: CGSize, contentMode: PHImageContentMode, allowsNetworkAccess: Bool, cacheKey: String) async -> UIImage? {
         LogManager.shared.logData(
             context: TimelinePhotoLog.context,
@@ -652,7 +679,7 @@ final class TimelinePhotoStore: ObservableObject {
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 let options = PHImageRequestOptions()
-                options.deliveryMode = .opportunistic
+                options.deliveryMode = .highQualityFormat
                 options.resizeMode = .fast
                 options.isNetworkAccessAllowed = allowsNetworkAccess
                 options.progressHandler = { progress, error, _, info in
@@ -664,17 +691,15 @@ final class TimelinePhotoStore: ObservableObject {
                     )
                 }
 
-                nonisolated(unsafe) var didResume = false
+                let gate = ContinuationResumeGate()
                 let startedAt = Date()
 
                 let requestID = imageManager.requestImage(
                     for: asset,
                     targetSize: targetSize,
-                    contentMode: .aspectFit,
+                    contentMode: contentMode,
                     options: options
                 ) { image, info in
-                    guard !didResume else { return }
-
                     let cancelled = info?[PHImageCancelledKey] as? Bool ?? false
                     let hasError = info?[PHImageErrorKey] != nil
                     let isDegraded = info?[PHImageResultIsDegradedKey] as? Bool ?? false
@@ -687,25 +712,21 @@ final class TimelinePhotoStore: ObservableObject {
                         )
                     }
                     if cancelled || hasError {
+                        guard gate.tryClaim() else { return }
                         LogManager.shared.logData(
                             context: TimelinePhotoLog.context,
                             content: "Image request failed for asset \(assetLabel). \(timelinePhotoKitInfoSummary(info)), network={\(NetworkDiagnostics.shared.snapshot())}",
                             verbosity: 4
                         )
-                        didResume = true
                         continuation.resume(returning: nil)
                         return
                     }
 
-                    if image == nil, isDegraded {
-                        LogManager.shared.logData(
-                            context: TimelinePhotoLog.context,
-                            content: "PhotoKit returned nil degraded thumbnail for asset \(assetLabel) — waiting for final callback; if none arrives timeout will cancel after \(Self.requestTimeoutSeconds)s.",
-                            verbosity: 2
-                        )
+                    if isDegraded {
                         return
                     }
 
+                    guard gate.tryClaim() else { return }
                     if let image {
                         let elapsed = Int(Date().timeIntervalSince(startedAt))
                         LogManager.shared.logData(
@@ -713,24 +734,19 @@ final class TimelinePhotoStore: ObservableObject {
                             content: "Image request succeeded for asset \(assetLabel). Returned size: \(Int(image.size.width))x\(Int(image.size.height)), degraded: \(isDegraded), elapsed: \(elapsed)s, \(timelinePhotoKitInfoSummary(info))",
                             verbosity: 5
                         )
-                        didResume = true
                         continuation.resume(returning: image)
-                    } else if !isDegraded {
-                        didResume = true
+                    } else {
                         continuation.resume(returning: nil)
                     }
                 }
 
-                Task { @MainActor in
-                    self.inFlightRequestIDs[cacheKey] = requestID
-                }
+                self.inFlightRequestIDs[cacheKey] = requestID
 
-                Task { @MainActor in
+                let timeoutTask = Task { @MainActor [weak self] in
                     try? await Task.sleep(nanoseconds: Self.requestTimeoutSeconds * 1_000_000_000)
-                    guard !didResume else { return }
-                    didResume = true
-                    self.imageManager.cancelImageRequest(requestID)
-                    self.inFlightRequestIDs.removeValue(forKey: cacheKey)
+                    guard !Task.isCancelled, gate.tryClaim() else { return }
+                    self?.imageManager.cancelImageRequest(requestID)
+                    self?.inFlightRequestIDs.removeValue(forKey: cacheKey)
                     LogManager.shared.logData(
                         context: TimelinePhotoLog.context,
                         content: "⚠️ PhotoKit thumbnail request TIMED OUT after \(Self.requestTimeoutSeconds)s for asset \(assetLabel). Request cancelled to unblock further loads.",
@@ -742,6 +758,7 @@ final class TimelinePhotoStore: ObservableObject {
                     )
                     continuation.resume(returning: nil)
                 }
+                gate.setTimeoutTask(timeoutTask)
             }
         } onCancel: {
             Task { @MainActor [weak self] in
@@ -771,7 +788,7 @@ final class TimelinePhotoStore: ObservableObject {
                     )
                 }
 
-                nonisolated(unsafe) var didResume = false
+                let gate = ContinuationResumeGate()
                 let startedAt = Date()
 
                 let requestID = imageManager.requestImage(
@@ -780,8 +797,6 @@ final class TimelinePhotoStore: ObservableObject {
                     contentMode: .aspectFit,
                     options: options
                 ) { image, info in
-                    guard !didResume else { return }
-
                     let cancelled = info?[PHImageCancelledKey] as? Bool ?? false
                     let hasError = info?[PHImageErrorKey] != nil
                     let isDegraded = info?[PHImageResultIsDegradedKey] as? Bool ?? false
@@ -796,12 +811,12 @@ final class TimelinePhotoStore: ObservableObject {
                     }
 
                     if cancelled || hasError {
+                        guard gate.tryClaim() else { return }
                         LogManager.shared.logData(
                             context: TimelinePhotoLog.context,
                             content: "Full image request failed for asset \(assetLabel). \(timelinePhotoKitInfoSummary(info)), network={\(NetworkDiagnostics.shared.snapshot())}",
                             verbosity: 4
                         )
-                        didResume = true
                         continuation.resume(returning: nil)
                         return
                     }
@@ -812,33 +827,30 @@ final class TimelinePhotoStore: ObservableObject {
                             content: "PhotoKit returned degraded full-image preview for asset \(assetLabel) (hasImage=\(image != nil)) - waiting for high-quality callback; timeout after \(Self.requestTimeoutSeconds)s. \(timelinePhotoKitInfoSummary(info))",
                             verbosity: 2
                         )
+                        return
                     }
 
-                    if let image, !isDegraded {
+                    guard gate.tryClaim() else { return }
+                    if let image {
                         let elapsed = Int(Date().timeIntervalSince(startedAt))
                         LogManager.shared.logData(
                             context: TimelinePhotoLog.context,
                             content: "Full image loaded for asset \(assetLabel), elapsed: \(elapsed)s, \(timelinePhotoKitInfoSummary(info))",
                             verbosity: 4
                         )
-                        didResume = true
                         continuation.resume(returning: image)
-                    } else if !isDegraded {
-                        didResume = true
+                    } else {
                         continuation.resume(returning: nil)
                     }
                 }
 
-                Task { @MainActor in
-                    self.inFlightRequestIDs[fullCacheKey] = requestID
-                }
+                self.inFlightRequestIDs[fullCacheKey] = requestID
 
-                Task { @MainActor in
+                let timeoutTask = Task { @MainActor [weak self] in
                     try? await Task.sleep(nanoseconds: Self.requestTimeoutSeconds * 1_000_000_000)
-                    guard !didResume else { return }
-                    didResume = true
-                    self.imageManager.cancelImageRequest(requestID)
-                    self.inFlightRequestIDs.removeValue(forKey: fullCacheKey)
+                    guard !Task.isCancelled, gate.tryClaim() else { return }
+                    self?.imageManager.cancelImageRequest(requestID)
+                    self?.inFlightRequestIDs.removeValue(forKey: fullCacheKey)
                     LogManager.shared.logData(
                         context: TimelinePhotoLog.context,
                         content: "⚠️ PhotoKit full-image request TIMED OUT after \(Self.requestTimeoutSeconds)s for asset \(assetLabel). Request cancelled to unblock further loads.",
@@ -850,6 +862,7 @@ final class TimelinePhotoStore: ObservableObject {
                     )
                     continuation.resume(returning: nil)
                 }
+                gate.setTimeoutTask(timeoutTask)
             }
         } onCancel: {
             Task { @MainActor [weak self] in
@@ -985,16 +998,14 @@ struct TimelineView: View {
                         }
                     )
                 } else {
+                    let editDate = selectedDate
                     EditTrackView(
                         timelineObject: timelineObject,
-                        fileDate: selectedDate,
+                        fileDate: editDate,
                         onSaveChanges: {
-                            dataStore.invalidate(for: selectedDate)
-                            dataStore.loadTimeline(for: selectedDate, forceRefresh: true) { objects in
-                                self.timelineObjects = objects
-                            }
+                            dataStore.invalidate(for: editDate)
                             onRefresh()
-                            onRecenter()
+                            NotificationManager.shared.updateOrCancelUnknownTrackNotification(forDate: editDate)
                         }
                     )
                 }
@@ -2047,6 +2058,7 @@ struct TimelinePageView: UIViewControllerRepresentable {
     class Coordinator: NSObject, UIPageViewControllerDataSource, UIPageViewControllerDelegate {
         var parent: TimelinePageView
         var currentDate: Date = Date()
+        private var lastIsEditMode: Bool? = nil
 
         init(_ parent: TimelinePageView) {
             self.parent = parent
@@ -2054,6 +2066,8 @@ struct TimelinePageView: UIViewControllerRepresentable {
         }
 
         func updateGestures(in pvc: UIPageViewController, isEditMode: Bool) {
+            guard lastIsEditMode != isEditMode else { return }
+            lastIsEditMode = isEditMode
             pvc.dataSource = isEditMode ? nil : self
             for recognizer in pvc.gestureRecognizers {
                 recognizer.isEnabled = !isEditMode
