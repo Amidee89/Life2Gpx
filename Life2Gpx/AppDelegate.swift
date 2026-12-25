@@ -34,7 +34,11 @@ class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDele
         }
         
         BGTaskScheduler.shared.register(forTaskWithIdentifier: "com.DeltaCygniLabs.Life2Gpx.backup", using: nil) { task in
-            self.handleBackupTask(task: task as! BGProcessingTask)
+            if let processingTask = task as? BGProcessingTask {
+                self.handleBackupTask(task: processingTask)
+            } else {
+                task.setTaskCompleted(success: false)
+            }
         }
 
         memoryWarningObserver = NotificationCenter.default.addObserver(
@@ -145,21 +149,32 @@ class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDele
     }
 
     private func handleBackupTask(task: BGProcessingTask) {
-        scheduleBackupTask()
-        
+        let completionLock = NSLock()
+        var didComplete = false
+        let finishTask: (Bool) -> Void = { success in
+            completionLock.lock()
+            defer { completionLock.unlock() }
+            guard !didComplete else { return }
+            didComplete = true
+            task.setTaskCompleted(success: success)
+        }
+
         guard iCloudBackupManager.shared.isBackupDue() else {
-            task.setTaskCompleted(success: true)
+            scheduleBackupTask()
+            finishTask(true)
             return
         }
         
-        let operation = Task {
-            await iCloudBackupManager.shared.runBackup()
-            task.setTaskCompleted(success: true)
+        let operation = Task.detached(priority: .utility) {
+            let succeeded = await iCloudBackupManager.shared.runBackup()
+            self.scheduleBackupTask()
+            finishTask(succeeded)
         }
         
         task.expirationHandler = {
             operation.cancel()
-            task.setTaskCompleted(success: false)
+            self.scheduleBackupTask()
+            finishTask(false)
         }
     }
 
@@ -204,9 +219,13 @@ class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDele
         } else if identifier == "UnknownTrackType" || (userInfo["notificationType"] as? String) == "unknownTrack" {
             NotificationManager.shared.handleUnknownTrackNotificationTap(userInfo: userInfo)
         } else if identifier == "DailyActivityRecap" || identifier == "DailyUnknownItemsRecap" {
-            DispatchQueue.main.async {
-                NotificationCenter.default.post(name: .loadTodayData, object: nil)
+            let targetDate: Date
+            if let ts = userInfo["fileDateTimestamp"] as? TimeInterval {
+                targetDate = Date(timeIntervalSince1970: ts)
+            } else {
+                targetDate = response.notification.date
             }
+            NotificationManager.shared.handleDailyRecapNotificationTap(date: targetDate)
         }
         
         completionHandler()

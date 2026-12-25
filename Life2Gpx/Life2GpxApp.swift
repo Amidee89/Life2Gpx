@@ -25,6 +25,7 @@ struct Life2GpxApp: App {
         _ = SettingsManager.shared
         _ = FileManagerUtil.shared
         _ = PlaceManager.shared
+        LocalBackupManager.shared.enforceAllRetentionPolicies()
         CoordinateConverter.restoreLastKnownDeviceLocation(from: CLLocationManager().location?.coordinate)
         LogManager.shared.logData(context: "AppLifecycle", content: "App Initialized.", verbosity: 2)
     }
@@ -57,8 +58,7 @@ struct Life2GpxApp: App {
                 )
                 checkAndLoadTodayIfNeeded()
                 iCloudBackupManager.shared.checkAndRunBackupIfNeeded()
-                NotificationManager.shared.checkDailyRecapNotifications()
-                NotificationManager.shared.scheduleOrUpdateDailyRecapNotifications()
+                NotificationManager.shared.refreshDailyRecapNotifications()
             case .inactive:
                 LogManager.shared.logData(context: "AppLifecycle", content: "Scene became inactive.", verbosity: 3)
                 ResourceDiagnostics.logRuntime(
@@ -82,8 +82,8 @@ struct Life2GpxApp: App {
                 )
                 defaults.set(currentTime, forKey: "LastActiveTime")
                 LogManager.shared.logData(context: "AppLifecycle", content: "Saved LastActiveTime: \(currentTime)", verbosity: 3)
-                NotificationManager.shared.checkDailyRecapNotifications()
-                NotificationManager.shared.scheduleOrUpdateDailyRecapNotifications()
+                appDelegate.scheduleBackupTask()
+                NotificationManager.shared.refreshDailyRecapNotifications()
             @unknown default:
                 LogManager.shared.logData(context: "AppLifecycle", content: "Scene entered unknown state.", verbosity: 2)
                 ResourceDiagnostics.logRuntime(
@@ -96,6 +96,10 @@ struct Life2GpxApp: App {
     
     private func checkAndLoadTodayIfNeeded() {
         LogManager.shared.logData(context: "AppLifecycle", content: "Starting checkAndLoadTodayIfNeeded", verbosity: 2)
+        if NotificationManager.shared.hasRecentOrPendingNotificationNavigation {
+            LogManager.shared.logData(context: "AppLifecycle", content: "Skipping loadTodayData because a notification navigation is active or pending.", verbosity: 3)
+            return
+        }
         
         let lastActiveDate = defaults.object(forKey: "LastActiveTime") as? Date
         let currentDate = Date()

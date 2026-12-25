@@ -21,7 +21,6 @@ class ActivityRulesManager: ObservableObject {
     private let rulesURL: URL
     private let splitRulesURL: URL
     private let workoutSplitRuleURL: URL
-    private let geocoder = CLGeocoder()
     
     private init() {
         let fileManager = FileManager.default
@@ -206,86 +205,151 @@ class ActivityRulesManager: ObservableObject {
         }
     }
     
+    private enum EvaluationOutcome {
+        case matched(String?)
+        case noMatch
+    }
+
+    private func normalizedTrackType(_ type: String?) -> String? {
+        guard let trimmed = type?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              trimmed.caseInsensitiveCompare("unknown") != .orderedSame else {
+            return nil
+        }
+        return trimmed
+    }
+
     func evaluate(track: GPXTrack, previousWaypoint: GPXWaypoint?, nextWaypoint: GPXWaypoint?) async -> String? {
+        switch await evaluateOutcome(track: track, previousWaypoint: previousWaypoint, nextWaypoint: nextWaypoint) {
+        case .matched(let type):
+            return type
+        case .noMatch:
+            return nil
+        }
+    }
+
+    private func evaluateOutcome(track: GPXTrack, previousWaypoint: GPXWaypoint?, nextWaypoint: GPXWaypoint?) async -> EvaluationOutcome {
         let activeRules = self.rules.filter { $0.isActive }
         
         for rule in activeRules {
             if await evaluateRule(rule, track: track, previousWaypoint: previousWaypoint, nextWaypoint: nextWaypoint) {
                 let type = rule.resultingActivityType
-                return type == "unknown" ? nil : type
+                return .matched(type.caseInsensitiveCompare("unknown") == .orderedSame ? nil : type)
             }
         }
         
-        return nil
+        return .noMatch
     }
     
-    func evaluateAndUpdate(track: GPXTrack, previousWaypoint: GPXWaypoint?, nextWaypoint: GPXWaypoint?, date: Date) {
-        // Run asynchronously
+    func evaluateAndUpdate(
+        track: GPXTrack,
+        previousWaypoint: GPXWaypoint?,
+        nextWaypoint: GPXWaypoint?,
+        date: Date,
+        createBackup: Bool = false,
+        completion: (() -> Void)? = nil
+    ) {
         Task {
-            let splitTracks = split(track: track)
-            var categorizedTracks: [GPXTrack] = []
+            await evaluateAndUpdateAsync(
+                track: track,
+                previousWaypoint: previousWaypoint,
+                nextWaypoint: nextWaypoint,
+                date: date,
+                createBackup: createBackup
+            )
+            completion?()
+        }
+    }
+
+    func evaluateAndUpdateAsync(
+        track: GPXTrack,
+        previousWaypoint: GPXWaypoint?,
+        nextWaypoint: GPXWaypoint?,
+        date: Date,
+        createBackup: Bool = false
+    ) async {
+        // Snapshot original track to avoid in-place mutation breaking GPXManager matching or equality checks
+        let originalTrackSnapshot = GPXUtils.deepCopyTrack(track)
+        let originalNormalizedType = normalizedTrackType(originalTrackSnapshot.type)
+        let workingTrack = GPXUtils.deepCopyTrack(track)
+
+        let splitTracks = split(track: workingTrack)
+        var categorizedTracks: [GPXTrack] = []
+        
+        for splitTrack in splitTracks {
+            let hasWorkoutType = splitTrack.segments.flatMap({ $0.points }).contains(where: {
+                $0.extensions?[GPXExtensionKey.workoutType.rawValue].text != nil
+            })
             
-            for splitTrack in splitTracks {
-                let hasWorkoutType = splitTrack.segments.flatMap({ $0.points }).contains(where: {
-                    $0.extensions?[GPXExtensionKey.workoutType.rawValue].text != nil
-                })
+            if !hasWorkoutType {
+                if case .matched(let newType) = await evaluateOutcome(track: splitTrack, previousWaypoint: previousWaypoint, nextWaypoint: nextWaypoint) {
+                    splitTrack.type = newType
+                }
+            } else if normalizedTrackType(splitTrack.type) == nil {
+                let workoutType = splitTrack.segments.flatMap({ $0.points }).compactMap({ $0.extensions?[GPXExtensionKey.workoutType.rawValue].text }).first
+                splitTrack.type = workoutType
+            }
+            categorizedTracks.append(splitTrack)
+        }
+        
+        var mergedTracks: [GPXTrack] = []
+        for categorizedTrack in categorizedTracks {
+            if let lastTrack = mergedTracks.last,
+               normalizedTrackType(lastTrack.type) == normalizedTrackType(categorizedTrack.type) {
+                let targetSegment = lastTrack.segments.last ?? {
+                    let newSegment = GPXTrackSegment()
+                    lastTrack.add(trackSegment: newSegment)
+                    return newSegment
+                }()
                 
-                if !hasWorkoutType {
-                    if let newType = await evaluate(track: splitTrack, previousWaypoint: previousWaypoint, nextWaypoint: nextWaypoint) {
-                        splitTrack.type = newType == "unknown" ? nil : newType
+                for segment in categorizedTrack.segments {
+                    for point in segment.points {
+                        targetSegment.add(trackpoint: point)
                     }
-                } else if splitTrack.type == nil || splitTrack.type == "unknown" {
-                    let workoutType = splitTrack.segments.flatMap({ $0.points }).compactMap({ $0.extensions?[GPXExtensionKey.workoutType.rawValue].text }).first
-                    splitTrack.type = workoutType
                 }
-                categorizedTracks.append(splitTrack)
+            } else {
+                mergedTracks.append(categorizedTrack)
             }
-            
-            var mergedTracks: [GPXTrack] = []
-            for categorizedTrack in categorizedTracks {
-                if let lastTrack = mergedTracks.last, lastTrack.type == categorizedTrack.type {
-                    let targetSegment = lastTrack.segments.last ?? {
-                        let newSegment = GPXTrackSegment()
-                        lastTrack.add(trackSegment: newSegment)
-                        return newSegment
-                    }()
-                    
-                    for segment in categorizedTrack.segments {
-                        for point in segment.points {
-                            targetSegment.add(trackpoint: point)
-                        }
-                    }
-                } else {
-                    mergedTracks.append(categorizedTrack)
-                }
-            }
-            
-            if mergedTracks.count == 1 && track.type == mergedTracks[0].type {
-                // No split/merge resulting in a difference, but refresh unknown track notification
+        }
+
+        let hasAnyUnknownInResult = mergedTracks.contains { NotificationManager.isUnknownTrack($0) }
+        let unchanged = mergedTracks.count == 1 && originalNormalizedType == normalizedTrackType(mergedTracks[0].type)
+        
+        if unchanged {
+            if hasAnyUnknownInResult {
                 NotificationManager.shared.checkAndNotifyUnknownTracks(forDate: date)
-                return
+            } else {
+                NotificationManager.shared.updateOrCancelUnknownTrackNotification(forDate: date)
             }
-            
+            return
+        }
+        
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             GPXManager.shared.replaceItemWithMultiple(
                 deleteWaypoints: [],
-                deleteTracks: [track],
+                deleteTracks: [originalTrackSnapshot],
                 addWaypoints: [],
                 addTracks: mergedTracks,
-                forDate: date
+                forDate: date,
+                createBackup: createBackup
             ) { success in
                 if success {
-                    NotificationManager.shared.checkAndNotifyUnknownTracks(forDate: date)
+                    if hasAnyUnknownInResult {
+                        NotificationManager.shared.checkAndNotifyUnknownTracks(forDate: date)
+                    } else {
+                        NotificationManager.shared.updateOrCancelUnknownTrackNotification(forDate: date)
+                    }
                 }
+                continuation.resume()
             }
         }
     }
     
     func split(track: GPXTrack) -> [GPXTrack] {
-        guard let firstSegment = track.segments.first, !firstSegment.points.isEmpty else {
+        let allPoints = track.segments.flatMap { $0.points }
+        guard !allPoints.isEmpty else {
             return [track]
         }
-        
-        let allPoints = track.segments.flatMap { $0.points }
         
         if workoutSplitRule.isActive {
             let workoutSubtracks = splitByWorkout(points: allPoints)
@@ -362,11 +426,10 @@ class ActivityRulesManager: ObservableObject {
     }
 
     private func splitByMotionRules(track: GPXTrack) -> [GPXTrack] {
-        guard let firstSegment = track.segments.first, !firstSegment.points.isEmpty else {
+        let allPoints = track.segments.flatMap { $0.points }
+        guard !allPoints.isEmpty else {
             return [track]
         }
-        
-        let allPoints = track.segments.flatMap { $0.points }
         let activeSplitRules = splitRules.filter { $0.isActive }
         
         guard !activeSplitRules.isEmpty else { return [track] }
@@ -527,12 +590,15 @@ class ActivityRulesManager: ObservableObject {
             return compare(value: waterPercent, condition: condition)
             
         case .iosActivityType:
-            let targetType = condition.value1.lowercased()
+            let targetType = condition.value1.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let requiredPercent = Double(condition.value2 ?? "0") ?? 0
             
             var matchingPoints = 0
             for point in allPoints {
-                if let ext = point.extensions, let isType = ext[targetType].text, isType.lowercased() == "true" {
+                if let ext = point.extensions,
+                   let matchingChild = ext.children.first(where: { $0.name.caseInsensitiveCompare(targetType) == .orderedSame }),
+                   let isType = matchingChild.text,
+                   isType.lowercased() == "true" {
                     matchingPoints += 1
                 }
             }
@@ -687,10 +753,11 @@ class ActivityRulesManager: ObservableObject {
     
     private func calculateTotalSteps(track: GPXTrack) -> Int {
         var steps = 0
-        // TimelineManager aggregates steps from extensions usually. Let's do the same.
-        if let lastPoint = track.segments.last?.points.last {
-            if let ext = lastPoint.extensions, let stepStr = ext["Steps"].text, let stepVal = Int(stepStr) {
-                steps += stepVal
+        for segment in track.segments {
+            for point in segment.points {
+                if let ext = point.extensions, let stepStr = ext["Steps"].text, let stepVal = Int(stepStr) {
+                    steps += stepVal
+                }
             }
         }
         return steps
@@ -731,6 +798,7 @@ class ActivityRulesManager: ObservableObject {
         
         var waterCount = 0
         var evaluatedCount = 0
+        let localGeocoder = CLGeocoder()
         
         for index in sampleIndices {
             let point = points[index]
@@ -738,18 +806,18 @@ class ActivityRulesManager: ObservableObject {
             let location = CLLocation(latitude: lat, longitude: lon)
             
             do {
-                let placemarks = try await geocoder.reverseGeocodeLocation(location)
+                let placemarks = try await localGeocoder.reverseGeocodeLocation(location)
                 if let placemark = placemarks.first {
                     if placemark.ocean != nil || placemark.inlandWater != nil {
                         waterCount += 1
                     }
                 }
+                evaluatedCount += 1
             } catch {
                 if let clErr = error as? CLError, clErr.code == .network {
-                    // Try to continue, maybe rate limit
+                    // Do not count failed network/rate-limited lookups as land
                 }
             }
-            evaluatedCount += 1
         }
         
         guard evaluatedCount > 0 else { return 0 }

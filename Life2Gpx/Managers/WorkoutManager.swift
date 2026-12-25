@@ -158,14 +158,17 @@ class WorkoutManager: ObservableObject {
                 completion?()
                 return
             }
-            
-            GPXManager.shared.loadFile(forDate: date) { waypoints, tracks in
+
+            var modifiedTrackEvaluations: [(track: GPXTrack, prevWp: GPXWaypoint?, nextWp: GPXWaypoint?)] = []
+            var totalModifiedPoints = 0
+
+            GPXManager.shared.performTransaction(forDate: date, createBackup: false, mutate: { waypoints, tracks in
                 var fileModified = false
-                let updatedTracks = tracks
-                var totalModifiedPoints = 0
+                let sortedWaypoints = waypoints.sorted { ($0.time ?? .distantPast) < ($1.time ?? .distantPast) }
                 
-                for trackIndex in 0..<updatedTracks.count {
-                    let track = updatedTracks[trackIndex]
+                for trackIndex in 0..<tracks.count {
+                    let track = tracks[trackIndex]
+                    var trackModified = false
                     var trackMatchedWorkout = false
                     var trackWorkoutType: String? = nil
                     
@@ -181,18 +184,9 @@ class WorkoutManager: ObservableObject {
                                     trackWorkoutType = workout.activityType
                                     let currentWorkoutType = point.extensions?[GPXExtensionKey.workoutType.rawValue].text
                                     if currentWorkoutType != workout.activityType {
-                                        let ext = point.extensions ?? GPXExtensions()
-                                        var dict: [String: String] = [:]
-                                        for child in ext.children {
-                                            if let text = child.text {
-                                                dict[child.name] = text
-                                            }
-                                        }
-                                        dict[GPXExtensionKey.workoutType.rawValue] = workout.activityType
-                                        let newExt = GPXExtensions()
-                                        newExt.append(at: nil, contents: dict)
-                                        point.extensions = newExt
+                                        GPXUtils.updateExtension(for: point, with: [GPXExtensionKey.workoutType.rawValue: workout.activityType])
                                         fileModified = true
+                                        trackModified = true
                                         totalModifiedPoints += 1
                                     }
                                 }
@@ -204,23 +198,51 @@ class WorkoutManager: ObservableObject {
                         if track.type == nil || track.type == "unknown" || track.type != workoutType {
                             track.type = workoutType
                             fileModified = true
+                            trackModified = true
                         }
+                    }
+
+                    if trackModified {
+                        let trackTimes = track.segments.flatMap(\.points).compactMap(\.time)
+                        let trackStart = trackTimes.min()
+                        let trackEnd = trackTimes.max()
+                        let prevWp = trackStart.flatMap { start in
+                            sortedWaypoints.last { ($0.time ?? .distantFuture) <= start }
+                        }
+                        let nextWp = trackEnd.flatMap { end in
+                            sortedWaypoints.first { ($0.time ?? .distantPast) >= end }
+                        }
+                        modifiedTrackEvaluations.append((
+                            track: GPXUtils.deepCopyTrack(track),
+                            prevWp: prevWp.map { GPXUtils.deepCopyAsWaypoint($0) },
+                            nextWp: nextWp.map { GPXUtils.deepCopyAsWaypoint($0) }
+                        ))
                     }
                 }
                 
                 if fileModified {
                     LogManager.shared.logData(context: "WorkoutManager", content: "Retroactively synced \(workoutInfos.count) workout(s) (updated \(totalModifiedPoints) points) to GPX tracks for date: \(date).", verbosity: 3)
                     LogManager.shared.logFitnessData(message: "Retroactively synced \(workoutInfos.count) workout(s) to GPX tracks for date \(date): updated \(totalModifiedPoints) trackpoint(s).")
-                    GPXManager.shared.saveLocationData(waypoints, tracks: updatedTracks, forDate: date)
-                    
-                    // Re-evaluate tracks after retroactively adding workout types
-                    for track in updatedTracks {
-                        ActivityRulesManager.shared.evaluateAndUpdate(track: track, previousWaypoint: waypoints.last, nextWaypoint: nil, date: date)
-                    }
                 }
-                
-                completion?()
-            }
+                return fileModified
+            }, completion: { success in
+                guard success, !modifiedTrackEvaluations.isEmpty else {
+                    completion?()
+                    return
+                }
+                Task {
+                    for eval in modifiedTrackEvaluations {
+                        await ActivityRulesManager.shared.evaluateAndUpdateAsync(
+                            track: eval.track,
+                            previousWaypoint: eval.prevWp,
+                            nextWaypoint: eval.nextWp,
+                            date: date,
+                            createBackup: false
+                        )
+                    }
+                    completion?()
+                }
+            })
         }
     }
     

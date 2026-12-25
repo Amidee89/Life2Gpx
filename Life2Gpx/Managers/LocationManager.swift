@@ -3,6 +3,7 @@ import CoreLocation
 import CoreGPX
 import CoreMotion
 import UserNotifications
+import WidgetKit
 
 class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     private var locationManager = CLLocationManager()
@@ -34,7 +35,9 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     private var latestActivity: CMMotionActivity?
     private let pedometer = CMPedometer()
     private var lastPedometerCheckDate: Date?
-    private var latestPedometerSteps: Int = 0
+    private let lastPedometerCheckDateKey = "lastPedometerCheckDate"
+    private var isUpdatingStationarySteps = false
+    private var isLoadingPreviousLocation = false
     private var midnightTimer: Timer?
     private var lastMidnightUpdateDate: Date?
     private var isMidnightUpdateInProgress: Bool = false
@@ -79,7 +82,37 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
         }
         
         setupPedometer()
+        loadPreviousSavedLocationAsync()
         currentDate = Date()
+    }
+
+    private func persistLastPedometerCheckDate(_ date: Date) {
+        self.lastPedometerCheckDate = date
+        UserDefaults.standard.set(date, forKey: lastPedometerCheckDateKey)
+    }
+
+    private func updateSharedTrackingState(timestamp: Date, type: LocationUpdateType) {
+        UserDefaults.standard.set(timestamp, forKey: "lastUpdateTimestamp")
+        UserDefaults.standard.set(type.rawValue, forKey: "lastUpdateType")
+        if let appGroupDefaults = self.userDefaults {
+            appGroupDefaults.set(timestamp, forKey: "lastUpdateTimestamp")
+            appGroupDefaults.set(type.rawValue, forKey: "lastUpdateType")
+            WidgetCenter.shared.reloadTimelines(ofKind: "Lockscreen_Widgets")
+        }
+    }
+
+    private func loadPreviousSavedLocationAsync() {
+        guard previousSavedLocation == nil, !isLoadingPreviousLocation else { return }
+        isLoadingPreviousLocation = true
+        GPXManager.shared.loadFile(forDate: Date()) { [weak self] loadedGpxWaypoints, loadedGpxTracks in
+            guard let self = self else { return }
+            self.isLoadingPreviousLocation = false
+            guard self.previousSavedLocation == nil else { return }
+            if let mostRecent = self.getMostRecentGPXElement(waypoints: loadedGpxWaypoints, tracks: loadedGpxTracks),
+               let lat = mostRecent.latitude, let lon = mostRecent.longitude {
+                self.previousSavedLocation = CLLocation(latitude: lat, longitude: lon)
+            }
+        }
     }
 
     func stopAllTracking() {
@@ -256,10 +289,18 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     
     private func setupPedometer() {
         if CMPedometer.isStepCountingAvailable() {
-            lastPedometerCheckDate = Date()
+            let now = Date()
+            if let savedCheckDate = UserDefaults.standard.object(forKey: lastPedometerCheckDateKey) as? Date {
+                // CMPedometer retains up to 7 days of historical step data; clamp to avoid invalid future/stale dates
+                let sevenDaysAgo = now.addingTimeInterval(-7 * 86400)
+                let clamped = min(max(savedCheckDate, sevenDaysAgo), now)
+                lastPedometerCheckDate = clamped
+            } else {
+                persistLastPedometerCheckDate(now)
+            }
         } else {
             print("Step counting not available")
-            latestPedometerSteps = -1
+            lastPedometerCheckDate = nil
         }
     }
     private func processActivity(_ activity: CMMotionActivity?) {
@@ -309,6 +350,10 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
         LogManager.shared.logData(context: "LocationManager", content: "Function called. Call count: \(locationManagerCallCount).", verbosity: 5)
 
         guard let newLocation = locations.last else { return }
+        guard newLocation.horizontalAccuracy >= 0 else {
+            LogManager.shared.logData(context: "LocationManager", content: "Ignoring invalid CLLocation with negative horizontalAccuracy (\(newLocation.horizontalAccuracy)).", verbosity: 4)
+            return
+        }
         DispatchQueue.main.async {
             self.currentRawLocation = newLocation
         }
@@ -367,34 +412,12 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
 
         
         if previousSavedLocation == nil {
-            LogManager.shared.logData(context: "LocationManager", content: "No previous location saved, loading file.", verbosity: 4)
-            GPXManager.shared.loadFile(forDate: Date()) { [weak self] loadedGpxWaypoints, loadedGpxTracks in
-                var allLocations: [(location: CLLocation, date: Date)] = []
-
-                for waypoint in loadedGpxWaypoints {
-                    if let date = waypoint.time {
-                        allLocations.append((CLLocation(latitude: waypoint.latitude ?? 0, longitude: waypoint.longitude ?? 0), date))
-                    }
-                }
-
-                for track in loadedGpxTracks {
-                    for segment in track.segments {
-                        for trackpoint in segment.points {
-                            if let date = trackpoint.time {
-                                allLocations.append((CLLocation(latitude: trackpoint.latitude ?? 0, longitude: trackpoint.longitude ?? 0), date))
-                            }
-                        }
-                    }
-                }
-
-                allLocations.sort { $0.date < $1.date }
-
-                self?.previousSavedLocation = allLocations.last?.location
-            }
+            LogManager.shared.logData(context: "LocationManager", content: "No previous location saved, triggering async load.", verbosity: 4)
+            loadPreviousSavedLocationAsync()
         }
         if let previousSavedLocation = previousSavedLocation
         {
-            let distanceFromPrevious = previousSavedLocation.distance(from: newLocation) - ((newLocation.horizontalAccuracy + newLocation.verticalAccuracy)/2)
+            let distanceFromPrevious = previousSavedLocation.distance(from: newLocation) - max(0, newLocation.horizontalAccuracy)
             LogManager.shared.logData(context: "LocationManager", content: "Distance from previous saved location (adjusted): \(distanceFromPrevious) meters.", verbosity: 5)
 
             if distanceFromPrevious >= customDistanceFilter && timeSinceLastUpdate >= minimumUpdateInterval
@@ -405,8 +428,7 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
                 self.previousSavedLocation = newLocation
                 appendLocationToFile(type: .moving)
                 lastUpdateTimestamp = newUpdateDate
-                UserDefaults.standard.set(lastUpdateTimestamp, forKey: "lastUpdateTimestamp")
-                UserDefaults.standard.set(LocationUpdateType.moving.rawValue, forKey: "lastUpdateType")
+                updateSharedTrackingState(timestamp: newUpdateDate, type: .moving)
 
                 if !self.filteredByPositionQueue.isEmpty {
                     self.filteredByPositionQueue.removeAll()
@@ -442,8 +464,7 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
                 currentFilteredLocation = newLocation
                 appendLocationToFile(type: .moving, debug: "No PreviousLocation")
                 lastUpdateTimestamp = newUpdateDate
-                UserDefaults.standard.set(lastUpdateTimestamp, forKey: "lastUpdateTimestamp")
-                UserDefaults.standard.set(LocationUpdateType.moving.rawValue, forKey: "lastUpdateType")
+                updateSharedTrackingState(timestamp: newUpdateDate, type: .moving)
 
                 if !self.filteredByPositionQueue.isEmpty {
                     self.filteredByPositionQueue.removeAll()
@@ -503,28 +524,44 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     }
 
     private func updateStationarySteps() {
-        guard let startDate = self.lastPedometerCheckDate else { return }
+        guard !isUpdatingStationarySteps, let startDate = self.lastPedometerCheckDate else { return }
+        let queryEnd = Date()
+        guard queryEnd > startDate else { return }
+        isUpdatingStationarySteps = true
         
-        self.pedometer.queryPedometerData(from: startDate, to: Date()) { [weak self] data, error in
+        self.pedometer.queryPedometerData(from: startDate, to: queryEnd) { [weak self] data, error in
             guard let self = self else { return }
             
             if let pedometerData = data, error == nil {
                 let steps = pedometerData.numberOfSteps.intValue
                 DispatchQueue.main.async {
                     if steps > 0 {
-                        LogManager.shared.logData(context: "LocationManager", content: "Stationary steps update: fetched \(steps) steps.", verbosity: 4)
-                        GPXManager.shared.loadFile(forDate: Date()) { loadedGpxWaypoints, loadedGpxTracks in
+                        LogManager.shared.logData(context: "LocationManager", content: "Stationary steps update: fetched \(steps) steps from \(startDate) to \(queryEnd).", verbosity: 4)
+                        var didAttachSteps = false
+                        GPXManager.shared.performTransaction(forDate: Date(), createBackup: false, mutate: { loadedGpxWaypoints, loadedGpxTracks in
                             if let lastElement = self.getMostRecentGPXElement(waypoints: loadedGpxWaypoints, tracks: loadedGpxTracks) {
                                 let existingSteps = Int(lastElement.extensions?["Steps"].text ?? "0") ?? 0
                                 let combinedSteps = existingSteps + steps
                                 GPXUtils.updateExtension(for: lastElement, with: ["Steps": String(combinedSteps)])
-                                GPXManager.shared.saveLocationData(loadedGpxWaypoints, tracks: loadedGpxTracks, forDate: Date())
+                                didAttachSteps = true
+                                return true
                             }
-                        }
+                            return false
+                        }, completion: { success in
+                            if didAttachSteps && success {
+                                self.persistLastPedometerCheckDate(queryEnd)
+                            }
+                            self.isUpdatingStationarySteps = false
+                        })
+                    } else {
+                        self.persistLastPedometerCheckDate(queryEnd)
+                        self.isUpdatingStationarySteps = false
                     }
-                    self.lastPedometerCheckDate = Date()
                 }
             } else {
+                DispatchQueue.main.async {
+                    self.isUpdatingStationarySteps = false
+                }
                 LogManager.shared.logData(context: "LocationManager", content: "Stationary steps update error: \(error?.localizedDescription ?? "unknown error")", verbosity: 2)
             }
         }
@@ -591,22 +628,29 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
         lastAppendCall = appendAttemptTime
         
         let dispatchGroup = DispatchGroup()
+        var fetchedSteps: Int = 0
+        var pedometerErrored: Bool = false
+        var pedometerQueryEnd: Date? = nil
 
         if let startDate = self.lastPedometerCheckDate {
-            dispatchGroup.enter()
-            
-            self.pedometer.queryPedometerData(from: startDate, to: Date()) { data, error in
-                defer {
-                    dispatchGroup.leave()
-                }
+            let queryEnd = Date()
+            if queryEnd > startDate {
+                pedometerQueryEnd = queryEnd
+                dispatchGroup.enter()
                 
-                LogManager.shared.logData(context: "GPXAppend", content: "[\(appendId)] Querying pedometer data from \(startDate) to \(Date()).", verbosity: 4)
-                if let pedometerData = data, error == nil {
-                    self.latestPedometerSteps = pedometerData.numberOfSteps.intValue
-                } else {
-                    print("Pedometer data error: \(error?.localizedDescription ?? "unknown error")")
-                    self.latestPedometerSteps = -1
-                    LogManager.shared.logData(context: "GPXAppend", content: "[\(appendId)] Pedometer data error: \(error?.localizedDescription ?? "unknown error")", verbosity: 2)
+                self.pedometer.queryPedometerData(from: startDate, to: queryEnd) { data, error in
+                    defer {
+                        dispatchGroup.leave()
+                    }
+                    
+                    LogManager.shared.logData(context: "GPXAppend", content: "[\(appendId)] Querying pedometer data from \(startDate) to \(queryEnd).", verbosity: 4)
+                    if let pedometerData = data, error == nil {
+                        fetchedSteps = pedometerData.numberOfSteps.intValue
+                    } else {
+                        print("Pedometer data error: \(error?.localizedDescription ?? "unknown error")")
+                        pedometerErrored = true
+                        LogManager.shared.logData(context: "GPXAppend", content: "[\(appendId)] Pedometer data error: \(error?.localizedDescription ?? "unknown error")", verbosity: 2)
+                    }
                 }
             }
         } else {
@@ -642,35 +686,43 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
         dispatchGroup.notify(queue: .main)
         {
             LogManager.shared.logData(context: "GPXAppend", content: "[\(appendId)] Pedometer query finished. Proceeding with GPX file operations.", verbosity: 4)
-            GPXManager.shared.loadFile(forDate: Date()) 
-            {   loadedGpxWaypoints, loadedGpxTracks in
-               
-                var gpxTracks = loadedGpxTracks
-                var gpxWaypoints = loadedGpxWaypoints
-                
-                var stepsExtensionData: [String: String] = [:]
-                if self.latestPedometerSteps > 0
-                {
-                    stepsExtensionData["Steps"] = String(self.latestPedometerSteps)
-                    if let lastElement = self.getMostRecentGPXElement(waypoints: gpxWaypoints, tracks: gpxTracks){
-                        GPXUtils.updateExtension(for: lastElement, with: stepsExtensionData)
-                        LogManager.shared.logData(context: "GPXAppend", content: "[\(appendId)] Added 'Steps' extension to last element: \(String(describing: lastElement.time)).", verbosity: 4)
+            let saveDate = Date()
+            var didConsumeSteps = false
+            var didFilterRoundTrip = false
+            var shouldCancelUnknownPlaceNotification = false
+            var waypointForUnknownNotification: GPXWaypoint? = nil
+            var reverseGeocodeTarget: (time: Date?, coord: CLLocationCoordinate2D)? = nil
+            var shouldRefreshUnknownTrackNotificationAfterAutoMerge = false
+            var pendingRuleEvaluation: (track: GPXTrack, prevWp: GPXWaypoint?, nextWp: GPXWaypoint)? = nil
+            var shouldNotifyUnknownTracksDirectly = false
+
+            GPXManager.shared.performTransaction(forDate: saveDate, createBackup: false, mutate: { gpxWaypoints, gpxTracks in
+                var unattachedStepsToCarryToNewElement = 0
+                if fetchedSteps > 0 {
+                    if let lastElement = self.getMostRecentGPXElement(waypoints: gpxWaypoints, tracks: gpxTracks) {
+                        let existingSteps = Int(lastElement.extensions?["Steps"].text ?? "0") ?? 0
+                        let combinedSteps = existingSteps + fetchedSteps
+                        GPXUtils.updateExtension(for: lastElement, with: ["Steps": String(combinedSteps)])
+                        didConsumeSteps = true
+                        LogManager.shared.logData(context: "GPXAppend", content: "[\(appendId)] Accumulated 'Steps' (\(existingSteps) + \(fetchedSteps) = \(combinedSteps)) on last element: \(String(describing: lastElement.time)).", verbosity: 4)
+                    } else {
+                        unattachedStepsToCarryToNewElement = fetchedSteps
                     }
-                    self.lastPedometerCheckDate = Date()
-                }
-                else if self.latestPedometerSteps == -1{
-                    stepsExtensionData["Debug"] = "Steps error"
-                    if let lastElement = self.getMostRecentGPXElement(waypoints: gpxWaypoints, tracks: gpxTracks){
-                        GPXUtils.updateExtension(for: lastElement, with: stepsExtensionData)
+                } else if pedometerErrored {
+                    if let lastElement = self.getMostRecentGPXElement(waypoints: gpxWaypoints, tracks: gpxTracks) {
+                        GPXUtils.updateExtension(for: lastElement, with: ["Debug": "Steps error"])
                         LogManager.shared.logData(context: "GPXAppend", content: "[\(appendId)] Added 'Steps error' debug extension to last element: \(String(describing: lastElement.time)).", verbosity: 3)
                     } else {
                         LogManager.shared.logData(context: "GPXAppend", content: "[\(appendId)] Could not add 'Steps error' debug extension: No last element found.", verbosity: 2)
                     }
+                } else if pedometerQueryEnd != nil {
+                    // 0 steps in queried interval; safe to advance check date
+                    didConsumeSteps = true
                 }
 
                 if type == .moving
                 {
-                    self.cancelUnknownPlaceCheckInNotification()
+                    shouldCancelUnknownPlaceNotification = true
                     let newTrackPoint = GPXTrackPoint(
                         latitude: location.coordinate.latitude.roundedTo5DecimalPlaces(),
                         longitude: location.coordinate.longitude.roundedTo5DecimalPlaces()
@@ -685,6 +737,10 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
                         GPXExtensionKey.courseAccuracy.rawValue: String(location.courseAccuracy.roundedTo5DecimalPlaces()),
                         GPXExtensionKey.timezoneOffset.rawValue: String(TimeZone.current.secondsFromGMT())
                     ]
+                    if unattachedStepsToCarryToNewElement > 0 {
+                        customExtensionData[GPXExtensionKey.steps.rawValue] = String(unattachedStepsToCarryToNewElement)
+                        didConsumeSteps = true
+                    }
                     
                     if location.speedAccuracy != -1 {
                         customExtensionData[GPXExtensionKey.speed.rawValue] = String(location.speed.roundedTo5DecimalPlaces())
@@ -708,7 +764,6 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
                         
                         let totalEvents = Double(eventsToUse.count)
                         
-                        // At least 30% rule for cycling and running
                         let cyclingCount = eventsToUse.filter { $0.cycling }.count
                         let runningCount = eventsToUse.filter { $0.running }.count
                         
@@ -719,7 +774,6 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
                             isRunning = true
                         }
                         
-                        // Majority rule for walking and automotive
                         let walkingCount = eventsToUse.filter { $0.walking }.count
                         let automotiveCount = eventsToUse.filter { $0.automotive }.count
                         
@@ -787,9 +841,10 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
                         }
                     }
                     
+                    let latestWaypointTime = gpxWaypoints.compactMap(\.time).max() ?? Date.distantPast
                     if let lastTrack = gpxTracks.last, 
                         let lastSegment = lastTrack.segments.last,
-                        lastSegment.points.last?.time ?? Date.distantFuture > gpxWaypoints.last?.time ?? Date.distantPast
+                        (lastSegment.points.last?.time ?? Date.distantFuture) > latestWaypointTime
                     {
                         let modifiedLastTrack = lastTrack
                         let modifiedLastSegment = lastSegment
@@ -834,7 +889,6 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
                         gpxTracks[gpxTracks.count - 1] = modifiedLastTrack
                         
                     } else {
-                        // No tracks or segments found, or the last track was earlier than the last point so create and add a new track and segment
                         let newSegment = GPXTrackSegment()
                         
                         let settings = SettingsManager.shared
@@ -845,7 +899,7 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
                             let wpLon = lastSkipped.coordinate.longitude
                             var wpTime = lastSkipped.timestamp
                             
-                            if let lastVisitTime = gpxWaypoints.last?.time, lastVisitTime > wpTime {
+                            if let lastVisitTime = gpxWaypoints.compactMap(\.time).max(), lastVisitTime > wpTime {
                                 wpTime = lastVisitTime
                             }
                             let startOfToday = Calendar.current.startOfDay(for: Date())
@@ -916,6 +970,7 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
                             maximumUnknownPoints: settings.automaticMergeUnknownTrackMaxPoints,
                             minimumKnownPoints: settings.automaticMergeKnownTrackMinimumPoints
                        ) {
+                        shouldRefreshUnknownTrackNotificationAfterAutoMerge = true
                         LogManager.shared.logData(
                             context: "AutomaticTrackMerge",
                             content: "[\(appendId)] Merged \(mergeResult.unknownPointCount)-point unknown track into \(mergeResult.knownType) track after it reached \(mergeResult.knownPointCount) known points.",
@@ -933,15 +988,8 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
                     
                     switch filterResult {
                     case .roundTripFiltered:
-                        GPXManager.shared.saveLocationData(gpxWaypoints, tracks: gpxTracks, forDate: Date())
-                        if let userDefaults = UserDefaults(suiteName: "group.DeltaCygniLabs.Life2Gpx") {
-                            userDefaults.set(Date.now, forKey: "lastUpdateTimestamp")
-                            userDefaults.set(type.rawValue, forKey: "lastUpdateType")
-                            userDefaults.synchronize()
-                            self.dataHasBeenUpdated = true
-                            self.lastUpdateTimestamp = Date.now
-                        }
-                        return
+                        didFilterRoundTrip = true
+                        return true
                     case .notFiltered, .filteredBeforeFirstWaypoint(_):
                         break
                     }
@@ -959,83 +1007,30 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
                         newWaypoint.time = max(location.timestamp, startOfToday)
                     }
                     newWaypoint.elevation = location.altitude.roundedTo5DecimalPlaces()
+
+                    var baseExtensionData: [String: String] = [
+                        GPXExtensionKey.horizontalPrecision.rawValue: String(location.horizontalAccuracy.roundedTo5DecimalPlaces()),
+                        GPXExtensionKey.verticalPrecision.rawValue: String(location.verticalAccuracy.roundedTo5DecimalPlaces()),
+                        GPXExtensionKey.timezoneOffset.rawValue: String(TimeZone.current.secondsFromGMT())
+                    ]
+                    if unattachedStepsToCarryToNewElement > 0 {
+                        baseExtensionData[GPXExtensionKey.steps.rawValue] = String(unattachedStepsToCarryToNewElement)
+                        didConsumeSteps = true
+                    }
+                    if debug != "" {
+                        baseExtensionData[GPXExtensionKey.debug.rawValue] = debug
+                    }
+                    let baseExtensions = GPXExtensions()
+                    baseExtensions.append(at: nil, contents: baseExtensionData)
+                    newWaypoint.extensions = baseExtensions
                     
                     if let matchingPlace = PlaceManager.shared.findPlaceAtCoordinates(for: location.coordinate) {
-                        self.cancelUnknownPlaceCheckInNotification()
-                        newWaypoint.name = matchingPlace.name
-                        
-                        var customExtensionData: [String: String] = [
-                            GPXExtensionKey.horizontalPrecision.rawValue: String(location.horizontalAccuracy.roundedTo5DecimalPlaces()),
-                            GPXExtensionKey.verticalPrecision.rawValue: String(location.verticalAccuracy.roundedTo5DecimalPlaces()),
-                            GPXExtensionKey.placeId.rawValue: matchingPlace.placeId,
-                            GPXExtensionKey.timezoneOffset.rawValue: String(TimeZone.current.secondsFromGMT())
-                        ]
-                        
-                        if let address = matchingPlace.streetAddress {
-                            customExtensionData[GPXExtensionKey.address.rawValue] = address
-                        }
-                        if let fbId = matchingPlace.facebookPlaceId {
-                            customExtensionData[GPXExtensionKey.facebookPlaceId.rawValue] = fbId
-                        }
-                        if let mapboxId = matchingPlace.mapboxPlaceId {
-                            customExtensionData[GPXExtensionKey.mapboxPlaceId.rawValue] = mapboxId
-                        }
-                        if let foursquareId = matchingPlace.foursquareVenueId {
-                            customExtensionData[GPXExtensionKey.foursquareVenueId.rawValue] = foursquareId
-                        }
-                        
-                        if debug != "" {
-                            customExtensionData[GPXExtensionKey.debug.rawValue] = debug
-                        }
-                        
-                        let extensions = GPXExtensions()
-                        extensions.append(at: nil, contents: customExtensionData)
-                        newWaypoint.extensions = extensions
+                        shouldCancelUnknownPlaceNotification = true
+                        _ = GPXUtils.updateWaypointMetadataFromPlace(updatedWaypoint: newWaypoint, place: matchingPlace)
                     } else {
-                        var customExtensionData: [String: String] = [
-                            GPXExtensionKey.horizontalPrecision.rawValue: String(location.horizontalAccuracy.roundedTo5DecimalPlaces()),
-                            GPXExtensionKey.verticalPrecision.rawValue: String(location.verticalAccuracy.roundedTo5DecimalPlaces()),
-                            GPXExtensionKey.timezoneOffset.rawValue: String(TimeZone.current.secondsFromGMT())
-                        ]
-                        if debug != "" {
-                            customExtensionData[GPXExtensionKey.debug.rawValue] = debug
-                        }
-                        let extensions = GPXExtensions()
-                        extensions.append(at: nil, contents: customExtensionData)
-                        newWaypoint.extensions = extensions
-                        self.scheduleUnknownPlaceCheckInNotification(for: newWaypoint)
-                        
+                        waypointForUnknownNotification = GPXUtils.deepCopyAsWaypoint(newWaypoint)
                         if SettingsManager.shared.autoReverseLookupUnknownVisits {
-                            let waypointTime = newWaypoint.time
-                            let coord = location.coordinate
-                            Task {
-                                if let address = await AddressLookupService.reverseGeocode(coordinate: coord) {
-                                    LogManager.shared.logData(context: "LocationManager", content: "Auto reverse lookup address for unknown visit: \(address)", verbosity: 3)
-                                    let today = Date()
-                                    GPXManager.shared.loadFile(forDate: today) { todayWaypoints, todayTracks in
-                                        var updatedWaypoints = todayWaypoints
-                                        if let idx = updatedWaypoints.firstIndex(where: { wp in
-                                            if let t1 = wp.time, let t2 = waypointTime {
-                                                return abs(t1.timeIntervalSince(t2)) < 2.0
-                                            }
-                                            return abs((wp.latitude ?? 0) - coord.latitude) < 0.0001 && abs((wp.longitude ?? 0) - coord.longitude) < 0.0001
-                                        }) {
-                                            let ext = updatedWaypoints[idx].extensions ?? GPXExtensions()
-                                            var dict: [String: String] = [:]
-                                            for child in ext.children {
-                                                if let text = child.text {
-                                                    dict[child.name] = text
-                                                }
-                                            }
-                                            dict[GPXExtensionKey.address.rawValue] = address
-                                            let newExt = GPXExtensions()
-                                            newExt.append(at: nil, contents: dict)
-                                            updatedWaypoints[idx].extensions = newExt
-                                            GPXManager.shared.saveLocationData(updatedWaypoints, tracks: todayTracks, forDate: today)
-                                        }
-                                    }
-                                }
-                            }
+                            reverseGeocodeTarget = (newWaypoint.time, location.coordinate)
                         }
                     }
                     
@@ -1044,29 +1039,77 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
                     if let lastTrack = gpxTracks.last {
                         let hasWorkoutType = lastTrack.segments.flatMap({ $0.points }).contains(where: { $0.extensions?[GPXExtensionKey.workoutType.rawValue].text != nil })
                         if !hasWorkoutType {
-                            let prevWp = gpxWaypoints.count > 1 ? gpxWaypoints[gpxWaypoints.count - 2] : nil
-                            ActivityRulesManager.shared.evaluateAndUpdate(track: lastTrack, previousWaypoint: prevWp, nextWaypoint: newWaypoint, date: Date())
-                        } else {
-                            NotificationManager.shared.checkAndNotifyUnknownTracks(tracks: gpxTracks, forDate: Date())
+                            let prevWp = gpxWaypoints.count > 1 ? GPXUtils.deepCopyAsWaypoint(gpxWaypoints[gpxWaypoints.count - 2]) : nil
+                            pendingRuleEvaluation = (
+                                track: GPXUtils.deepCopyTrack(lastTrack),
+                                prevWp: prevWp,
+                                nextWp: GPXUtils.deepCopyAsWaypoint(newWaypoint)
+                            )
+                        } else if NotificationManager.isUnknownTrack(lastTrack) {
+                            shouldNotifyUnknownTracksDirectly = true
+                        }
+                    }
+                }
+                return true
+            }, completion: { success in
+                if didConsumeSteps && success, let queryEnd = pedometerQueryEnd {
+                    self.persistLastPedometerCheckDate(queryEnd)
+                }
+
+                if shouldCancelUnknownPlaceNotification {
+                    self.cancelUnknownPlaceCheckInNotification()
+                }
+                if let unknownWp = waypointForUnknownNotification {
+                    self.scheduleUnknownPlaceCheckInNotification(for: unknownWp)
+                }
+                if let target = reverseGeocodeTarget {
+                    let waypointTime = target.time
+                    let coord = target.coord
+                    Task {
+                        if let address = await AddressLookupService.reverseGeocode(coordinate: coord) {
+                            LogManager.shared.logData(context: "LocationManager", content: "Auto reverse lookup address for unknown visit: \(address)", verbosity: 3)
+                            GPXManager.shared.performTransaction(forDate: saveDate, createBackup: false, mutate: { todayWaypoints, _ in
+                                if let idx = todayWaypoints.firstIndex(where: { wp in
+                                    if let t1 = wp.time, let t2 = waypointTime {
+                                        return abs(t1.timeIntervalSince(t2)) < 2.0
+                                    }
+                                    return abs((wp.latitude ?? 0) - coord.latitude) < 0.0001 && abs((wp.longitude ?? 0) - coord.longitude) < 0.0001
+                                }) {
+                                    GPXUtils.updateExtension(for: todayWaypoints[idx], with: [GPXExtensionKey.address.rawValue: address])
+                                    return true
+                                }
+                                return false
+                            })
                         }
                     }
                 }
 
-                GPXManager.shared.saveLocationData(gpxWaypoints, tracks: gpxTracks, forDate: Date())
-                if debug == "Midnight Update" {
+                if shouldRefreshUnknownTrackNotificationAfterAutoMerge {
+                    NotificationManager.shared.updateOrCancelUnknownTrackNotification(forDate: saveDate)
+                }
+
+                // Evaluate activity rules AFTER the GPX file has been saved to disk so there is zero save-vs-evaluate race!
+                if let eval = pendingRuleEvaluation {
+                    ActivityRulesManager.shared.evaluateAndUpdate(
+                        track: eval.track,
+                        previousWaypoint: eval.prevWp,
+                        nextWaypoint: eval.nextWp,
+                        date: saveDate,
+                        createBackup: false
+                    )
+                } else if shouldNotifyUnknownTracksDirectly {
+                    NotificationManager.shared.checkAndNotifyUnknownTracks(forDate: saveDate)
+                }
+
+                if !didFilterRoundTrip && debug == "Midnight Update" {
                     self.isMidnightUpdateInProgress = false
                 }
-                if let userDefaults = UserDefaults(suiteName: "group.DeltaCygniLabs.Life2Gpx") {
-                    userDefaults.set(Date.now, forKey: "lastUpdateTimestamp")
-                    userDefaults.set(type.rawValue, forKey: "lastUpdateType")
-                    userDefaults.synchronize()
-                    self.dataHasBeenUpdated = true
-                    self.lastUpdateTimestamp = Date.now
-                    LogManager.shared.logData(context: "GPXAppend", content: "[\(appendId)] Successfully appended point. Type: \(type.rawValue). Updated self.lastUpdateTimestamp to \(String(describing: self.lastUpdateTimestamp)).", verbosity: 3)
-                } else {
-                    LogManager.shared.logData(context: "GPXAppend", content: "[\(appendId)] Failed to get UserDefaults.", verbosity: 2)
-                }
-            }
+                let now = Date.now
+                self.updateSharedTrackingState(timestamp: now, type: type)
+                self.dataHasBeenUpdated = true
+                self.lastUpdateTimestamp = now
+                LogManager.shared.logData(context: "GPXAppend", content: "[\(appendId)] Successfully appended point. Type: \(type.rawValue). Updated self.lastUpdateTimestamp to \(String(describing: self.lastUpdateTimestamp)).", verbosity: 3)
+            })
         }
     }
 
@@ -1077,8 +1120,7 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
             DispatchQueue.main.async {
                 iCloudBackupManager.shared.checkAndRunBackupIfNeeded()
                 WorkoutManager.shared.syncWorkoutsToGPX()
-                NotificationManager.shared.checkDailyRecapNotifications()
-                NotificationManager.shared.scheduleOrUpdateDailyRecapNotifications()
+                NotificationManager.shared.refreshDailyRecapNotifications()
             }
         }
     }
@@ -1166,32 +1208,30 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     }
 
     func getMostRecentGPXElement(waypoints: [GPXWaypoint], tracks: [GPXTrack]) -> (GPXWaypoint?) {
-        let lastWaypoint = waypoints.last
-        let lastTrackPoint = tracks.last?.segments.last?.points.last
-
         var mostRecentElement: GPXWaypoint? = nil
         var mostRecentTime: Date? = nil
         var elementType: String = "None"
 
-        if let waypointTime = lastWaypoint?.time, let trackpointTime = lastTrackPoint?.time {
-            if waypointTime > trackpointTime {
-                mostRecentElement = lastWaypoint
-                mostRecentTime = waypointTime
+        for wp in waypoints {
+            if let time = wp.time, mostRecentTime == nil || time > mostRecentTime! {
+                mostRecentElement = wp
+                mostRecentTime = time
                 elementType = "Waypoint"
-            } else {
-                mostRecentElement = lastTrackPoint
-                mostRecentTime = trackpointTime
-                elementType = "TrackPoint"
             }
-        } else if let waypointTime = lastWaypoint?.time {
-            mostRecentElement = lastWaypoint
-            mostRecentTime = waypointTime
-            elementType = "Waypoint"
-        } else if let trackpointTime = lastTrackPoint?.time {
-            mostRecentElement = lastTrackPoint
-            mostRecentTime = trackpointTime
-            elementType = "TrackPoint"
         }
+
+        for track in tracks {
+            for segment in track.segments {
+                for point in segment.points {
+                    if let time = point.time, mostRecentTime == nil || time >= mostRecentTime! {
+                        mostRecentElement = point
+                        mostRecentTime = time
+                        elementType = "TrackPoint"
+                    }
+                }
+            }
+        }
+
         LogManager.shared.logData(context: "GPXUtil", content: "getMostRecentGPXElement found: Type: \(elementType), Time: \(String(describing: mostRecentTime)).", verbosity: 5)
         return mostRecentElement
     }

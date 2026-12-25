@@ -8,11 +8,24 @@ class NotificationManager: ObservableObject {
     
     @Published var pendingUnknownPlaceUserInfo: [AnyHashable: Any]? = nil
     @Published var pendingUnknownTrackUserInfo: [AnyHashable: Any]? = nil
+    @Published var pendingDailyRecapDate: Date? = nil
+    private var lastNotificationNavigationDate: Date? = nil
+
+    var hasRecentOrPendingNotificationNavigation: Bool {
+        if pendingUnknownPlaceUserInfo != nil || pendingUnknownTrackUserInfo != nil || pendingDailyRecapDate != nil {
+            return true
+        }
+        if let lastNav = lastNotificationNavigationDate, Date().timeIntervalSince(lastNav) < 5.0 {
+            return true
+        }
+        return false
+    }
     
     private init() {}
     
     func handleNotificationTap(userInfo: [AnyHashable: Any]) {
         DispatchQueue.main.async {
+            self.lastNotificationNavigationDate = Date()
             self.pendingUnknownPlaceUserInfo = userInfo
             NotificationCenter.default.post(name: .openEditVisitForUnknownPlace, object: nil, userInfo: userInfo)
         }
@@ -20,8 +33,21 @@ class NotificationManager: ObservableObject {
 
     func handleUnknownTrackNotificationTap(userInfo: [AnyHashable: Any]) {
         DispatchQueue.main.async {
+            self.lastNotificationNavigationDate = Date()
             self.pendingUnknownTrackUserInfo = userInfo
             NotificationCenter.default.post(name: .openEditTrackForUnknownTrack, object: nil, userInfo: userInfo)
+        }
+    }
+
+    func handleDailyRecapNotificationTap(date: Date) {
+        DispatchQueue.main.async {
+            self.lastNotificationNavigationDate = Date()
+            self.pendingDailyRecapDate = date
+            NotificationCenter.default.post(
+                name: .openDayFromNotification,
+                object: nil,
+                userInfo: ["fileDateTimestamp": date.timeIntervalSince1970]
+            )
         }
     }
 
@@ -58,7 +84,11 @@ class NotificationManager: ObservableObject {
         guard let placeId = waypoint.extensions?["PlaceId"].text?.trimmingCharacters(in: .whitespacesAndNewlines), !placeId.isEmpty else {
             return true
         }
-        return placeId == "-1"
+        if placeId == "-1" {
+            let name = waypoint.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return name.isEmpty
+        }
+        return false
     }
 
     struct DailyRecapData {
@@ -194,7 +224,8 @@ class NotificationManager: ObservableObject {
         return "\(placesText) and \(tracksText)"
     }
 
-    func scheduleOrUpdateDailyRecapNotifications() {
+    /// Single-pass daily recap refresh: evaluates overdue recaps and schedules upcoming ones without cancelling freshly queued immediate notifications or parsing GPX twice.
+    func refreshDailyRecapNotifications() {
         let settings = SettingsManager.shared
         guard settings.dailyActivityRecapEnabled || settings.dailyUnknownItemsRecapEnabled else {
             cancelDailyActivityRecapNotification()
@@ -202,53 +233,90 @@ class NotificationManager: ObservableObject {
             return
         }
 
-        GPXManager.shared.loadFile(forDate: Date()) { [weak self] waypoints, tracks in
+        let today = Date()
+        GPXManager.shared.loadFile(forDate: today) { [weak self] waypoints, tracks in
             guard let self = self else { return }
             let recapData = Self.extractDailyRecapData(waypoints: waypoints, tracks: tracks)
-            self.scheduleRecapNotifications(with: recapData)
+            self.evaluateAndScheduleRecapNotifications(with: recapData, now: today)
         }
     }
 
-    private func scheduleRecapNotifications(with recapData: DailyRecapData) {
+    func scheduleOrUpdateDailyRecapNotifications() {
+        refreshDailyRecapNotifications()
+    }
+
+    func checkDailyRecapNotifications() {
+        refreshDailyRecapNotifications()
+    }
+
+    private func evaluateAndScheduleRecapNotifications(with recapData: DailyRecapData, now: Date) {
         let settings = SettingsManager.shared
+        let calendar = Calendar.autoupdatingCurrent
         let center = UNUserNotificationCenter.current()
-        let now = Date()
 
         if settings.dailyActivityRecapEnabled {
+            let alreadySentToday = settings.lastDailyActivityRecapDate != nil && calendar.isDate(settings.lastDailyActivityRecapDate!, inSameDayAs: now)
             let body = Self.formatActivityRecapMessage(
                 placesCount: recapData.placesCount,
                 activities: recapData.activities,
                 totalSteps: recapData.totalSteps
             )
-            scheduleDailyNotification(
-                identifier: "DailyActivityRecap",
-                title: "Daily Activity Recap",
-                body: body,
-                time: settings.dailyActivityRecapTime,
-                lastSentDate: settings.lastDailyActivityRecapDate,
-                now: now,
-                center: center
-            )
+            if !alreadySentToday, let targetDate = Self.targetDateForToday(time: settings.dailyActivityRecapTime, now: now) {
+                if now >= targetDate {
+                    // Mark immediately on main thread before async center.add so concurrent refreshes won't duplicate or cancel it
+                    SettingsManager.shared.lastDailyActivityRecapDate = now
+                    sendImmediateRecapNotification(
+                        identifier: "DailyActivityRecap",
+                        title: "Daily Activity Recap",
+                        body: body,
+                        fileDate: now
+                    )
+                } else {
+                    scheduleDailyNotification(
+                        identifier: "DailyActivityRecap",
+                        title: "Daily Activity Recap",
+                        body: body,
+                        time: settings.dailyActivityRecapTime,
+                        now: now,
+                        center: center
+                    )
+                }
+            }
         } else {
             cancelDailyActivityRecapNotification()
         }
 
         if settings.dailyUnknownItemsRecapEnabled {
-            if let body = Self.formatUnknownItemsRecapMessage(
-                unknownPlacesCount: recapData.unknownPlacesCount,
-                unknownTracksCount: recapData.unknownTracksCount
-            ) {
-                scheduleDailyNotification(
-                    identifier: "DailyUnknownItemsRecap",
-                    title: "Daily Unknown Items Recap",
-                    body: body,
-                    time: settings.dailyUnknownItemsRecapTime,
-                    lastSentDate: settings.lastDailyUnknownItemsRecapDate,
-                    now: now,
-                    center: center
-                )
-            } else {
-                cancelDailyUnknownItemsRecapNotification()
+            let alreadySentToday = settings.lastDailyUnknownItemsRecapDate != nil && calendar.isDate(settings.lastDailyUnknownItemsRecapDate!, inSameDayAs: now)
+            if !alreadySentToday, let targetDate = Self.targetDateForToday(time: settings.dailyUnknownItemsRecapTime, now: now) {
+                if let body = Self.formatUnknownItemsRecapMessage(
+                    unknownPlacesCount: recapData.unknownPlacesCount,
+                    unknownTracksCount: recapData.unknownTracksCount
+                ) {
+                    if now >= targetDate {
+                        SettingsManager.shared.lastDailyUnknownItemsRecapDate = now
+                        sendImmediateRecapNotification(
+                            identifier: "DailyUnknownItemsRecap",
+                            title: "Daily Unknown Items Recap",
+                            body: body,
+                            fileDate: now
+                        )
+                    } else {
+                        scheduleDailyNotification(
+                            identifier: "DailyUnknownItemsRecap",
+                            title: "Daily Unknown Items Recap",
+                            body: body,
+                            time: settings.dailyUnknownItemsRecapTime,
+                            now: now,
+                            center: center
+                        )
+                    }
+                } else {
+                    cancelDailyUnknownItemsRecapNotification()
+                    if now >= targetDate {
+                        SettingsManager.shared.lastDailyUnknownItemsRecapDate = now
+                    }
+                }
             }
         } else {
             cancelDailyUnknownItemsRecapNotification()
@@ -260,110 +328,37 @@ class NotificationManager: ObservableObject {
         title: String,
         body: String,
         time: Date,
-        lastSentDate: Date?,
         now: Date,
         center: UNUserNotificationCenter
     ) {
         center.removePendingNotificationRequests(withIdentifiers: [identifier])
 
-        let calendar = Calendar.current
+        let calendar = Calendar.autoupdatingCurrent
         let timeComponents = calendar.dateComponents([.hour, .minute], from: time)
-        var todayComponents = calendar.dateComponents([.year, .month, .day], from: now)
-        todayComponents.hour = timeComponents.hour
-        todayComponents.minute = timeComponents.minute
-        todayComponents.second = 0
-
-        guard let targetDateToday = calendar.date(from: todayComponents) else { return }
-
-        let alreadySentToday = lastSentDate != nil && calendar.isDate(lastSentDate!, inSameDayAs: now)
+        var matchingComponents = calendar.dateComponents([.year, .month, .day], from: now)
+        matchingComponents.hour = timeComponents.hour
+        matchingComponents.minute = timeComponents.minute
+        matchingComponents.second = 0
 
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
         content.sound = .default
         content.interruptionLevel = .active
+        content.userInfo = ["fileDateTimestamp": calendar.startOfDay(for: now).timeIntervalSince1970]
 
-        if !alreadySentToday && now < targetDateToday {
-            var matchingComponents = DateComponents()
-            matchingComponents.hour = timeComponents.hour
-            matchingComponents.minute = timeComponents.minute
-            let trigger = UNCalendarNotificationTrigger(dateMatching: matchingComponents, repeats: false)
-            let request = UNNotificationRequest(identifier: identifier, content: content, trigger: trigger)
-            center.add(request) { error in
-                if let error = error {
-                    LogManager.shared.logData(context: "NotificationManager", content: "Error scheduling \(identifier): \(error.localizedDescription)", verbosity: 2)
-                } else {
-                    LogManager.shared.logData(context: "NotificationManager", content: "Scheduled \(identifier) for today at \(timeComponents.hour ?? 0):\(timeComponents.minute ?? 0).", verbosity: 3)
-                }
-            }
-        } else if alreadySentToday {
-            // Already sent today; schedule for tomorrow's recurring trigger
-            var matchingComponents = DateComponents()
-            matchingComponents.hour = timeComponents.hour
-            matchingComponents.minute = timeComponents.minute
-            let trigger = UNCalendarNotificationTrigger(dateMatching: matchingComponents, repeats: true)
-            let request = UNNotificationRequest(identifier: identifier, content: content, trigger: trigger)
-            center.add(request) { _ in }
-        }
-    }
-
-    func checkDailyRecapNotifications() {
-        let settings = SettingsManager.shared
-        guard settings.dailyActivityRecapEnabled || settings.dailyUnknownItemsRecapEnabled else { return }
-
-        GPXManager.shared.loadFile(forDate: Date()) { [weak self] waypoints, tracks in
-            guard let self = self else { return }
-            let recapData = Self.extractDailyRecapData(waypoints: waypoints, tracks: tracks)
-            self.evaluateAndSendDueRecapNotifications(recapData: recapData)
-        }
-    }
-
-    private func evaluateAndSendDueRecapNotifications(recapData: DailyRecapData) {
-        let settings = SettingsManager.shared
-        let calendar = Calendar.current
-        let now = Date()
-
-        if settings.dailyActivityRecapEnabled {
-            let alreadySentToday = settings.lastDailyActivityRecapDate != nil && calendar.isDate(settings.lastDailyActivityRecapDate!, inSameDayAs: now)
-            if !alreadySentToday, let targetDate = Self.targetDateForToday(time: settings.dailyActivityRecapTime), now >= targetDate {
-                let body = Self.formatActivityRecapMessage(
-                    placesCount: recapData.placesCount,
-                    activities: recapData.activities,
-                    totalSteps: recapData.totalSteps
-                )
-                sendImmediateRecapNotification(
-                    identifier: "DailyActivityRecap",
-                    title: "Daily Activity Recap",
-                    body: body
-                ) {
-                    SettingsManager.shared.lastDailyActivityRecapDate = Date()
-                }
-            }
-        }
-
-        if settings.dailyUnknownItemsRecapEnabled {
-            let alreadySentToday = settings.lastDailyUnknownItemsRecapDate != nil && calendar.isDate(settings.lastDailyUnknownItemsRecapDate!, inSameDayAs: now)
-            if !alreadySentToday, let targetDate = Self.targetDateForToday(time: settings.dailyUnknownItemsRecapTime), now >= targetDate {
-                if let body = Self.formatUnknownItemsRecapMessage(
-                    unknownPlacesCount: recapData.unknownPlacesCount,
-                    unknownTracksCount: recapData.unknownTracksCount
-                ) {
-                    sendImmediateRecapNotification(
-                        identifier: "DailyUnknownItemsRecap",
-                        title: "Daily Unknown Items Recap",
-                        body: body
-                    ) {
-                        SettingsManager.shared.lastDailyUnknownItemsRecapDate = Date()
-                    }
-                } else {
-                    // No unknown items today; mark sent for today to avoid re-evaluating repeatedly
-                    SettingsManager.shared.lastDailyUnknownItemsRecapDate = Date()
-                }
+        let trigger = UNCalendarNotificationTrigger(dateMatching: matchingComponents, repeats: false)
+        let request = UNNotificationRequest(identifier: identifier, content: content, trigger: trigger)
+        center.add(request) { error in
+            if let error = error {
+                LogManager.shared.logData(context: "NotificationManager", content: "Error scheduling \(identifier): \(error.localizedDescription)", verbosity: 2)
+            } else {
+                LogManager.shared.logData(context: "NotificationManager", content: "Scheduled \(identifier) for today at \(timeComponents.hour ?? 0):\(timeComponents.minute ?? 0).", verbosity: 3)
             }
         }
     }
 
-    private func sendImmediateRecapNotification(identifier: String, title: String, body: String, completion: @escaping () -> Void) {
+    private func sendImmediateRecapNotification(identifier: String, title: String, body: String, fileDate: Date) {
         let center = UNUserNotificationCenter.current()
         center.removePendingNotificationRequests(withIdentifiers: [identifier])
 
@@ -372,6 +367,7 @@ class NotificationManager: ObservableObject {
         content.body = body
         content.sound = .default
         content.interruptionLevel = .active
+        content.userInfo = ["fileDateTimestamp": Calendar.autoupdatingCurrent.startOfDay(for: fileDate).timeIntervalSince1970]
 
         let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 1, repeats: false)
         let request = UNNotificationRequest(identifier: identifier, content: content, trigger: trigger)
@@ -381,16 +377,13 @@ class NotificationManager: ObservableObject {
                 LogManager.shared.logData(context: "NotificationManager", content: "Error sending immediate \(identifier): \(error.localizedDescription)", verbosity: 2)
             } else {
                 LogManager.shared.logData(context: "NotificationManager", content: "Delivered immediate \(identifier).", verbosity: 3)
-                DispatchQueue.main.async {
-                    completion()
-                }
             }
         }
     }
 
-    private static func targetDateForToday(time: Date) -> Date? {
-        let calendar = Calendar.current
-        var targetComponents = calendar.dateComponents([.year, .month, .day], from: Date())
+    private static func targetDateForToday(time: Date, now: Date = Date()) -> Date? {
+        let calendar = Calendar.autoupdatingCurrent
+        var targetComponents = calendar.dateComponents([.year, .month, .day], from: now)
         let timeComponents = calendar.dateComponents([.hour, .minute], from: time)
         targetComponents.hour = timeComponents.hour
         targetComponents.minute = timeComponents.minute
@@ -464,6 +457,17 @@ class NotificationManager: ObservableObject {
         }
     }
 
+    /// Cancels any active UnknownTrackType notification if zero unknown tracks remain for the day, without re-notifying for older unresolved tracks.
+    func updateOrCancelUnknownTrackNotification(forDate date: Date) {
+        GPXManager.shared.loadFile(forDate: date) { [weak self] _, tracks in
+            guard let self = self else { return }
+            let remainingUnknownCount = tracks.filter { Self.isUnknownTrack($0) }.count
+            if remainingUnknownCount == 0 {
+                self.cancelUnknownTrackNotification()
+            }
+        }
+    }
+
     func cancelUnknownTrackNotification() {
         let center = UNUserNotificationCenter.current()
         center.removePendingNotificationRequests(withIdentifiers: ["UnknownTrackType"])
@@ -475,5 +479,6 @@ class NotificationManager: ObservableObject {
 extension Notification.Name {
     static let openEditVisitForUnknownPlace = Notification.Name("openEditVisitForUnknownPlace")
     static let openEditTrackForUnknownTrack = Notification.Name("openEditTrackForUnknownTrack")
+    static let openDayFromNotification = Notification.Name("openDayFromNotification")
     static let gpxSaveFailed = Notification.Name("gpxSaveFailed")
 }
