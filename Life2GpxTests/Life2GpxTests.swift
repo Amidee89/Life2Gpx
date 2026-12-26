@@ -304,6 +304,302 @@ final class Life2GpxTests: XCTestCase {
         XCTAssertEqual(clampedTime, startOfDay)
     }
 
+    func testTrackingStartupLatestAnchorAndBootstrapResolution() {
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+        let earlyTrack = makeTrack(type: "walking", pointCount: 2, startingAt: t0.addingTimeInterval(-300))
+        let homeWaypoint = GPXWaypoint(latitude: 60.1699, longitude: 24.9384)
+        homeWaypoint.time = t0
+        GPXUtils.updateExtension(for: homeWaypoint, with: [GPXExtensionKey.placeId.rawValue: "home_place_1"])
+
+        // 1) Waypoint more recent than track -> stationary anchor with PlaceId
+        let anchorAfterHome = TrackingStartupPolicy.latestAnchor(waypoints: [homeWaypoint], tracks: [earlyTrack])
+        XCTAssertEqual(anchorAfterHome?.type, .stationary)
+        XCTAssertEqual(anchorAfterHome?.placeId, "home_place_1")
+        XCTAssertEqual(anchorAfterHome?.timestamp, t0)
+
+        // GPX must override stale UserDefaults claiming .moving
+        let staleMovingAnchor = PersistedTrackingAnchor(
+            latitude: 60.17,
+            longitude: 24.94,
+            timestamp: t0.addingTimeInterval(-60),
+            type: .moving,
+            placeId: nil
+        )
+        let stationaryResolution = TrackingStartupPolicy.resolveBootstrapState(
+            latestGPXAnchor: anchorAfterHome,
+            persistedAnchor: staleMovingAnchor,
+            persistedLastUpdateType: .moving
+        )
+        XCTAssertEqual(stationaryResolution.mode, .stationary)
+        XCTAssertEqual(stationaryResolution.anchor, anchorAfterHome)
+        XCTAssertTrue(stationaryResolution.shouldStartStationaryStepsTimer)
+        XCTAssertFalse(stationaryResolution.shouldArmStationaryTimer)
+
+        // 2) Track more recent than waypoint -> moving anchor, arm stationary timer on restart
+        let laterTrack = makeTrack(type: "automotive", pointCount: 2, startingAt: t0.addingTimeInterval(120))
+        let movingAnchor = TrackingStartupPolicy.latestAnchor(waypoints: [homeWaypoint], tracks: [laterTrack])
+        XCTAssertEqual(movingAnchor?.type, .moving)
+        XCTAssertNil(movingAnchor?.placeId)
+
+        let movingResolution = TrackingStartupPolicy.resolveBootstrapState(
+            latestGPXAnchor: movingAnchor,
+            persistedAnchor: nil,
+            persistedLastUpdateType: .stationary
+        )
+        XCTAssertEqual(movingResolution.mode, .moving)
+        XCTAssertTrue(movingResolution.shouldArmStationaryTimer)
+        XCTAssertFalse(movingResolution.shouldStartStationaryStepsTimer)
+
+        // 3) One-time visit ("-1") must NOT be resolved via placeIdLookup; missing PlaceId SHOULD resolve
+        let oneTimeWp = GPXWaypoint(latitude: 60.17, longitude: 24.94)
+        oneTimeWp.time = t0
+        GPXUtils.updateExtension(for: oneTimeWp, with: [GPXExtensionKey.placeId.rawValue: "-1"])
+        var lookupCalled = false
+        let oneTimeAnchor = TrackingStartupPolicy.latestAnchor(
+            waypoints: [oneTimeWp],
+            tracks: [],
+            placeIdLookup: { _ in
+                lookupCalled = true
+                return "home_place_1"
+            }
+        )
+        XCTAssertFalse(lookupCalled, "Sentinel PlaceId -1 must not trigger fallback PlaceManager lookup")
+        XCTAssertNil(oneTimeAnchor?.placeId)
+
+        let unmatchedWp = GPXWaypoint(latitude: 60.17, longitude: 24.94)
+        unmatchedWp.time = t0
+        let lookedUpAnchor = TrackingStartupPolicy.latestAnchor(
+            waypoints: [unmatchedWp],
+            tracks: [],
+            placeIdLookup: { _ in "home_place_1" }
+        )
+        XCTAssertEqual(lookedUpAnchor?.placeId, "home_place_1")
+
+        // 4) Empty GPX defaults to stationary when no persisted state exists
+        let emptyResolution = TrackingStartupPolicy.resolveBootstrapState(
+            latestGPXAnchor: nil,
+            persistedAnchor: nil,
+            persistedLastUpdateType: nil
+        )
+        XCTAssertNil(emptyResolution.anchor)
+        XCTAssertEqual(emptyResolution.mode, .stationary)
+        XCTAssertTrue(emptyResolution.shouldStartStationaryStepsTimer)
+        XCTAssertFalse(emptyResolution.shouldArmStationaryTimer)
+    }
+
+    func testTrackingStartupStaleCachedFixRejection() {
+        let now = Date(timeIntervalSince1970: 1_700_000_600)
+        let savedAt = now.addingTimeInterval(-300) // 5 minutes ago
+
+        // Cached fix from before or equal to last saved waypoint -> stale
+        XCTAssertTrue(TrackingStartupPolicy.isStaleCachedFix(
+            locationTimestamp: savedAt.addingTimeInterval(-10),
+            lastSavedTimestamp: savedAt,
+            now: now
+        ))
+        XCTAssertTrue(TrackingStartupPolicy.isStaleCachedFix(
+            locationTimestamp: savedAt,
+            lastSavedTimestamp: savedAt,
+            now: now
+        ))
+
+        // Fresh fix strictly after last saved waypoint -> valid
+        XCTAssertFalse(TrackingStartupPolicy.isStaleCachedFix(
+            locationTimestamp: savedAt.addingTimeInterval(1),
+            lastSavedTimestamp: savedAt,
+            now: now
+        ))
+
+        // Future-edited waypoint (> now) must NOT lock out current fixes
+        XCTAssertFalse(TrackingStartupPolicy.isStaleCachedFix(
+            locationTimestamp: now,
+            lastSavedTimestamp: now.addingTimeInterval(3600),
+            now: now
+        ))
+
+        // Nil lastSavedTimestamp -> valid
+        XCTAssertFalse(TrackingStartupPolicy.isStaleCachedFix(
+            locationTimestamp: now,
+            lastSavedTimestamp: nil,
+            now: now
+        ))
+    }
+
+    func testTrackingStartupStickyPlaceAndEmptyDayClassification() {
+        // Sticky place suppresses indoor drift while stationary at Home
+        XCTAssertTrue(TrackingStartupPolicy.shouldSuppressMovementInsideStationaryPlace(
+            isStationaryMode: true,
+            stationaryPlaceId: "home_1",
+            matchingPlaceIdsAtNewLocation: ["home_1"],
+            locationSpeed: -1,
+            speedAccuracy: -1,
+            motion: MotionActivitySnapshot(stationary: true, confidence: .high)
+        ))
+
+        // Leaving Home perimeter allows movement immediately
+        XCTAssertFalse(TrackingStartupPolicy.shouldSuppressMovementInsideStationaryPlace(
+            isStationaryMode: true,
+            stationaryPlaceId: "home_1",
+            matchingPlaceIdsAtNewLocation: ["street_cafe"],
+            locationSpeed: 1.2,
+            speedAccuracy: 0.5,
+            motion: MotionActivitySnapshot(walking: true, confidence: .high)
+        ))
+
+        // High-speed / vehicle departure inside a large place (e.g., airport/campus) is NOT suppressed
+        XCTAssertFalse(TrackingStartupPolicy.shouldSuppressMovementInsideStationaryPlace(
+            isStationaryMode: true,
+            stationaryPlaceId: "airport_1",
+            matchingPlaceIdsAtNewLocation: ["airport_1"],
+            locationSpeed: 8.0,
+            speedAccuracy: 1.0,
+            motion: nil
+        ))
+        XCTAssertFalse(TrackingStartupPolicy.shouldSuppressMovementInsideStationaryPlace(
+            isStationaryMode: true,
+            stationaryPlaceId: "airport_1",
+            matchingPlaceIdsAtNewLocation: ["airport_1"],
+            locationSpeed: -1,
+            speedAccuracy: -1,
+            motion: MotionActivitySnapshot(automotive: true, confidence: .high)
+        ))
+
+        // Sentinel "-1" or moving mode never suppresses
+        XCTAssertFalse(TrackingStartupPolicy.shouldSuppressMovementInsideStationaryPlace(
+            isStationaryMode: true,
+            stationaryPlaceId: "-1",
+            matchingPlaceIdsAtNewLocation: ["-1"],
+            locationSpeed: 0,
+            speedAccuracy: 0,
+            motion: nil
+        ))
+        XCTAssertFalse(TrackingStartupPolicy.shouldSuppressMovementInsideStationaryPlace(
+            isStationaryMode: false,
+            stationaryPlaceId: "home_1",
+            matchingPlaceIdsAtNewLocation: ["home_1"],
+            locationSpeed: 0,
+            speedAccuracy: 0,
+            motion: nil
+        ))
+
+        // Empty-day cold start: sitting at Home -> .stationary (even if persistedLastUpdateType was .moving)
+        XCTAssertEqual(
+            TrackingStartupPolicy.initialUpdateTypeForEmptyDay(
+                isInsideKnownPlace: true,
+                persistedLastUpdateType: .moving,
+                locationSpeed: -1,
+                horizontalAccuracy: 15,
+                motion: nil
+            ),
+            .stationary
+        )
+
+        // Empty-day cold start: unknown spot, stationary / no motion -> .stationary
+        XCTAssertEqual(
+            TrackingStartupPolicy.initialUpdateTypeForEmptyDay(
+                isInsideKnownPlace: false,
+                persistedLastUpdateType: nil,
+                locationSpeed: 0.2,
+                horizontalAccuracy: 10,
+                motion: MotionActivitySnapshot(stationary: true, confidence: .medium)
+            ),
+            .stationary
+        )
+
+        // Empty-day cold start: confident walking or accurate speed >= 1.5 m/s -> .moving
+        XCTAssertEqual(
+            TrackingStartupPolicy.initialUpdateTypeForEmptyDay(
+                isInsideKnownPlace: false,
+                persistedLastUpdateType: .stationary,
+                locationSpeed: -1,
+                horizontalAccuracy: 15,
+                motion: MotionActivitySnapshot(walking: true, confidence: .high)
+            ),
+            .moving
+        )
+        XCTAssertEqual(
+            TrackingStartupPolicy.initialUpdateTypeForEmptyDay(
+                isInsideKnownPlace: false,
+                persistedLastUpdateType: .stationary,
+                locationSpeed: 2.0,
+                horizontalAccuracy: 10,
+                motion: nil
+            ),
+            .moving
+        )
+        // Poor-accuracy speed reading (> 50m) must not trigger false moving on cold start
+        XCTAssertEqual(
+            TrackingStartupPolicy.initialUpdateTypeForEmptyDay(
+                isInsideKnownPlace: false,
+                persistedLastUpdateType: .stationary,
+                locationSpeed: 3.0,
+                horizontalAccuracy: 120,
+                motion: nil
+            ),
+            .stationary
+        )
+    }
+
+    func testTrackingStartupSameStationaryAreaCircleAndPolygon() {
+        // Circular place (radius 40m) centered at (60.1700, 24.9400)
+        // ~1 deg lon at lat 60.17 is ~55,400m -> 0.0005 deg ~= 27.7m
+        let center = Center(latitude: 60.1700, longitude: 24.9400)
+        let homeCircle = Place(placeId: "home_circle", name: "Home", center: center, radius: 40)
+
+        let westEdge = CLLocationCoordinate2D(latitude: 60.1700, longitude: 24.9395) // ~28m W of center
+        let eastEdge = CLLocationCoordinate2D(latitude: 60.1700, longitude: 24.9405) // ~28m E of center (~55m from westEdge!)
+        let farEast = CLLocationCoordinate2D(latitude: 60.1700, longitude: 24.9415)  // ~83m E of center
+
+        XCTAssertTrue(
+            TrackingStartupPolicy.isWithinSameStationaryArea(
+                newCoordinate: eastEdge,
+                previousWaypointCoordinate: westEdge,
+                previousPlace: homeCircle,
+                unknownRadius: 100
+            ),
+            "Two points on opposite edges of a 40m circular place must still be treated as the same place"
+        )
+        XCTAssertFalse(
+            TrackingStartupPolicy.isWithinSameStationaryArea(
+                newCoordinate: farEast,
+                previousWaypointCoordinate: westEdge,
+                previousPlace: homeCircle,
+                unknownRadius: 100
+            )
+        )
+
+        // Polygon place whose corner extends beyond its small nominal radius (15m)
+        let poly = [
+            Center(latitude: 60.1695, longitude: 24.9390),
+            Center(latitude: 60.1695, longitude: 24.9410),
+            Center(latitude: 60.1705, longitude: 24.9410),
+            Center(latitude: 60.1705, longitude: 24.9390),
+        ]
+        let homePoly = Place(
+            placeId: "home_poly",
+            name: "Home Polygon",
+            center: center,
+            radius: 15,
+            perimeterPolygonPoints: poly
+        )
+        let insidePolyCorner = CLLocationCoordinate2D(latitude: 60.1704, longitude: 24.9408) // > 45m from center, inside polygon
+        let outsidePoly = CLLocationCoordinate2D(latitude: 60.1710, longitude: 24.9420)
+
+        XCTAssertTrue(TrackingStartupPolicy.isWithinSameStationaryArea(
+            newCoordinate: insidePolyCorner,
+            previousWaypointCoordinate: westEdge,
+            previousPlace: homePoly,
+            unknownRadius: 100
+        ))
+        XCTAssertFalse(TrackingStartupPolicy.isWithinSameStationaryArea(
+            newCoordinate: outsidePoly,
+            previousWaypointCoordinate: westEdge,
+            previousPlace: homePoly,
+            unknownRadius: 100
+        ))
+    }
+
     func testCoordinateConverterMainlandChinaPolygonAndRoundTrip() {
         // Inside mainland China
         let insideCities: [(String, Double, Double)] = [

@@ -13,11 +13,24 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     @Published var heading: Double = 0.0
     private var lastRawHeading: Double?
 
+    private enum BootstrapState {
+        case loading
+        case ready
+    }
+
     private var previousSavedLocation: CLLocation?
+    private var previousSavedLocationTimestamp: Date?
+    private var currentStationaryPlaceId: String?
+    private var currentTrackingMode: LocationUpdateType = .stationary
+    private var bootstrapState: BootstrapState = .loading
+    private var bootstrapGeneration: UInt64 = 0
+    private var anchorMutationGeneration: UInt64 = 0
+    private var pendingBootstrapLocation: CLLocation?
     private var locationUpdateTimer: Timer?
-    private var customDistanceFilter: CLLocationDistance = 20
+    private var customDistanceFilter: CLLocationDistance = 60
     private var currentDate: Date?
     private var minimumUpdateInterval: TimeInterval { TimeInterval(SettingsManager.shared.minimumUpdateInterval) }
+    private let persistedTrackingAnchorKey = "lastSavedTrackingAnchor"
     
     // Constants for timers and thresholds
     private let movingDistanceFilterConstant: CLLocationDistance = 20
@@ -37,7 +50,6 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     private var lastPedometerCheckDate: Date?
     private let lastPedometerCheckDateKey = "lastPedometerCheckDate"
     private var isUpdatingStationarySteps = false
-    private var isLoadingPreviousLocation = false
     private var midnightTimer: Timer?
     private var lastMidnightUpdateDate: Date?
     private var isMidnightUpdateInProgress: Bool = false
@@ -71,6 +83,14 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
         if let savedMidnightDate = UserDefaults.standard.object(forKey: "lastMidnightUpdateDate") as? Date {
              lastMidnightUpdateDate = savedMidnightDate
         }
+
+        // Pre-configure initial tracking mode from persisted state before starting CoreLocation
+        // so stationary restarts do not spike accuracy to .best or tighten the filter to 20m.
+        let persistedAnchor = loadPersistedTrackingAnchor()
+        let persistedRawType = UserDefaults.standard.string(forKey: "lastUpdateType") ?? ""
+        let initialMode = persistedAnchor?.type ?? LocationUpdateType(rawValue: persistedRawType) ?? .stationary
+        currentTrackingMode = initialMode
+        customDistanceFilter = (initialMode == .moving) ? movingDistanceFilterConstant : stationaryDistanceFilterConstant
         
         if !SettingsManager.shared.disableTracking {
             setupLocationManager()
@@ -82,7 +102,7 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
         }
         
         setupPedometer()
-        loadPreviousSavedLocationAsync()
+        bootstrapTrackingStateFromGPX()
         currentDate = Date()
 
         NotificationCenter.default.addObserver(
@@ -120,25 +140,126 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
         }
     }
 
-    private func loadPreviousSavedLocationAsync() {
-        guard previousSavedLocation == nil, !isLoadingPreviousLocation else { return }
-        isLoadingPreviousLocation = true
+    private func persistTrackingAnchor(_ anchor: PersistedTrackingAnchor) {
+        if let data = try? JSONEncoder().encode(anchor) {
+            UserDefaults.standard.set(data, forKey: persistedTrackingAnchorKey)
+        }
+    }
+
+    private func loadPersistedTrackingAnchor() -> PersistedTrackingAnchor? {
+        guard let data = UserDefaults.standard.data(forKey: persistedTrackingAnchorKey) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(PersistedTrackingAnchor.self, from: data)
+    }
+
+    private func desiredAccuracy(for mode: LocationUpdateType) -> CLLocationAccuracy {
+        switch mode {
+        case .moving:
+            return SettingsManager.shared.movingLocationAccuracyLevel.clLocationAccuracy
+        case .stationary:
+            return SettingsManager.shared.stationaryLocationAccuracyLevel.clLocationAccuracy
+        }
+    }
+
+    /// Loads today's GPX file off the main thread and rehydrates tracking state before evaluating
+    /// live location updates, eliminating the startup race that previously wrote "No PreviousLocation" tracks.
+    private func bootstrapTrackingStateFromGPX() {
+        bootstrapGeneration &+= 1
+        let generation = bootstrapGeneration
+        bootstrapState = .loading
+
+        let persistedAnchor = loadPersistedTrackingAnchor()
+        let persistedRawType = UserDefaults.standard.string(forKey: "lastUpdateType") ?? ""
+        let persistedUpdateType = LocationUpdateType(rawValue: persistedRawType)
+
         GPXManager.shared.loadFile(forDate: Date()) { [weak self] loadedGpxWaypoints, loadedGpxTracks in
-            guard let self = self else { return }
-            self.isLoadingPreviousLocation = false
-            guard self.previousSavedLocation == nil else { return }
-            if let mostRecent = self.getMostRecentGPXElement(waypoints: loadedGpxWaypoints, tracks: loadedGpxTracks),
-               let lat = mostRecent.latitude, let lon = mostRecent.longitude {
-                self.previousSavedLocation = CLLocation(latitude: lat, longitude: lon)
+            guard let self = self, self.bootstrapGeneration == generation else { return }
+
+            let latestGPXAnchor = TrackingStartupPolicy.latestAnchor(
+                waypoints: loadedGpxWaypoints,
+                tracks: loadedGpxTracks,
+                placeIdLookup: { coordinate in
+                    PlaceManager.shared.findPlaceAtCoordinates(for: coordinate)?.placeId
+                }
+            )
+
+            let resolution = TrackingStartupPolicy.resolveBootstrapState(
+                latestGPXAnchor: latestGPXAnchor,
+                persistedAnchor: persistedAnchor,
+                persistedLastUpdateType: persistedUpdateType
+            )
+
+            self.anchorMutationGeneration &+= 1
+            self.previousSavedLocation = resolution.anchor?.location
+            self.previousSavedLocationTimestamp = resolution.anchor?.timestamp
+            self.currentStationaryPlaceId = resolution.anchor?.placeId
+            self.currentTrackingMode = resolution.mode
+            self.customDistanceFilter = (resolution.mode == .moving)
+                ? self.movingDistanceFilterConstant
+                : self.stationaryDistanceFilterConstant
+
+            if self.lastUpdateTimestamp == nil, let anchorTimestamp = resolution.anchor?.timestamp {
+                self.lastUpdateTimestamp = anchorTimestamp
+            }
+            if let anchor = resolution.anchor {
+                self.persistTrackingAnchor(anchor)
+            }
+
+            self.bootstrapState = .ready
+
+            LogManager.shared.logData(
+                context: "LocationManager",
+                content: "GPX bootstrap ready: mode=\(resolution.mode.rawValue), hasAnchor=\(resolution.anchor != nil), placeId=\(resolution.anchor?.placeId ?? "nil"), filter=\(self.customDistanceFilter)m.",
+                verbosity: 3
+            )
+
+            guard !SettingsManager.shared.disableTracking else {
+                self.pendingBootstrapLocation = nil
+                return
+            }
+
+            let targetAccuracy = self.desiredAccuracy(for: resolution.mode)
+            if self.locationManager.desiredAccuracy != targetAccuracy {
+                self.locationManager.desiredAccuracy = targetAccuracy
+            }
+
+            if resolution.shouldStartStationaryStepsTimer {
+                self.startStationaryStepsUpdateTimer()
+            } else {
+                self.stopStationaryStepsUpdateTimer()
+            }
+
+            if resolution.shouldArmStationaryTimer {
+                self.resetLocationUpdateTimer()
+            } else {
+                self.locationUpdateTimer?.invalidate()
+                self.locationUpdateTimer = nil
+            }
+
+            if let deferredLocation = self.pendingBootstrapLocation {
+                self.pendingBootstrapLocation = nil
+                LogManager.shared.logData(
+                    context: "LocationManager",
+                    content: "Replaying deferred bootstrap location after GPX rehydration.",
+                    verbosity: 4
+                )
+                self.handleValidatedLocation(deferredLocation, functionStartTime: Date(), locationsCount: 1)
             }
         }
     }
 
     func stopAllTracking() {
+        bootstrapGeneration &+= 1
+        pendingBootstrapLocation = nil
         locationManager.stopUpdatingLocation()
         locationManager.stopUpdatingHeading()
         motionActivityManager.stopActivityUpdates()
         midnightTimer?.invalidate()
+        midnightTimer = nil
+        locationUpdateTimer?.invalidate()
+        locationUpdateTimer = nil
+        stopStationaryStepsUpdateTimer()
         stopNotificationResetTimer()
         
         let center = UNUserNotificationCenter.current()
@@ -153,6 +274,7 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
         scheduleMidnightUpdate()
         scheduleDeadMansSwitchNotification()
         startNotificationResetTimer()
+        bootstrapTrackingStateFromGPX()
         LogManager.shared.logData(context: "LocationManager", content: "All tracking started.", verbosity: 2)
     }
     private func scheduleMidnightUpdate() {
@@ -210,7 +332,9 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
         }
         
         let rawType = UserDefaults.standard.string(forKey: "lastUpdateType") ?? ""
-        let updateType = LocationUpdateType(rawValue: rawType) ?? .stationary
+        let updateType = (bootstrapState == .ready)
+            ? currentTrackingMode
+            : (LocationUpdateType(rawValue: rawType) ?? .stationary)
         LogManager.shared.logData(context: "LocationManager", content: "ForceMidnightUpdate: Forcing update with type: \(updateType.rawValue).", verbosity: 3)
         // Note: lastMidnightUpdateDate is persisted only after appendLocationToFile commits successfully.
         appendLocationToFile(type: updateType, debug: "Midnight Update")
@@ -336,7 +460,7 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
         locationManager.requestAlwaysAuthorization()
         locationManager.allowsBackgroundLocationUpdates = true
         locationManager.pausesLocationUpdatesAutomatically = false
-        locationManager.desiredAccuracy = SettingsManager.shared.movingLocationAccuracyLevel.clLocationAccuracy
+        locationManager.desiredAccuracy = desiredAccuracy(for: currentTrackingMode)
         //if the filter is set, the background location updates will be absolutely unreliable. 
         //https://developer.apple.com/forums/thread/776698?answerId=829420022#829420022
         //maybe it could be set to other values when the app is in the foreground. 
@@ -361,7 +485,6 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         let functionStartTime = Date()
-        let currentTime = Date()
 
         for location in locations {
             LogManager.shared.logLocation(location)
@@ -380,7 +503,27 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
         }
         CoordinateConverter.updateDeviceLocation(newLocation.coordinate)
         checkBackgroundTasks()
-           
+
+        if bootstrapState == .loading {
+            pendingBootstrapLocation = newLocation
+            LogManager.shared.logData(context: "LocationManager", content: "Deferring location update until GPX bootstrap completes.", verbosity: 4)
+            return
+        }
+
+        handleValidatedLocation(newLocation, functionStartTime: functionStartTime, locationsCount: locations.count)
+    }
+
+    private func triggerPeriodicStationaryStepsIfDue() {
+        let intervalMinutes = SettingsManager.shared.stationaryStepsUpdateInterval
+        if intervalMinutes > 0, let lastCheck = self.lastPedometerCheckDate, Date().timeIntervalSince(lastCheck) >= Double(intervalMinutes * 60) {
+            LogManager.shared.logData(context: "LocationManager", content: "Triggering steps update from background location update since we are skipping points.", verbosity: 4)
+            self.updateStationarySteps()
+        }
+    }
+
+    private func handleValidatedLocation(_ newLocation: CLLocation, functionStartTime: Date, locationsCount: Int) {
+        let currentTime = Date()
+
         var shouldProcessThisLocation: Bool
         locationHistoryLock.lock()
         if let lastEntryInHistory = locationHistory.last {
@@ -444,16 +587,27 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
         case .alreadyDoneToday:
             break
         }
+
+        // Drop stale cached fixes older than the last already-committed GPX element (common right after startUpdatingLocation()).
+        if TrackingStartupPolicy.isStaleCachedFix(
+            locationTimestamp: newLocation.timestamp,
+            lastSavedTimestamp: previousSavedLocationTimestamp,
+            now: newUpdateDate
+        ) {
+            LogManager.shared.logData(
+                context: "LocationManager",
+                content: "Decision: Skipping stale cached location (locTS: \(newLocation.timestamp) <= lastSavedTS: \(String(describing: previousSavedLocationTimestamp))).",
+                verbosity: 4
+            )
+            triggerPeriodicStationaryStepsIfDue()
+            return
+        }
+
         // Default to allow update if no previous timestamp; abs to prevent manual change of dates to distant future completely screwing up the eval.
         let timeSinceLastUpdate = abs(lastUpdateTimestamp.map { newUpdateDate.timeIntervalSince($0) } ?? minimumUpdateInterval + 1)
         LogManager.shared.logData(context: "LocationManager", content: "Time since last update: \(timeSinceLastUpdate) seconds.", verbosity: 5)
         LogManager.shared.logData(context: "LocationManager", content: "Using lastUpdateTimestamp: \(String(describing: lastUpdateTimestamp)) for calculation.", verbosity: 5)
 
-        
-        if previousSavedLocation == nil {
-            LogManager.shared.logData(context: "LocationManager", content: "No previous location saved, triggering async load.", verbosity: 4)
-            loadPreviousSavedLocationAsync()
-        }
         if let previousSavedLocation = previousSavedLocation
         {
             let distanceFromPrevious = previousSavedLocation.distance(from: newLocation) - max(0, newLocation.horizontalAccuracy)
@@ -461,17 +615,45 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
 
             if distanceFromPrevious >= customDistanceFilter && timeSinceLastUpdate >= minimumUpdateInterval
             {
-                LogManager.shared.logData(context: "LocationManager", content: "Decision: Adding Moving point. Reason: Distance (\(String(format: "%.1f",distanceFromPrevious))m >= \(customDistanceFilter)m) and Time (\(String(format: "%.1f",timeSinceLastUpdate))s >= \(minimumUpdateInterval)s) thresholds met.", verbosity: 4)
-                adjustSettingsForMovement()
-                currentFilteredLocation = newLocation
-                self.previousSavedLocation = newLocation
-                appendLocationToFile(type: .moving)
-                lastUpdateTimestamp = newUpdateDate
-                updateSharedTrackingState(timestamp: newUpdateDate, type: .moving)
+                let suppressedByStationaryPlace: Bool
+                if currentTrackingMode == .stationary, let stationaryPlaceId = currentStationaryPlaceId {
+                    let matchingIds = Set(PlaceManager.shared.findPlacesAtCoordinates(for: newLocation.coordinate).map(\.placeId))
+                    suppressedByStationaryPlace = TrackingStartupPolicy.shouldSuppressMovementInsideStationaryPlace(
+                        isStationaryMode: true,
+                        stationaryPlaceId: stationaryPlaceId,
+                        matchingPlaceIdsAtNewLocation: matchingIds,
+                        locationSpeed: newLocation.speed,
+                        speedAccuracy: newLocation.speedAccuracy,
+                        motion: latestActivity.map(MotionActivitySnapshot.init)
+                    )
+                } else {
+                    suppressedByStationaryPlace = false
+                }
 
-                if !self.filteredByPositionQueue.isEmpty {
-                    self.filteredByPositionQueue.removeAll()
-                    LogManager.shared.logData(context: "LocationManager", content: "Resetting filteredByPositionQueue because a new moving point was added.", verbosity: 4)
+                if suppressedByStationaryPlace {
+                    self.lastSkippedLocation = newLocation
+                    LogManager.shared.logData(
+                        context: "LocationManager",
+                        content: "Decision: Skipping point (still inside stationary place \(currentStationaryPlaceId ?? "") despite adjusted distance \(String(format: "%.1f", distanceFromPrevious))m).",
+                        verbosity: 4
+                    )
+                    triggerPeriodicStationaryStepsIfDue()
+                } else {
+                    LogManager.shared.logData(context: "LocationManager", content: "Decision: Adding Moving point. Reason: Distance (\(String(format: "%.1f",distanceFromPrevious))m >= \(customDistanceFilter)m) and Time (\(String(format: "%.1f",timeSinceLastUpdate))s >= \(minimumUpdateInterval)s) thresholds met.", verbosity: 4)
+                    self.anchorMutationGeneration &+= 1
+                    self.currentStationaryPlaceId = nil
+                    adjustSettingsForMovement()
+                    currentFilteredLocation = newLocation
+                    self.previousSavedLocation = newLocation
+                    self.previousSavedLocationTimestamp = newLocation.timestamp
+                    appendLocationToFile(type: .moving)
+                    lastUpdateTimestamp = newUpdateDate
+                    updateSharedTrackingState(timestamp: newUpdateDate, type: .moving)
+
+                    if !self.filteredByPositionQueue.isEmpty {
+                        self.filteredByPositionQueue.removeAll()
+                        LogManager.shared.logData(context: "LocationManager", content: "Resetting filteredByPositionQueue because a new moving point was added.", verbosity: 4)
+                    }
                 }
             } else {
                 if distanceFromPrevious < customDistanceFilter {
@@ -484,36 +666,60 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
                 
                 self.lastSkippedLocation = newLocation
                 
-                 LogManager.shared.logData(context: "LocationManager", content: "Decision: Skipping point. Reason: Distance (\(String(format: "%.1f",distanceFromPrevious))m < \(customDistanceFilter)m) or Time (\(String(format: "%.1f",timeSinceLastUpdate))s < \(minimumUpdateInterval)s) threshold not met.", verbosity: 5)
+                LogManager.shared.logData(context: "LocationManager", content: "Decision: Skipping point. Reason: Distance (\(String(format: "%.1f",distanceFromPrevious))m < \(customDistanceFilter)m) or Time (\(String(format: "%.1f",timeSinceLastUpdate))s < \(minimumUpdateInterval)s) threshold not met.", verbosity: 5)
                  
-                let intervalMinutes = SettingsManager.shared.stationaryStepsUpdateInterval
-                if intervalMinutes > 0, let lastCheck = self.lastPedometerCheckDate, Date().timeIntervalSince(lastCheck) >= Double(intervalMinutes * 60) {
-                    LogManager.shared.logData(context: "LocationManager", content: "Triggering steps update from background location update since we are skipping points.", verbosity: 4)
-                    self.updateStationarySteps()
-                }
+                triggerPeriodicStationaryStepsIfDue()
             }
         }
         else
         {
-            // No previous location means this is the first update ever
+            // Bootstrap finished with no saved anchor in today's GPX (genuinely empty day).
             if timeSinceLastUpdate >= minimumUpdateInterval
             {
-                LogManager.shared.logData(context: "LocationManager", content: "Decision: Adding Moving point. Reason: No previous location saved and Time (\(String(format: "%.1f",timeSinceLastUpdate))s >= \(minimumUpdateInterval)s) threshold met.", verbosity: 4)
-                adjustSettingsForMovement()
+                let matchingPlaces = PlaceManager.shared.findPlacesAtCoordinates(for: newLocation.coordinate)
+                let persistedRawType = UserDefaults.standard.string(forKey: "lastUpdateType") ?? ""
+                let initialType = TrackingStartupPolicy.initialUpdateTypeForEmptyDay(
+                    isInsideKnownPlace: !matchingPlaces.isEmpty,
+                    persistedLastUpdateType: LocationUpdateType(rawValue: persistedRawType),
+                    locationSpeed: newLocation.speed,
+                    horizontalAccuracy: newLocation.horizontalAccuracy,
+                    motion: latestActivity.map(MotionActivitySnapshot.init)
+                )
+
+                self.anchorMutationGeneration &+= 1
                 currentFilteredLocation = newLocation
-                appendLocationToFile(type: .moving, debug: "No PreviousLocation")
+                self.previousSavedLocation = newLocation
+                self.previousSavedLocationTimestamp = newLocation.timestamp
                 lastUpdateTimestamp = newUpdateDate
-                updateSharedTrackingState(timestamp: newUpdateDate, type: .moving)
+
+                if initialType == .moving {
+                    LogManager.shared.logData(context: "LocationManager", content: "Decision: Adding initial Moving point on empty day (movement evidence detected). Time (\(String(format: "%.1f",timeSinceLastUpdate))s >= \(minimumUpdateInterval)s).", verbosity: 4)
+                    self.currentStationaryPlaceId = nil
+                    adjustSettingsForMovement()
+                    appendLocationToFile(type: .moving, debug: "No PreviousLocation")
+                    updateSharedTrackingState(timestamp: newUpdateDate, type: .moving)
+                } else {
+                    LogManager.shared.logData(context: "LocationManager", content: "Decision: Adding initial Stationary waypoint on empty day. Time (\(String(format: "%.1f",timeSinceLastUpdate))s >= \(minimumUpdateInterval)s).", verbosity: 4)
+                    self.currentStationaryPlaceId = matchingPlaces.first?.placeId
+                    self.currentTrackingMode = .stationary
+                    self.customDistanceFilter = stationaryDistanceFilterConstant
+                    startStationaryStepsUpdateTimer()
+                    let targetAccuracy = desiredAccuracy(for: .stationary)
+                    if locationManager.desiredAccuracy != targetAccuracy {
+                        locationManager.desiredAccuracy = targetAccuracy
+                    }
+                    appendLocationToFile(type: .stationary, debug: "Initial Stationary")
+                    updateSharedTrackingState(timestamp: newUpdateDate, type: .stationary)
+                }
 
                 if !self.filteredByPositionQueue.isEmpty {
                     self.filteredByPositionQueue.removeAll()
-                    LogManager.shared.logData(context: "LocationManager", content: "Resetting filteredByPositionQueue because a new moving point was added (no previous location).", verbosity: 4)
+                    LogManager.shared.logData(context: "LocationManager", content: "Resetting filteredByPositionQueue after initial empty-day point.", verbosity: 4)
                 }
             } else {
                 self.lastSkippedLocation = newLocation
                 LogManager.shared.logData(context: "LocationManager", content: "Decision: Skipping point. Reason: No previous location saved and Time (\(String(format: "%.1f",timeSinceLastUpdate))s < \(minimumUpdateInterval)s) threshold not met.", verbosity: 5)
             }
-            self.previousSavedLocation = newLocation
         }
         currentDate = newUpdateDate
 
@@ -526,10 +732,11 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
         ResourceTracker.shared.logResourceEvent(
             context: "LocationUpdate", 
             executionTime: executionTime, 
-            extraInfo: ["Locations Received": String(locations.count)]
+            extraInfo: ["Locations Received": String(locationsCount)]
         )
     }
     private func adjustSettingsForMovement() {
+        currentTrackingMode = .moving
         stopStationaryStepsUpdateTimer()
         self.cancelUnknownPlaceCheckInNotification()
         locationManager.stopUpdatingLocation()
@@ -607,6 +814,8 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     }
     
     private func adjustSettingsForStationary() {
+        anchorMutationGeneration &+= 1
+        currentTrackingMode = .stationary
         startStationaryStepsUpdateTimer()
         customDistanceFilter = stationaryDistanceFilterConstant // Reset custom distance filter for stationary
         LogManager.shared.logData(context: "LocationManager", content: "Decision: Adding Stationary point. Reason: Timer expired. Adjusting distance filter to \(customDistanceFilter)m.", verbosity: 4)
@@ -619,6 +828,7 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     }
     
     private func appendLocationToFile(type: LocationUpdateType, debug: String = "") {
+        let appendGeneration = anchorMutationGeneration
         guard var location = currentFilteredLocation else {
             print("No location to save")
             LogManager.shared.logData(context: "GPXAppend", content: "Attempting to append point failed: currentFilteredLocation is nil. Type: \(type.rawValue), Debug: '\(debug)'.", verbosity: 2)
@@ -733,6 +943,7 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
             var shouldRefreshUnknownTrackNotificationAfterAutoMerge = false
             var pendingRuleEvaluation: (track: GPXTrack, prevWp: GPXWaypoint?, nextWp: GPXWaypoint)? = nil
             var shouldNotifyUnknownTracksDirectly = false
+            var committedAnchor: PersistedTrackingAnchor? = nil
 
             GPXManager.shared.performTransaction(forDate: saveDate, createBackup: false, mutate: { gpxWaypoints, gpxTracks in
                 var unattachedStepsToCarryToNewElement = 0
@@ -767,6 +978,13 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
                     )
                     newTrackPoint.time = saveDate
                     newTrackPoint.elevation = location.altitude.roundedTo5DecimalPlaces()
+                    committedAnchor = PersistedTrackingAnchor(
+                        latitude: newTrackPoint.latitude ?? location.coordinate.latitude,
+                        longitude: newTrackPoint.longitude ?? location.coordinate.longitude,
+                        timestamp: saveDate,
+                        type: .moving,
+                        placeId: nil
+                    )
                     
                     var customExtensionData: [String: String] = [
                         GPXExtensionKey.horizontalPrecision.rawValue: String(location.horizontalAccuracy.roundedTo5DecimalPlaces()),
@@ -1029,7 +1247,8 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
                     }
                     
                     switch filterResult {
-                    case .roundTripFiltered:
+                    case .roundTripFiltered(let revertedAnchor):
+                        committedAnchor = revertedAnchor
                         return true
                     case .notFiltered, .filteredBeforeFirstWaypoint(_):
                         break
@@ -1078,6 +1297,13 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
                     }
                     
                     gpxWaypoints.append(newWaypoint)
+                    committedAnchor = PersistedTrackingAnchor(
+                        latitude: newWaypoint.latitude ?? location.coordinate.latitude,
+                        longitude: newWaypoint.longitude ?? location.coordinate.longitude,
+                        timestamp: newWaypoint.time ?? saveDate,
+                        type: .stationary,
+                        placeId: PersistedTrackingAnchor.normalizedPlaceId(newWaypoint.extensions?[GPXExtensionKey.placeId.rawValue].text)
+                    )
                     
                     if let lastTrack = gpxTracks.last {
                         let hasWorkoutType = lastTrack.segments.flatMap({ $0.points }).contains(where: { $0.extensions?[GPXExtensionKey.workoutType.rawValue].text != nil })
@@ -1151,6 +1377,15 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
                         UserDefaults.standard.set(saveDate, forKey: "lastMidnightUpdateDate")
                     }
                 }
+                if success, let anchor = committedAnchor {
+                    self.persistTrackingAnchor(anchor)
+                    if self.anchorMutationGeneration == appendGeneration || (isMidnightUpdate && anchor.timestamp >= (self.previousSavedLocationTimestamp ?? .distantPast)) {
+                        self.previousSavedLocation = anchor.location
+                        self.previousSavedLocationTimestamp = anchor.timestamp
+                        self.currentStationaryPlaceId = anchor.placeId
+                        self.currentTrackingMode = anchor.type
+                    }
+                }
                 let now = Date.now
                 self.updateSharedTrackingState(timestamp: now, type: type)
                 self.dataHasBeenUpdated = true
@@ -1173,7 +1408,7 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     }
 
     enum RoundTripFilterResult {
-        case roundTripFiltered
+        case roundTripFiltered(revertedAnchor: PersistedTrackingAnchor?)
         case notFiltered
         case filteredBeforeFirstWaypoint(Date)
     }
@@ -1214,23 +1449,30 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
             return .notFiltered
         }
 
-        let previousPlaceId = previousWaypoint.extensions?["PlaceId"].text
-        let radius: Double
-        if let placeId = previousPlaceId,
-           let place = PlaceManager.shared.getAllPlaces().first(where: { $0.placeId == placeId }) {
-            radius = place.radius
+        let previousPlaceId = PersistedTrackingAnchor.normalizedPlaceId(previousWaypoint.extensions?["PlaceId"].text)
+        let previousPlace: Place?
+        if let placeId = previousPlaceId {
+            previousPlace = PlaceManager.shared.getAllPlaces().first(where: { $0.placeId == placeId })
         } else {
-            radius = Double(settings.roundTripUnknownRadius)
+            previousPlace = nil
         }
 
         guard let prevLat = previousWaypoint.latitude, let prevLon = previousWaypoint.longitude else {
             return .notFiltered
         }
-        let previousLocation = CLLocation(latitude: prevLat, longitude: prevLon)
-        let distance = newLocation.distance(from: previousLocation)
+        let previousCoordinate = CLLocationCoordinate2D(latitude: prevLat, longitude: prevLon)
+        let unknownRadius = Double(settings.roundTripUnknownRadius)
 
-        guard distance <= radius else {
-            LogManager.shared.logData(context: "RoundTripFilter", content: "[\(appendId)] New point is \(String(format: "%.1f", distance))m from previous waypoint, exceeds radius \(String(format: "%.1f", radius))m. Not filtering.", verbosity: 4)
+        guard TrackingStartupPolicy.isWithinSameStationaryArea(
+            newCoordinate: newLocation.coordinate,
+            previousWaypointCoordinate: previousCoordinate,
+            previousPlace: previousPlace,
+            unknownRadius: unknownRadius
+        ) else {
+            let previousLocation = CLLocation(latitude: prevLat, longitude: prevLon)
+            let distance = newLocation.distance(from: previousLocation)
+            let effectiveRadius = previousPlace?.radius ?? unknownRadius
+            LogManager.shared.logData(context: "RoundTripFilter", content: "[\(appendId)] New point is \(String(format: "%.1f", distance))m from previous waypoint and outside place perimeter (radius: \(String(format: "%.1f", effectiveRadius))m). Not filtering.", verbosity: 4)
             return .notFiltered
         }
 
@@ -1249,9 +1491,20 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
 
         gpxTracks.removeLast()
 
-        LogManager.shared.logData(context: "RoundTripFilter", content: "[\(appendId)] Round trip track filtered: \(totalTrackPoints) points, \(String(format: "%.1f", distance))m from previous waypoint (radius: \(String(format: "%.1f", radius))m). Transferred \(trackSteps) steps to previous waypoint (total: \(combinedSteps)). Track removed, new point not saved.", verbosity: 3)
+        let revertedAnchor = PersistedTrackingAnchor(
+            latitude: prevLat,
+            longitude: prevLon,
+            timestamp: previousWaypointTime,
+            type: .stationary,
+            placeId: previousPlaceId
+        )
 
-        return .roundTripFiltered
+        let previousLocation = CLLocation(latitude: prevLat, longitude: prevLon)
+        let distance = newLocation.distance(from: previousLocation)
+        let effectiveRadius = previousPlace?.radius ?? unknownRadius
+        LogManager.shared.logData(context: "RoundTripFilter", content: "[\(appendId)] Round trip track filtered: \(totalTrackPoints) points, \(String(format: "%.1f", distance))m from previous waypoint (radius: \(String(format: "%.1f", effectiveRadius))m). Transferred \(trackSteps) steps to previous waypoint (total: \(combinedSteps)). Track removed, new point not saved.", verbosity: 3)
+
+        return .roundTripFiltered(revertedAnchor: revertedAnchor)
     }
 
     func getMostRecentGPXElement(waypoints: [GPXWaypoint], tracks: [GPXTrack]) -> (GPXWaypoint?) {
@@ -1438,5 +1691,265 @@ enum MidnightRolloverPolicy {
         }
         let startOfSaveDay = calendar.startOfDay(for: saveDate)
         return max(rawTimestamp, startOfSaveDay)
+    }
+}
+
+/// Persisted snapshot of the latest GPX-committed tracking anchor.
+struct PersistedTrackingAnchor: Codable, Equatable, Sendable {
+    let latitude: Double
+    let longitude: Double
+    let timestamp: Date
+    let type: LocationUpdateType
+    let placeId: String?
+
+    var location: CLLocation {
+        CLLocation(
+            coordinate: CLLocationCoordinate2D(latitude: latitude, longitude: longitude),
+            altitude: 0,
+            horizontalAccuracy: 0,
+            verticalAccuracy: -1,
+            timestamp: timestamp
+        )
+    }
+
+    static func normalizedPlaceId(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              trimmed != "-1" else {
+            return nil
+        }
+        return trimmed
+    }
+}
+
+/// Value-type snapshot of CoreMotion activity so tracking policies stay pure and unit-testable.
+struct MotionActivitySnapshot: Equatable, Sendable {
+    let stationary: Bool
+    let walking: Bool
+    let running: Bool
+    let cycling: Bool
+    let automotive: Bool
+    let confidence: CMMotionActivityConfidence
+
+    var hasConfidentActiveMotion: Bool {
+        (walking || running || cycling || automotive) && confidence != .low
+    }
+
+    var hasConfidentFastMotion: Bool {
+        (running || cycling || automotive) && confidence != .low
+    }
+
+    init(
+        stationary: Bool = false,
+        walking: Bool = false,
+        running: Bool = false,
+        cycling: Bool = false,
+        automotive: Bool = false,
+        confidence: CMMotionActivityConfidence = .low
+    ) {
+        self.stationary = stationary
+        self.walking = walking
+        self.running = running
+        self.cycling = cycling
+        self.automotive = automotive
+        self.confidence = confidence
+    }
+
+    init(activity: CMMotionActivity) {
+        self.stationary = activity.stationary
+        self.walking = activity.walking
+        self.running = activity.running
+        self.cycling = activity.cycling
+        self.automotive = activity.automotive
+        self.confidence = activity.confidence
+    }
+}
+
+struct TrackingBootstrapResolution: Equatable, Sendable {
+    let anchor: PersistedTrackingAnchor?
+    let mode: LocationUpdateType
+    let shouldArmStationaryTimer: Bool
+    let shouldStartStationaryStepsTimer: Bool
+}
+
+/// Pure startup rehydration, stale-fix filtering, sticky-place hysteresis, and cold-start policies.
+enum TrackingStartupPolicy {
+    static func latestAnchor(
+        waypoints: [GPXWaypoint],
+        tracks: [GPXTrack],
+        placeIdLookup: ((CLLocationCoordinate2D) -> String?)? = nil
+    ) -> PersistedTrackingAnchor? {
+        var latestWaypoint: (waypoint: GPXWaypoint, time: Date)?
+        for wp in waypoints {
+            guard let time = wp.time, wp.latitude != nil, wp.longitude != nil else { continue }
+            if latestWaypoint == nil || time > latestWaypoint!.time {
+                latestWaypoint = (wp, time)
+            }
+        }
+
+        var latestTrackPoint: (point: GPXTrackPoint, time: Date)?
+        for track in tracks {
+            for segment in track.segments {
+                for point in segment.points {
+                    guard let time = point.time, point.latitude != nil, point.longitude != nil else { continue }
+                    if latestTrackPoint == nil || time >= latestTrackPoint!.time {
+                        latestTrackPoint = (point, time)
+                    }
+                }
+            }
+        }
+
+        if let tp = latestTrackPoint, latestWaypoint == nil || tp.time >= latestWaypoint!.time {
+            guard let lat = tp.point.latitude, let lon = tp.point.longitude else { return nil }
+            return PersistedTrackingAnchor(
+                latitude: lat,
+                longitude: lon,
+                timestamp: tp.time,
+                type: .moving,
+                placeId: nil
+            )
+        }
+
+        if let wp = latestWaypoint, let lat = wp.waypoint.latitude, let lon = wp.waypoint.longitude {
+            let rawPlaceId = wp.waypoint.extensions?[GPXExtensionKey.placeId.rawValue].text
+            let isOneTimeVisit = rawPlaceId?.trimmingCharacters(in: .whitespacesAndNewlines) == "-1"
+            var resolvedPlaceId = PersistedTrackingAnchor.normalizedPlaceId(rawPlaceId)
+            if resolvedPlaceId == nil, !isOneTimeVisit, let lookup = placeIdLookup {
+                resolvedPlaceId = PersistedTrackingAnchor.normalizedPlaceId(
+                    lookup(CLLocationCoordinate2D(latitude: lat, longitude: lon))
+                )
+            }
+            return PersistedTrackingAnchor(
+                latitude: lat,
+                longitude: lon,
+                timestamp: wp.time,
+                type: .stationary,
+                placeId: resolvedPlaceId
+            )
+        }
+
+        return nil
+    }
+
+    static func resolveBootstrapState(
+        latestGPXAnchor: PersistedTrackingAnchor?,
+        persistedAnchor: PersistedTrackingAnchor?,
+        persistedLastUpdateType: LocationUpdateType?
+    ) -> TrackingBootstrapResolution {
+        if let gpxAnchor = latestGPXAnchor {
+            return TrackingBootstrapResolution(
+                anchor: gpxAnchor,
+                mode: gpxAnchor.type,
+                shouldArmStationaryTimer: gpxAnchor.type == .moving,
+                shouldStartStationaryStepsTimer: gpxAnchor.type == .stationary
+            )
+        }
+
+        let fallbackMode = persistedAnchor?.type ?? persistedLastUpdateType ?? .stationary
+        return TrackingBootstrapResolution(
+            anchor: nil,
+            mode: fallbackMode,
+            shouldArmStationaryTimer: false,
+            shouldStartStationaryStepsTimer: fallbackMode == .stationary
+        )
+    }
+
+    static func isStaleCachedFix(
+        locationTimestamp: Date,
+        lastSavedTimestamp: Date?,
+        now: Date
+    ) -> Bool {
+        guard let lastSaved = lastSavedTimestamp, lastSaved <= now else {
+            return false
+        }
+        return locationTimestamp <= lastSaved
+    }
+
+    static func shouldSuppressMovementInsideStationaryPlace(
+        isStationaryMode: Bool,
+        stationaryPlaceId: String?,
+        matchingPlaceIdsAtNewLocation: Set<String>,
+        locationSpeed: CLLocationSpeed,
+        speedAccuracy: CLLocationSpeedAccuracy,
+        motion: MotionActivitySnapshot?
+    ) -> Bool {
+        guard isStationaryMode,
+              let placeId = PersistedTrackingAnchor.normalizedPlaceId(stationaryPlaceId),
+              matchingPlaceIdsAtNewLocation.contains(placeId) else {
+            return false
+        }
+
+        // Allow genuine high-speed or vehicle/cycling/running departure inside very large places (e.g., airports/campuses).
+        let hasFastReliableSpeed = locationSpeed >= 2.5 && (speedAccuracy < 0 || speedAccuracy <= 3.0)
+        if hasFastReliableSpeed {
+            return false
+        }
+        if let motion, motion.hasConfidentFastMotion && !motion.stationary {
+            return false
+        }
+        return true
+    }
+
+    static func initialUpdateTypeForEmptyDay(
+        isInsideKnownPlace: Bool,
+        persistedLastUpdateType: LocationUpdateType?,
+        locationSpeed: CLLocationSpeed,
+        horizontalAccuracy: CLLocationAccuracy,
+        motion: MotionActivitySnapshot?
+    ) -> LocationUpdateType {
+        let hasAccurateFix = horizontalAccuracy >= 0 && horizontalAccuracy <= 50
+
+        if isInsideKnownPlace {
+            if hasAccurateFix && locationSpeed >= 2.5 {
+                return .moving
+            }
+            if let motion, motion.hasConfidentFastMotion && !motion.stationary {
+                return .moving
+            }
+            return .stationary
+        }
+
+        if let motion {
+            if motion.stationary && !motion.hasConfidentActiveMotion {
+                return .stationary
+            }
+            if motion.hasConfidentActiveMotion && !motion.stationary {
+                return .moving
+            }
+        }
+
+        if hasAccurateFix && locationSpeed >= 1.5 {
+            return .moving
+        }
+
+        if persistedLastUpdateType == .moving {
+            return .moving
+        }
+
+        return .stationary
+    }
+
+    static func isWithinSameStationaryArea(
+        newCoordinate: CLLocationCoordinate2D,
+        previousWaypointCoordinate: CLLocationCoordinate2D,
+        previousPlace: Place?,
+        unknownRadius: Double
+    ) -> Bool {
+        if let place = previousPlace {
+            if let polygon = place.perimeterPolygonPoints, polygon.count >= 3 {
+                let polyTuples = polygon.map { ($0.latitude, $0.longitude) }
+                if CoordinateConverter.pointInPolygon(lat: newCoordinate.latitude, lng: newCoordinate.longitude, polygon: polyTuples) {
+                    return true
+                }
+            }
+            if newCoordinate.distance(to: place.centerCoordinate) <= place.radius {
+                return true
+            }
+        }
+
+        let fallbackRadius = previousPlace?.radius ?? unknownRadius
+        let distance = CLLocation(latitude: newCoordinate.latitude, longitude: newCoordinate.longitude)
+            .distance(from: CLLocation(latitude: previousWaypointCoordinate.latitude, longitude: previousWaypointCoordinate.longitude))
+        return distance <= fallbackRadius
     }
 }
