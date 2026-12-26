@@ -394,7 +394,7 @@ class PlaceManager {
     }
 }
 
-enum PlaceError: Error {
+enum PlaceError: Error, LocalizedError {
     case placeNotFound
     case invalidPlaceId(String)
     case invalidName(String)
@@ -402,6 +402,20 @@ enum PlaceError: Error {
     case invalidLongitude(String)
     case invalidRadius(String)
     case storageCorrupted(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .placeNotFound:
+            return "Place not found"
+        case .invalidPlaceId(let message),
+             .invalidName(let message),
+             .invalidLatitude(let message),
+             .invalidLongitude(let message),
+             .invalidRadius(let message),
+             .storageCorrupted(let message):
+            return message
+        }
+    }
 }
 
 struct GridCell: Hashable {

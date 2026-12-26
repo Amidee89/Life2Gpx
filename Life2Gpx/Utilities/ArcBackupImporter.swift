@@ -158,13 +158,59 @@ struct DefaultArcImportStorage: ArcImportStorage {
                 backupType: "Places"
             )
         }
-        for pair in edited {
-            try PlaceManager.shared.editPlace(original: pair.original, edited: pair.edited, batch: true)
-        }
+
+        var itemErrors: [String] = []
+        var appliedAny = false
+
+        // Add new places first so any follow-up edit targeting a newly added place finds it.
         for place in added {
-            try PlaceManager.shared.addPlace(place, batch: true)
+            do {
+                try PlaceManager.shared.addPlace(place, batch: true)
+                appliedAny = true
+            } catch {
+                itemErrors.append("Add '\(place.name)' (\(place.placeId)): \(error.localizedDescription)")
+            }
         }
-        try PlaceManager.shared.finalizeBatchOperations()
+
+        // Collapse multiple edits for the same placeId to its final state while preserving the original reference.
+        var orderedEditIds: [String] = []
+        var collapsedEdits: [String: (original: Place, edited: Place)] = [:]
+        for pair in edited {
+            if let existing = collapsedEdits[pair.original.placeId] {
+                collapsedEdits[pair.original.placeId] = (original: existing.original, edited: pair.edited)
+            } else {
+                orderedEditIds.append(pair.original.placeId)
+                collapsedEdits[pair.original.placeId] = pair
+            }
+        }
+
+        for pid in orderedEditIds {
+            guard let pair = collapsedEdits[pid] else { continue }
+            do {
+                try PlaceManager.shared.editPlace(original: pair.original, edited: pair.edited, batch: true)
+                appliedAny = true
+            } catch {
+                itemErrors.append("Edit '\(pair.edited.name)' (\(pid)): \(error.localizedDescription)")
+            }
+        }
+
+        if appliedAny {
+            do {
+                try PlaceManager.shared.finalizeBatchOperations()
+            } catch {
+                // Keep in-memory PlaceManager consistent with disk if writing places.json fails.
+                PlaceManager.shared.reloadPlaces()
+                throw error
+            }
+        }
+
+        if !itemErrors.isEmpty {
+            throw NSError(
+                domain: "ArcBackupImporter",
+                code: 10,
+                userInfo: [NSLocalizedDescriptionKey: itemErrors.prefix(5).joined(separator: "; ")]
+            )
+        }
     }
 
     func existingGpxDateStrings() -> Set<String> {
@@ -1726,8 +1772,10 @@ final class ArcBackupImporter {
 
         var placeIndex = ImportPlaceIndex(places: existingPlaces)
         var effectiveById: [String: Place] = Dictionary(uniqueKeysWithValues: existingPlaces.map { ($0.placeId, $0) })
-        var addedPlaces: [Place] = []
-        var editedPairs: [(original: Place, edited: Place)] = []
+        var addedOrder: [String] = []
+        var addedById: [String: Place] = [:]
+        var editedOrder: [String] = []
+        var editedById: [String: (original: Place, edited: Place)] = [:]
         var errors: [ImportFileError] = []
 
         var addedCount = 0
@@ -1773,14 +1821,23 @@ final class ArcBackupImporter {
                             if changed {
                                 placeIndex.update(original: duplicate, edited: updated)
                                 effectiveById[updated.placeId] = updated
-                                editedPairs.append((original: duplicate, edited: updated))
-                                mergedCount += 1
+                                if addedById[updated.placeId] != nil {
+                                    // Newly added in this same run: update in-place rather than emitting a separate edit.
+                                    addedById[updated.placeId] = updated
+                                } else if let existingEdit = editedById[duplicate.placeId] {
+                                    editedById[duplicate.placeId] = (original: existingEdit.original, edited: updated)
+                                } else {
+                                    editedOrder.append(duplicate.placeId)
+                                    editedById[duplicate.placeId] = (original: duplicate, edited: updated)
+                                    mergedCount += 1
+                                }
                             }
                         }
                     } else {
                         placeIndex.insert(place)
                         effectiveById[place.placeId] = place
-                        addedPlaces.append(place)
+                        addedOrder.append(place.placeId)
+                        addedById[place.placeId] = place
                         addedCount += 1
                     }
                 } catch {
@@ -1788,6 +1845,9 @@ final class ArcBackupImporter {
                 }
             }
         }
+
+        let addedPlaces = addedOrder.compactMap { addedById[$0] }
+        let editedPairs = editedOrder.compactMap { editedById[$0] }
 
         if !options.isDryRun && (!addedPlaces.isEmpty || !editedPairs.isEmpty) {
             do {

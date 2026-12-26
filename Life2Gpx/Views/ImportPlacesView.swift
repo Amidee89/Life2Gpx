@@ -705,16 +705,34 @@ struct ImportProgressView: View {
             }
         }
 
+        let existingValid = duplicate.radius.isFinite && duplicate.radius > 0
+        let importedValid = place.radius.isFinite && place.radius > 0
         let newRadius: Double
         switch options.radiusHandling {
         case .smaller:
-            newRadius = min(place.radius, duplicate.radius)
+            if existingValid && importedValid {
+                newRadius = min(place.radius, duplicate.radius)
+            } else if existingValid {
+                newRadius = duplicate.radius
+            } else if importedValid {
+                newRadius = place.radius
+            } else {
+                newRadius = 50.0
+            }
         case .bigger:
-            newRadius = max(place.radius, duplicate.radius)
+            if existingValid && importedValid {
+                newRadius = max(place.radius, duplicate.radius)
+            } else if existingValid {
+                newRadius = duplicate.radius
+            } else if importedValid {
+                newRadius = place.radius
+            } else {
+                newRadius = 50.0
+            }
         case .imported:
-            newRadius = place.radius
+            newRadius = importedValid ? place.radius : (existingValid ? duplicate.radius : 50.0)
         case .original:
-            newRadius = duplicate.radius
+            newRadius = existingValid ? duplicate.radius : (importedValid ? place.radius : 50.0)
         }
 
         if newRadius != editable.radius {
@@ -923,7 +941,9 @@ struct ImportProgressView: View {
 
                 if let radius = jsonObject["radius"] as? [String: Any],
                    let mean = radius["mean"] as? Double {
-                    placeDict["radius"] = mean
+                    placeDict["radius"] = (mean.isFinite && mean > 0) ? mean : 50.0
+                } else {
+                    placeDict["radius"] = 50.0
                 }
 
                 if let elevationValue = jsonObject["elevation"] as? Double {

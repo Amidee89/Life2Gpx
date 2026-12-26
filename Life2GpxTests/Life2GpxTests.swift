@@ -1668,6 +1668,123 @@ final class Life2GpxTests: XCTestCase {
         XCTAssertEqual(ArcBackupImporter.enforcePhysicalSpeedSanity(type: "cycling", points: [p1, p2]), "plane")
     }
 
+    func testArcPlaceReimportRepairsZeroRadiusAndIsIdempotent() async throws {
+        // Reproduces real-world bug: legacy places.json contained Arc places with radius == 0.
+        // mergedPlace(radiusHandling: .smaller) previously kept radius = min(50, 0) = 0, causing
+        // PlaceManager.editPlace to throw PlaceError.invalidRadius and abort saving places.json,
+        // making the remaining new places show up as "+N added" on every subsequent re-import!
+        let legacyZeroRadius = Place(
+            placeId: "9BE64684-B279-4758-90CB-8F56925E773E",
+            name: "Areoclub Monte Cornizzolo",
+            center: Center(latitude: 45.815395, longitude: 9.317356),
+            radius: 0,
+            streetAddress: "Suello",
+            secondsFromGMT: nil
+        )
+        let importedZeroRadius = Place(
+            placeId: "9BE64684-B279-4758-90CB-8F56925E773E",
+            name: "Areoclub Monte Cornizzolo",
+            center: Center(latitude: 45.815395, longitude: 9.317356),
+            radius: 50,
+            streetAddress: "Suello",
+            secondsFromGMT: 3600
+        )
+
+        for mode in ImportPlacesView.RadiusHandlingOption.allCases {
+            let opts = ImportOptions(
+                ignoreDuplicates: false,
+                addIdToExisting: true,
+                radiusHandling: mode,
+                overwriteExistingMetadata: false,
+                mergeMetadata: true,
+                duplicateDistanceThreshold: 20
+            )
+            let (merged, changed) = ImportProgressView.mergedPlace(
+                existing: legacyZeroRadius,
+                imported: importedZeroRadius,
+                options: opts
+            )
+            XCTAssertTrue(changed)
+            XCTAssertEqual(merged.radius, 50.0, "Mode \(mode.rawValue) must repair legacy radius == 0")
+            XCTAssertEqual(merged.secondsFromGMT, 3600)
+        }
+
+        // Now run a full 2-pass ArcBackupImporter test with strict PlaceManager-like validation
+        final class ValidatingPlaceStorage: ArcImportStorage, @unchecked Sendable {
+            private let lock = NSLock()
+            var places: [Place]
+            init(places: [Place]) { self.places = places }
+            func loadAllPlaces() -> [Place] { lock.withLock { places } }
+            func savePlaces(added: [Place], edited: [(original: Place, edited: Place)]) throws {
+                try lock.withLock {
+                    for p in added {
+                        guard p.radius.isFinite && p.radius > 0 else {
+                            throw PlaceError.invalidRadius("Radius must be greater than 0")
+                        }
+                        places.append(p)
+                    }
+                    for pair in edited {
+                        guard pair.edited.radius.isFinite && pair.edited.radius > 0 else {
+                            throw PlaceError.invalidRadius("Radius must be greater than 0")
+                        }
+                        guard let idx = places.firstIndex(where: { $0.placeId == pair.original.placeId }) else {
+                            throw PlaceError.placeNotFound
+                        }
+                        places[idx] = pair.edited
+                    }
+                }
+            }
+            func existingGpxDateStrings() -> Set<String> { [] }
+            func loadGpx(dateString: String) -> ([GPXWaypoint], [GPXTrack]) { ([], []) }
+            func saveGpx(waypoints: [GPXWaypoint], tracks: [GPXTrack], dateString: String, createBackup: Bool) -> Bool { true }
+        }
+
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ArcZeroRadiusTest-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+        let placeDir = tmpRoot.appendingPathComponent("Place/9", isDirectory: true)
+        try FileManager.default.createDirectory(at: placeDir, withIntermediateDirectories: true)
+
+        // 1. Existing zero-radius place in backup (with mean: 0 and secondsFromGMT: 3600)
+        let zeroArcJSON = """
+        {"placeId":"9BE64684-B279-4758-90CB-8F56925E773E","name":"Areoclub Monte Cornizzolo","streetAddress":"Suello","secondsFromGMT":3600,"center":{"latitude":45.815395,"longitude":9.317356},"radius":{"mean":0,"sd":0}}
+        """
+        try zeroArcJSON.data(using: .utf8)!.write(to: placeDir.appendingPathComponent("9BE64684-B279-4758-90CB-8F56925E773E.json"))
+
+        // 2. Two backup files representing the same newly added place (same name within 5m) -> must add once and update in-place!
+        let newPlace1 = """
+        {"placeId":"94447FD8-E1C7-4099-9782-54A50877B9C0","name":"Riihiniemen uimaranta","center":{"latitude":61.47213,"longitude":23.89271},"radius":{"mean":12,"sd":2}}
+        """
+        let newPlace2 = """
+        {"placeId":"94447FD8-E1C7-4099-9782-54A50877B9C1","name":"Riihiniemen uimaranta","streetAddress":"Beach Rd","center":{"latitude":61.47214,"longitude":23.89272},"radius":{"mean":15,"sd":2}}
+        """
+        try newPlace1.data(using: .utf8)!.write(to: placeDir.appendingPathComponent("94447FD8-E1C7-4099-9782-54A50877B9C0.json"))
+        try newPlace2.data(using: .utf8)!.write(to: placeDir.appendingPathComponent("94447FD8-E1C7-4099-9782-54A50877B9C1.json"))
+
+        let storage = ValidatingPlaceStorage(places: [legacyZeroRadius])
+        let scan = ArcBackupScanner.scan(rootURL: tmpRoot, isExternalFolder: true, storage: storage)
+
+        var opts = ArcImportOptions()
+        opts.importPlaces = true
+        opts.importTimeline = false
+        opts.isDryRun = false
+
+        // Run 1: repairs legacy radius == 0, adds 1 new place (merging its duplicate in-place), 0 errors
+        let run1 = await ArcBackupImporter.runImport(scan: scan, options: opts, storage: storage) { _ in }
+        XCTAssertTrue(run1.errors.isEmpty, "Run 1 errors: \(run1.errors)")
+        XCTAssertEqual(run1.placesAdded, 1)
+        XCTAssertEqual(run1.placesMerged, 1)
+        let repaired = try XCTUnwrap(storage.places.first(where: { $0.placeId == legacyZeroRadius.placeId }))
+        XCTAssertEqual(repaired.radius, 50.0)
+        XCTAssertEqual(repaired.secondsFromGMT, 3600)
+
+        // Run 2: completely idempotent (+0 added, 0 merged, 0 errors!)
+        let run2 = await ArcBackupImporter.runImport(scan: scan, options: opts, storage: storage) { _ in }
+        XCTAssertTrue(run2.errors.isEmpty, "Run 2 errors: \(run2.errors)")
+        XCTAssertEqual(run2.placesAdded, 0)
+        XCTAssertEqual(run2.placesMerged, 0)
+    }
+
     func testArcImporterRealUserBackupDryRunSmoke() async throws {
         // Set RUN_REAL_ARC_BACKUP_TEST=1 in scheme env to execute the full 180k-file real-data dry-run (~2.5m in Debug).
         guard ProcessInfo.processInfo.environment["RUN_REAL_ARC_BACKUP_TEST"] == "1" else {
