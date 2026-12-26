@@ -109,6 +109,37 @@ class FileManagerUtil {
         }
     }
 
+    /// Moves an entire directory from `Import/Arc/...` to `Import/Done/<sessionTimestamp>/...` in O(1) via APFS rename.
+    func moveDirectoryToImportDone(_ dirUrl: URL, sessionTimestamp: String) throws {
+        let fileManager = FileManager.default
+        guard fileManager.fileExists(atPath: dirUrl.path) else { return }
+
+        let documentsUrl = fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let doneFolder = documentsUrl.appendingPathComponent("Import/Done/\(sessionTimestamp)")
+
+        let components = dirUrl.pathComponents
+        guard let importIndex = components.firstIndex(of: "Import") else {
+            LogManager.shared.logData(context: "MoveFile", content: "Could not find 'Import' in directory path: \(dirUrl.path)", verbosity: 1)
+            throw NSError(domain: "FileManagerError", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "Could not find 'Import' in path"])
+        }
+
+        let destinationUrl: URL
+        if let arcIndex = components.firstIndex(of: "Arc"), arcIndex > importIndex, arcIndex + 1 < components.count {
+            let subPath = components[(arcIndex + 1)...].joined(separator: "/")
+            destinationUrl = doneFolder.appendingPathComponent(subPath)
+        } else {
+            destinationUrl = doneFolder.appendingPathComponent(dirUrl.lastPathComponent)
+        }
+
+        try fileManager.createDirectory(at: destinationUrl.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if fileManager.fileExists(atPath: destinationUrl.path) {
+            try fileManager.removeItem(at: destinationUrl)
+        }
+        try fileManager.moveItem(at: dirUrl, to: destinationUrl)
+        LogManager.shared.logData(context: "MoveFile", content: "Moved directory \(dirUrl.lastPathComponent) to \(destinationUrl.path)", verbosity: 3)
+    }
+
     func cleanupEmptyFolders(in baseFolder: String) throws {
         let fileManager = FileManager.default
         let documentsUrl = fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]

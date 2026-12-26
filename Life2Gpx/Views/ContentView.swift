@@ -196,6 +196,7 @@ struct ContentView: View {
                                 DatePicker("", selection: $selectedDate, in: minDayStart...max(minDayStart, maxDayStart), displayedComponents: .date)
                                     .fixedSize()
                                     .labelsHidden()
+                                    .id("\(minDayStart.timeIntervalSince1970)-\(maxDayStart.timeIntervalSince1970)")
                             }
                             
                             Button(action: {
@@ -491,7 +492,14 @@ struct ContentView: View {
         .onChange(of: scenePhase) { oldPhase, newPhase in
             logContentSnapshot("ContentView scene phase \(oldPhase) -> \(newPhase)")
         }
-        .fullScreenCover(isPresented: $showSettings) {
+        .onReceive(NotificationCenter.default.publisher(for: .gpxDataDidChange)) { _ in
+            TimelineDataStore.shared.invalidateAll()
+            refreshData()
+        }
+        .fullScreenCover(isPresented: $showSettings, onDismiss: {
+            TimelineDataStore.shared.invalidateAll()
+            refreshData()
+        }) {
             ManagementView()
                 .environmentObject(locationManager)
         }

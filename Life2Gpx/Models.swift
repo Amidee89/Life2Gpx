@@ -657,7 +657,7 @@ extension Double {
     }
 }
 
-struct TimerEntry: Identifiable {
+struct TimerEntry: Identifiable, Sendable {
     let id: String
     let duration: TimeInterval
     let parent: String?

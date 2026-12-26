@@ -89,7 +89,7 @@ class ActivityRulesManager: ObservableObject {
             resultingActivityType: "running",
             conditions: [
                 RuleCondition(logicalOperator: .and, conditionType: .iosActivityType, value1: "walking", value2: "50"),
-                RuleCondition(logicalOperator: .and, conditionType: .speed, comparisonOperator: .moreThan, value1: "10")
+                RuleCondition(logicalOperator: .and, conditionType: .speed, comparisonOperator: .between, value1: "10", value2: "25")
             ]
         )
         
@@ -234,8 +234,18 @@ class ActivityRulesManager: ObservableObject {
         return trimmed
     }
 
-    func evaluate(track: GPXTrack, previousWaypoint: GPXWaypoint?, nextWaypoint: GPXWaypoint?) async -> String? {
-        switch await evaluateOutcome(track: track, previousWaypoint: previousWaypoint, nextWaypoint: nextWaypoint) {
+    func evaluate(
+        track: GPXTrack,
+        previousWaypoint: GPXWaypoint?,
+        nextWaypoint: GPXWaypoint?,
+        allowNetworkLookups: Bool = true
+    ) async -> String? {
+        switch await evaluateOutcome(
+            track: track,
+            previousWaypoint: previousWaypoint,
+            nextWaypoint: nextWaypoint,
+            allowNetworkLookups: allowNetworkLookups
+        ) {
         case .matched(let type):
             return type
         case .noMatch:
@@ -243,11 +253,75 @@ class ActivityRulesManager: ObservableObject {
         }
     }
 
-    private func evaluateOutcome(track: GPXTrack, previousWaypoint: GPXWaypoint?, nextWaypoint: GPXWaypoint?) async -> EvaluationOutcome {
+    /// Evaluates split rules + offline categorization rules in memory (skipping network-bound conditions like overWaterPercent),
+    /// returning the resulting split/categorized/merged tracks without modifying files or notifications.
+    func classifyOffline(
+        track: GPXTrack,
+        previousWaypoint: GPXWaypoint?,
+        nextWaypoint: GPXWaypoint?
+    ) async -> [GPXTrack] {
+        let workingTrack = GPXUtils.deepCopyTrack(track)
+        let splitTracks = split(track: workingTrack)
+        var categorizedTracks: [GPXTrack] = []
+
+        for splitTrack in splitTracks {
+            let isWorkoutTrack = isConfirmedWorkoutTrack(splitTrack)
+            if !isWorkoutTrack {
+                if case .matched(let newType) = await evaluateOutcome(
+                    track: splitTrack,
+                    previousWaypoint: previousWaypoint,
+                    nextWaypoint: nextWaypoint,
+                    allowNetworkLookups: false
+                ) {
+                    splitTrack.type = newType
+                }
+            } else if normalizedTrackType(splitTrack.type) == nil {
+                let workoutType = splitTrack.segments
+                    .flatMap { $0.points }
+                    .compactMap { $0.extensions?[GPXExtensionKey.workoutType.rawValue].text }
+                    .first
+                splitTrack.type = workoutType
+            }
+            categorizedTracks.append(splitTrack)
+        }
+
+        var mergedTracks: [GPXTrack] = []
+        for categorizedTrack in categorizedTracks {
+            if let lastTrack = mergedTracks.last,
+               normalizedTrackType(lastTrack.type) == normalizedTrackType(categorizedTrack.type) {
+                let targetSegment = lastTrack.segments.last ?? {
+                    let newSegment = GPXTrackSegment()
+                    lastTrack.add(trackSegment: newSegment)
+                    return newSegment
+                }()
+                for segment in categorizedTrack.segments {
+                    for point in segment.points {
+                        targetSegment.add(trackpoint: point)
+                    }
+                }
+            } else {
+                mergedTracks.append(categorizedTrack)
+            }
+        }
+        return mergedTracks
+    }
+
+    private func evaluateOutcome(
+        track: GPXTrack,
+        previousWaypoint: GPXWaypoint?,
+        nextWaypoint: GPXWaypoint?,
+        allowNetworkLookups: Bool = true
+    ) async -> EvaluationOutcome {
         let activeRules = self.rules.filter { $0.isActive }
         
         for rule in activeRules {
-            if await evaluateRule(rule, track: track, previousWaypoint: previousWaypoint, nextWaypoint: nextWaypoint) {
+            if await evaluateRule(
+                rule,
+                track: track,
+                previousWaypoint: previousWaypoint,
+                nextWaypoint: nextWaypoint,
+                allowNetworkLookups: allowNetworkLookups
+            ) {
                 let type = rule.resultingActivityType
                 return .matched(type.caseInsensitiveCompare("unknown") == .orderedSame ? nil : type)
             }
@@ -581,13 +655,25 @@ class ActivityRulesManager: ObservableObject {
         return resultingTracks
     }
     
-    private func evaluateRule(_ rule: ActivityRule, track: GPXTrack, previousWaypoint: GPXWaypoint?, nextWaypoint: GPXWaypoint?) async -> Bool {
+    private func evaluateRule(
+        _ rule: ActivityRule,
+        track: GPXTrack,
+        previousWaypoint: GPXWaypoint?,
+        nextWaypoint: GPXWaypoint?,
+        allowNetworkLookups: Bool = true
+    ) async -> Bool {
         guard !rule.conditions.isEmpty else { return false }
         
         var currentResult = false
         
         for (index, condition) in rule.conditions.enumerated() {
-            let conditionResult = await evaluateCondition(condition, track: track, previousWaypoint: previousWaypoint, nextWaypoint: nextWaypoint)
+            let conditionResult = await evaluateCondition(
+                condition,
+                track: track,
+                previousWaypoint: previousWaypoint,
+                nextWaypoint: nextWaypoint,
+                allowNetworkLookups: allowNetworkLookups
+            )
             
             if index == 0 {
                 currentResult = conditionResult
@@ -603,7 +689,13 @@ class ActivityRulesManager: ObservableObject {
         return currentResult
     }
     
-    private func evaluateCondition(_ condition: RuleCondition, track: GPXTrack, previousWaypoint: GPXWaypoint?, nextWaypoint: GPXWaypoint?) async -> Bool {
+    private func evaluateCondition(
+        _ condition: RuleCondition,
+        track: GPXTrack,
+        previousWaypoint: GPXWaypoint?,
+        nextWaypoint: GPXWaypoint?,
+        allowNetworkLookups: Bool = true
+    ) async -> Bool {
         let allPoints = track.segments.flatMap { $0.points }
         guard !allPoints.isEmpty else { return false }
         
@@ -628,6 +720,7 @@ class ActivityRulesManager: ObservableObject {
             return compare(value: ele, condition: condition)
             
         case .overWaterPercent:
+            guard allowNetworkLookups else { return false }
             let waterPercent = await calculateOverWaterPercent(points: allPoints)
             return compare(value: waterPercent, condition: condition)
             

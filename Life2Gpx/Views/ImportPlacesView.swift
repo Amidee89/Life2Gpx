@@ -3,13 +3,13 @@ import CoreLocation
 
 private let importBatchSize = 50
 
-struct ImportFileError: Identifiable {
+struct ImportFileError: Identifiable, Sendable {
     let id = UUID()
     let filename: String
     let error: String
 }
 
-private final class ImportCancelFlag: @unchecked Sendable {
+final class ImportCancelFlag: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
 
@@ -23,7 +23,7 @@ private final class ImportCancelFlag: @unchecked Sendable {
 }
 
 /// O(1) lookup index for duplicate detection during bulk place imports.
-private struct ImportPlaceIndex {
+struct ImportPlaceIndex {
     private var byId: [String: Place] = [:]
     private var byPreviousId: [String: String] = [:] // previousId -> canonical placeId
     private var byNormalizedName: [String: [String]] = [:] // normalizedName -> [canonical placeId]
@@ -266,14 +266,25 @@ struct ImportPlacesView: View {
         }
     }
     
-    nonisolated private static func checkForArcPlaceBackups() throws -> Int {
+    nonisolated private static func resolveArcPlaceFolder() -> URL? {
         let fileManager = FileManager.default
         let documentsUrl = fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let arcFolderUrl = documentsUrl.appendingPathComponent("Import/Arc/Place")
-        
-        var isDirectory: ObjCBool = false
-        guard fileManager.fileExists(atPath: arcFolderUrl.path, isDirectory: &isDirectory),
-              isDirectory.boolValue else {
+        let candidates = [
+            documentsUrl.appendingPathComponent("Import/Arc/Place"),
+            documentsUrl.appendingPathComponent("Import/Arc/Backups/Place")
+        ]
+        for url in candidates {
+            var isDirectory: ObjCBool = false
+            if fileManager.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue {
+                return url
+            }
+        }
+        return nil
+    }
+
+    nonisolated private static func checkForArcPlaceBackups() throws -> Int {
+        let fileManager = FileManager.default
+        guard let arcFolderUrl = resolveArcPlaceFolder() else {
             return 0
         }
         
@@ -658,6 +669,9 @@ struct ImportProgressView: View {
             timingReport = timer.entries
             importEndTime = Date()
             isComplete = true
+            if counters.added > 0 || counters.merged > 0 {
+                NotificationCenter.default.post(name: .gpxDataDidChange, object: nil)
+            }
 
         case .failure(let error):
             fatalErrorMessage = error.localizedDescription
@@ -849,9 +863,15 @@ struct ImportProgressView: View {
         let startCountFiles = Date()
         let fileManager = FileManager.default
         let documentsUrl = fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let arcFolderUrl = documentsUrl.appendingPathComponent("Import/Arc/Place")
-
-        guard let enumerator = fileManager.enumerator(
+        let candidateFolders = [
+            documentsUrl.appendingPathComponent("Import/Arc/Place"),
+            documentsUrl.appendingPathComponent("Import/Arc/Backups/Place")
+        ]
+        guard let arcFolderUrl = candidateFolders.first(where: {
+            var isDir: ObjCBool = false
+            return fileManager.fileExists(atPath: $0.path, isDirectory: &isDir) && isDir.boolValue
+        }),
+        let enumerator = fileManager.enumerator(
             at: arcFolderUrl,
             includingPropertiesForKeys: [.isRegularFileKey],
             options: [.skipsHiddenFiles]
@@ -919,6 +939,15 @@ struct ImportProgressView: View {
                     if let value = jsonObject[field] {
                         placeDict[field] = value
                     }
+                }
+                if let googleId = jsonObject["googlePlaceId"] as? String, !googleId.isEmpty {
+                    placeDict["googlePlacesId"] = googleId
+                }
+                if let googleCat = jsonObject["googlePrimaryType"] as? String, !googleCat.isEmpty {
+                    placeDict["googlePlacesCategoryId"] = googleCat
+                }
+                if let mapboxCat = jsonObject["mapboxCategory"] as? String, !mapboxCat.isEmpty {
+                    placeDict["mapboxCategoryId"] = mapboxCat
                 }
 
                 let cleanedData = try JSONSerialization.data(withJSONObject: [placeDict])

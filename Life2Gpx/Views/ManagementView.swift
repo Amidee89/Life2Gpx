@@ -70,6 +70,9 @@ struct ImportSubmenuView: View {
                     Text("To start importing places, place Life2Gpx places.json files in the Import folder or the Place folder of an Arc backup in Import/Arc.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    Text("To import an Arc Backup (Places and Timeline), place your Arc Backups folder in Import/Arc or choose it directly from Files inside Import Arc Backups.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     Text("To import GPX files, place them in the app's main folder. The GPX import will sort them into year folders.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -83,7 +86,7 @@ struct ImportSubmenuView: View {
                 NavigationLink(destination: FileManagementView()) {
                     Text("Import GPX")
                 }
-                NavigationLink(destination: EmptyView()) {
+                NavigationLink(destination: ImportArcBackupView()) {
                     Text("Import Arc Backups")
                 }
             }
@@ -120,6 +123,9 @@ struct FileManagementView: View {
                             parts.append("\(result.failed) file\(result.failed == 1 ? "" : "s") failed.")
                         }
                         organizeResultMessage = parts.joined(separator: " ")
+                    }
+                    if result.moved > 0 {
+                        NotificationCenter.default.post(name: .gpxDataDidChange, object: nil)
                     }
                     showOrganizeResult = true
                 }) {

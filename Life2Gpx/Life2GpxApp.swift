@@ -126,4 +126,5 @@ struct Life2GpxApp: App {
 
 extension Notification.Name {
     static let loadTodayData = Notification.Name("loadTodayData")
+    static let gpxDataDidChange = Notification.Name("gpxDataDidChange")
 }
