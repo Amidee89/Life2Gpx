@@ -74,6 +74,9 @@ class NotificationManager: ObservableObject {
     }
 
     static func isUnknownTrack(_ track: GPXTrack) -> Bool {
+        guard !GPXUtils.isZeroPointTrack(track) else {
+            return false
+        }
         guard let type = track.type?.trimmingCharacters(in: .whitespacesAndNewlines), !type.isEmpty else {
             return true
         }
@@ -112,6 +115,7 @@ class NotificationManager: ObservableObject {
         var activityMap: [String: Double] = [:]
 
         for track in tracks {
+            guard !GPXUtils.isZeroPointTrack(track) else { continue }
             if isUnknownTrack(track) {
                 unknownTracksCount += 1
             }
@@ -430,7 +434,7 @@ class NotificationManager: ObservableObject {
         content.sound = .default
         content.interruptionLevel = .timeSensitive
 
-        let firstTrackStartTime = firstTrack.segments.first?.points.first?.time ?? date
+        let firstTrackStartTime = GPXUtils.trackTimeRange(firstTrack)?.start ?? date
         let userInfo: [AnyHashable: Any] = [
             "notificationType": "unknownTrack",
             "trackTimestamp": firstTrackStartTime.timeIntervalSince1970,

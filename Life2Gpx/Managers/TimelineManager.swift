@@ -11,7 +11,8 @@ func loadTimelineForDate(_ selectedDate: Date, completion: @escaping ([TimelineO
         content: "loadTimelineForDate started for \(selectedDate). \(ResourceDiagnostics.memorySnapshot()), network={\(NetworkDiagnostics.shared.snapshot())}",
         verbosity: 5
     )
-    GPXManager.shared.loadFileOffMain(forDate: selectedDate) { gpxWaypoints, gpxTracks in
+    GPXManager.shared.loadFileOffMain(forDate: selectedDate) { loadedWaypoints, gpxTracks in
+        var gpxWaypoints = loadedWaypoints
         var timelineObjects = [TimelineObject]()
         LogManager.shared.logData(
             context: "TimelineManager",
@@ -56,6 +57,16 @@ func loadTimelineForDate(_ selectedDate: Date, completion: @escaping ([TimelineO
             }
 
             if updatedAny {
+                let settings = SettingsManager.shared
+                if settings.autoMergeConsecutiveSamePlaceVisits {
+                    _ = AutomaticVisitMerger.mergeConsecutiveSamePlaceVisits(
+                        waypoints: &gpxWaypoints,
+                        tracks: gpxTracks,
+                        positionMode: settings.autoMergeVisitPositionMode,
+                        addSteps: settings.mergeVisitAddSteps,
+                        places: PlaceManager.shared.getAllPlaces()
+                    )
+                }
                 LogManager.shared.logData(context: "TimelineManager", content: "Auto-updated place info / matched unknown places on file open for \(selectedDate). Saving GPX.", verbosity: 3)
                 GPXManager.shared.saveLocationData(gpxWaypoints, tracks: gpxTracks, forDate: selectedDate)
             }

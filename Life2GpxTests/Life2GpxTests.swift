@@ -1785,6 +1785,852 @@ final class Life2GpxTests: XCTestCase {
         XCTAssertEqual(run2.placesMerged, 0)
     }
 
+    // MARK: - Bundle 1: Track Auto-Merge, Protection, Departure Estimation & Zero-Point Tracks
+
+    func testPostEditAutoMergeContiguousSameTypeAndRespectsWaypoints() {
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+        // Scenario 1: [Home 0s] -> [walking 60..120s] -> [walking (edited, confirmed) 120..180s] -> [walking 180..240s] -> [Office 240s]
+        let home = makeWaypoint(at: t0)
+        let office = makeWaypoint(at: t0.addingTimeInterval(240))
+        let tr1 = makeTrack(type: "walking", pointCount: 3, startingAt: t0.addingTimeInterval(60))
+        let tr2 = makeTrack(type: "walking", pointCount: 3, startingAt: t0.addingTimeInterval(120))
+        GPXUtils.setUserConfirmed(true, for: tr2)
+        let tr3 = makeTrack(type: "walking", pointCount: 3, startingAt: t0.addingTimeInterval(180))
+
+        var tracks = [tr1, tr2, tr3]
+        let result = AutomaticTrackMerger.mergeContiguousTracksAround(
+            index: 1,
+            tracks: &tracks,
+            waypoints: [home, office],
+            mergeSameKnownType: true,
+            absorbAdjacentSmallUnknowns: false,
+            maximumUnknownPoints: 2,
+            minimumKnownPoints: 3
+        )
+        XCTAssertEqual(result.sameTypeTracksMerged, 2)
+        XCTAssertEqual(result.unknownTracksAbsorbed, 0)
+        XCTAssertEqual(tracks.count, 1)
+        XCTAssertEqual(GPXUtils.trackPointCount(tracks[0]), 9)
+        XCTAssertTrue(GPXUtils.isUserConfirmedTrack(tracks[0]))
+
+        // Scenario 2: Intervening visit between two same-type tracks must block merge
+        let midVisit = makeWaypoint(at: t0.addingTimeInterval(150))
+        let a = makeTrack(type: "walking", pointCount: 3, startingAt: t0.addingTimeInterval(60))
+        let b = makeTrack(type: "walking", pointCount: 3, startingAt: t0.addingTimeInterval(180))
+        var separatedTracks = [a, b]
+        let blocked = AutomaticTrackMerger.mergeContiguousTracksAround(
+            index: 1,
+            tracks: &separatedTracks,
+            waypoints: [home, midVisit, office],
+            mergeSameKnownType: true,
+            absorbAdjacentSmallUnknowns: false,
+            maximumUnknownPoints: 2,
+            minimumKnownPoints: 3
+        )
+        XCTAssertFalse(blocked.didMerge)
+        XCTAssertEqual(separatedTracks.count, 2)
+
+        // Scenario 3: Visit at exact boundary (start of later track) blocks merge,
+        // while visit at exact start of 1-pt earlier track does NOT block merge.
+        let boundaryVisit = makeWaypoint(at: t0.addingTimeInterval(120))
+        let c1 = makeTrack(type: "cycling", pointCount: 3, startingAt: t0.addingTimeInterval(60)) // 60..62
+        let c2 = makeTrack(type: "cycling", pointCount: 3, startingAt: t0.addingTimeInterval(120)) // 120..122
+        var boundaryTracks = [c1, c2]
+        let blockedBoundary = AutomaticTrackMerger.mergeContiguousTracksAround(
+            index: 0,
+            tracks: &boundaryTracks,
+            waypoints: [boundaryVisit],
+            mergeSameKnownType: true,
+            absorbAdjacentSmallUnknowns: false,
+            maximumUnknownPoints: 2,
+            minimumKnownPoints: 3
+        )
+        XCTAssertFalse(blockedBoundary.didMerge)
+
+        let startVisit = makeWaypoint(at: t0.addingTimeInterval(60))
+        let onePt = makeTrack(type: "cycling", pointCount: 1, startingAt: t0.addingTimeInterval(60))
+        let follow = makeTrack(type: "cycling", pointCount: 3, startingAt: t0.addingTimeInterval(90))
+        var onePtTracks = [onePt, follow]
+        let mergedOnePt = AutomaticTrackMerger.mergeContiguousTracksAround(
+            index: 1,
+            tracks: &onePtTracks,
+            waypoints: [startVisit],
+            mergeSameKnownType: true,
+            absorbAdjacentSmallUnknowns: false,
+            maximumUnknownPoints: 2,
+            minimumKnownPoints: 3
+        )
+        XCTAssertEqual(mergedOnePt.sameTypeTracksMerged, 1)
+        XCTAssertEqual(onePtTracks.count, 1)
+    }
+
+    func testPostEditRecheckAbsorbsAdjacentSmallUnknownTracks() {
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+        let leadingUnknown = makeTrack(type: nil, pointCount: 2, startingAt: t0.addingTimeInterval(60))
+        let assignedAuto = makeTrack(type: "automotive", pointCount: 5, startingAt: t0.addingTimeInterval(120))
+        let trailingSmallUnknown = makeTrack(type: "unknown", pointCount: 1, startingAt: t0.addingTimeInterval(180))
+        let trailingLargeUnknown = makeTrack(type: nil, pointCount: 4, startingAt: t0.addingTimeInterval(240))
+
+        var tracks = [leadingUnknown, assignedAuto, trailingSmallUnknown, trailingLargeUnknown]
+        let result = AutomaticTrackMerger.mergeContiguousTracksAround(
+            index: 1,
+            tracks: &tracks,
+            waypoints: [],
+            mergeSameKnownType: false,
+            absorbAdjacentSmallUnknowns: true,
+            maximumUnknownPoints: 2,
+            minimumKnownPoints: 3
+        )
+        XCTAssertEqual(result.sameTypeTracksMerged, 0)
+        XCTAssertEqual(result.unknownTracksAbsorbed, 2)
+        XCTAssertEqual(tracks.count, 2)
+        XCTAssertEqual(tracks[0].type, "automotive")
+        XCTAssertEqual(GPXUtils.trackPointCount(tracks[0]), 8)
+        XCTAssertEqual(GPXUtils.trackPointCount(tracks[1]), 4)
+
+        // Confirmed unknown track must NOT be absorbed
+        let confirmedUnknown = makeTrack(type: nil, pointCount: 1, startingAt: t0.addingTimeInterval(60))
+        GPXUtils.setUserConfirmed(true, for: confirmedUnknown)
+        let known = makeTrack(type: "walking", pointCount: 5, startingAt: t0.addingTimeInterval(120))
+        var protectedTracks = [confirmedUnknown, known]
+        let protectedRes = AutomaticTrackMerger.mergeContiguousTracksAround(
+            index: 1,
+            tracks: &protectedTracks,
+            waypoints: [],
+            mergeSameKnownType: false,
+            absorbAdjacentSmallUnknowns: true,
+            maximumUnknownPoints: 2,
+            minimumKnownPoints: 3
+        )
+        XCTAssertFalse(protectedRes.didMerge)
+        XCTAssertEqual(protectedTracks.count, 2)
+    }
+
+    func testTrackUserConfirmedAndActiveTrackProtection() {
+        let now = Date()
+        let track = makeTrack(type: "train", pointCount: 4, startingAt: now.addingTimeInterval(-300))
+        XCTAssertFalse(GPXUtils.isUserConfirmedTrack(track))
+
+        GPXUtils.setUserConfirmed(true, for: track)
+        XCTAssertTrue(GPXUtils.isUserConfirmedTrack(track))
+
+        let copied = GPXUtils.deepCopyTrack(track)
+        XCTAssertTrue(GPXUtils.isUserConfirmedTrack(copied))
+
+        let (_, exportedTracks) = GPXUtils.exportFilteredCopy(
+            waypoints: [],
+            tracks: [track],
+            settings: GPXExportSettings()
+        )
+        XCTAssertEqual(exportedTracks.count, 1)
+        XCTAssertTrue(GPXUtils.isUserConfirmedTrack(exportedTracks[0]))
+
+        let (split1, split2) = GPXUtils.splitTrack(track, at: now.addingTimeInterval(-299))
+        XCTAssertTrue(GPXUtils.isUserConfirmedTrack(split1))
+        XCTAssertTrue(GPXUtils.isUserConfirmedTrack(split2))
+
+        GPXUtils.setUserConfirmed(false, for: track)
+        XCTAssertFalse(GPXUtils.isUserConfirmedTrack(track))
+
+        // Active current track detection
+        let olderTrack = makeTrack(type: "walking", pointCount: 3, startingAt: now.addingTimeInterval(-3600))
+        let openCurrentTrack = makeTrack(type: "automotive", pointCount: 3, startingAt: now.addingTimeInterval(-120))
+        let earlierVisit = makeWaypoint(at: now.addingTimeInterval(-600))
+        let closingVisit = makeWaypoint(at: now.addingTimeInterval(-10))
+
+        XCTAssertTrue(AutomaticTrackMerger.isTrackCurrentlyActive(
+            openCurrentTrack,
+            in: [olderTrack, openCurrentTrack],
+            waypoints: [earlierVisit],
+            fileDate: now
+        ))
+        XCTAssertFalse(AutomaticTrackMerger.isTrackCurrentlyActive(
+            olderTrack,
+            in: [olderTrack, openCurrentTrack],
+            waypoints: [earlierVisit],
+            fileDate: now
+        ))
+        XCTAssertFalse(AutomaticTrackMerger.isTrackCurrentlyActive(
+            openCurrentTrack,
+            in: [olderTrack, openCurrentTrack],
+            waypoints: [earlierVisit, closingVisit],
+            fileDate: now
+        ))
+        XCTAssertFalse(AutomaticTrackMerger.isTrackCurrentlyActive(
+            openCurrentTrack,
+            in: [openCurrentTrack],
+            waypoints: [],
+            fileDate: now.addingTimeInterval(-86_400)
+        ))
+    }
+
+    func testStationaryDepartureEstimatorWithCoreMotionHistory() {
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        let windowStart = base // 00:00 offset
+        let windowEnd = base.addingTimeInterval(3 * 3600 + 45 * 60) // +3h45m
+
+        // 1. Kitchen walk at +1h00m followed by stationary at +1h01m, then real departure at +3h32m
+        let history1 = [
+            MotionHistoryEntry(startDate: base, stationary: true, confidence: .high),
+            MotionHistoryEntry(startDate: base.addingTimeInterval(3600), walking: true, confidence: .high),
+            MotionHistoryEntry(startDate: base.addingTimeInterval(3660), stationary: true, confidence: .high),
+            MotionHistoryEntry(startDate: base.addingTimeInterval(3 * 3600 + 32 * 60), walking: true, confidence: .high),
+            MotionHistoryEntry(startDate: base.addingTimeInterval(3 * 3600 + 35 * 60), automotive: true, confidence: .high)
+        ]
+        XCTAssertEqual(
+            StationaryDepartureEstimator.estimateMovementStart(activities: history1, windowStart: windowStart, windowEnd: windowEnd),
+            base.addingTimeInterval(3 * 3600 + 32 * 60)
+        )
+
+        // 2. Brief trailing crosswalk pause (30s) right before GPS lock -> still finds departure at +3h32m
+        let history2 = [
+            MotionHistoryEntry(startDate: base, stationary: true, confidence: .high),
+            MotionHistoryEntry(startDate: base.addingTimeInterval(3 * 3600 + 32 * 60), walking: true, confidence: .high),
+            MotionHistoryEntry(startDate: windowEnd.addingTimeInterval(-30), stationary: true, confidence: .high)
+        ]
+        XCTAssertEqual(
+            StationaryDepartureEstimator.estimateMovementStart(activities: history2, windowStart: windowStart, windowEnd: windowEnd),
+            base.addingTimeInterval(3 * 3600 + 32 * 60)
+        )
+
+        // 3. Long trailing stationary after old kitchen walk (2h44m stationary before GPS fix) -> returns nil (fallback)
+        let history3 = [
+            MotionHistoryEntry(startDate: base, stationary: true, confidence: .high),
+            MotionHistoryEntry(startDate: base.addingTimeInterval(3600), walking: true, confidence: .high),
+            MotionHistoryEntry(startDate: base.addingTimeInterval(3660), stationary: true, confidence: .high)
+        ]
+        XCTAssertNil(
+            StationaryDepartureEstimator.estimateMovementStart(activities: history3, windowStart: windowStart, windowEnd: windowEnd)
+        )
+
+        // 4. Pure stationary (train/plane tray table) -> returns nil (fallback)
+        let history4 = [
+            MotionHistoryEntry(startDate: base, stationary: true, confidence: .high),
+            MotionHistoryEntry(startDate: base.addingTimeInterval(7200), stationary: true, confidence: .medium)
+        ]
+        XCTAssertNil(
+            StationaryDepartureEstimator.estimateMovementStart(activities: history4, windowStart: windowStart, windowEnd: windowEnd)
+        )
+
+        // 5. Active motion that started slightly before windowStart clamps to windowStart
+        let history5 = [
+            MotionHistoryEntry(startDate: base.addingTimeInterval(-120), stationary: true, confidence: .high),
+            MotionHistoryEntry(startDate: base.addingTimeInterval(-30), walking: true, confidence: .high),
+            MotionHistoryEntry(startDate: base.addingTimeInterval(30), walking: true, confidence: .high)
+        ]
+        XCTAssertEqual(
+            StationaryDepartureEstimator.estimateMovementStart(activities: history5, windowStart: windowStart, windowEnd: base.addingTimeInterval(120)),
+            windowStart
+        )
+    }
+
+    func testZeroPointTracksPrunedAndIgnoredSafely() async {
+        let emptyTrackNoSegments = GPXTrack()
+        let emptyTrackEmptySegment = GPXTrack()
+        emptyTrackEmptySegment.add(trackSegment: GPXTrackSegment())
+        let validTrack = makeTrack(type: "walking", pointCount: 2, startingAt: Date())
+        validTrack.add(trackSegment: GPXTrackSegment()) // stray empty segment inside valid track
+
+        XCTAssertTrue(GPXUtils.isZeroPointTrack(emptyTrackNoSegments))
+        XCTAssertTrue(GPXUtils.isZeroPointTrack(emptyTrackEmptySegment))
+        XCTAssertFalse(GPXUtils.isZeroPointTrack(validTrack))
+
+        // Zero-point tracks must NEVER fire ghost unknown-track notifications or recap counts
+        XCTAssertFalse(NotificationManager.isUnknownTrack(emptyTrackNoSegments))
+        XCTAssertFalse(NotificationManager.isUnknownTrack(emptyTrackEmptySegment))
+        let recap = NotificationManager.extractDailyRecapData(
+            waypoints: [],
+            tracks: [emptyTrackNoSegments, emptyTrackEmptySegment, validTrack]
+        )
+        XCTAssertEqual(recap.unknownTracksCount, 0)
+
+        // ActivityRulesManager split & offline classification skip empty tracks cleanly
+        XCTAssertTrue(ActivityRulesManager.shared.split(track: emptyTrackNoSegments).isEmpty)
+        XCTAssertTrue(ActivityRulesManager.shared.split(track: emptyTrackEmptySegment).isEmpty)
+        let offline = await ActivityRulesManager.shared.classifyOffline(
+            track: emptyTrackEmptySegment,
+            previousWaypoint: nil,
+            nextWaypoint: nil
+        )
+        XCTAssertTrue(offline.isEmpty)
+
+        // GPX export strips 0-point tracks and stray empty segments
+        let (_, exportedTracks) = GPXUtils.exportFilteredCopy(
+            waypoints: [],
+            tracks: [emptyTrackNoSegments, emptyTrackEmptySegment, validTrack],
+            settings: GPXExportSettings()
+        )
+        XCTAssertEqual(exportedTracks.count, 1)
+        XCTAssertEqual(exportedTracks[0].segments.count, 1)
+        XCTAssertEqual(GPXUtils.trackPointCount(exportedTracks[0]), 2)
+    }
+
+    func testAutoMergeConsecutiveSamePlaceVisitsPositionModesAndSteps() {
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let casa = Place(
+            placeId: "CASA-1",
+            name: "Casa",
+            center: Center(latitude: 45.48960, longitude: 9.24370),
+            radius: 100,
+            previousIds: ["OLD-CASA"]
+        )
+
+        func makeVisit(lat: Double, lon: Double, ele: Double, offsetSec: TimeInterval, placeId: String, steps: Int) -> GPXWaypoint {
+            let wp = GPXWaypoint(latitude: lat, longitude: lon)
+            wp.elevation = ele
+            wp.time = t0.addingTimeInterval(offsetSec)
+            wp.name = "Casa"
+            GPXUtils.updateExtension(for: wp, with: [
+                GPXExtensionKey.placeId.rawValue: placeId,
+                GPXExtensionKey.steps.rawValue: String(steps)
+            ])
+            return wp
+        }
+
+        // 3 consecutive visits inside Casa's 100m radius (first uses previousId!)
+        func threeVisits() -> [GPXWaypoint] {
+            [
+                makeVisit(lat: 45.48950, lon: 9.24360, ele: 120.0, offsetSec: 0, placeId: "OLD-CASA", steps: 100),
+                makeVisit(lat: 45.48960, lon: 9.24370, ele: 123.0, offsetSec: 600, placeId: "CASA-1", steps: 200),
+                makeVisit(lat: 45.48970, lon: 9.24380, ele: 126.0, offsetSec: 1200, placeId: "CASA-1", steps: 50)
+            ]
+        }
+
+        // 1. Earlier position mode (default) with addSteps = true
+        var earlierWps = threeVisits()
+        let earlierRes = AutomaticVisitMerger.mergeConsecutiveSamePlaceVisits(
+            waypoints: &earlierWps,
+            tracks: [],
+            positionMode: .earlier,
+            addSteps: true,
+            places: [casa]
+        )
+        XCTAssertEqual(earlierRes.mergedPairsCount, 2)
+        XCTAssertEqual(earlierWps.count, 1)
+        XCTAssertEqual(earlierWps[0].time, t0)
+        XCTAssertEqual(earlierWps[0].latitude ?? 0, 45.48950, accuracy: 1e-5)
+        XCTAssertEqual(earlierWps[0].longitude ?? 0, 9.24360, accuracy: 1e-5)
+        XCTAssertEqual(earlierWps[0].elevation ?? 0, 120.0, accuracy: 1e-3)
+        XCTAssertEqual(earlierWps[0].extensions?["Steps"].text, "350")
+
+        // 2. Later position mode (keeps earliest arrival time, later coordinates, sums steps)
+        var laterWps = threeVisits()
+        let laterRes = AutomaticVisitMerger.mergeConsecutiveSamePlaceVisits(
+            waypoints: &laterWps,
+            tracks: [],
+            positionMode: .later,
+            addSteps: true,
+            places: [casa]
+        )
+        XCTAssertEqual(laterRes.mergedPairsCount, 2)
+        XCTAssertEqual(laterWps.count, 1)
+        XCTAssertEqual(laterWps[0].time, t0)
+        XCTAssertEqual(laterWps[0].latitude ?? 0, 45.48970, accuracy: 1e-5)
+        XCTAssertEqual(laterWps[0].longitude ?? 0, 9.24380, accuracy: 1e-5)
+        XCTAssertEqual(laterWps[0].elevation ?? 0, 126.0, accuracy: 1e-3)
+        XCTAssertEqual(laterWps[0].extensions?["Steps"].text, "350")
+
+        // 3. Average position mode (true 3-point unweighted mean, addSteps = false preserves base steps)
+        var avgWps = threeVisits()
+        let avgRes = AutomaticVisitMerger.mergeConsecutiveSamePlaceVisits(
+            waypoints: &avgWps,
+            tracks: [],
+            positionMode: .average,
+            addSteps: false,
+            places: [casa]
+        )
+        XCTAssertEqual(avgRes.mergedPairsCount, 2)
+        XCTAssertEqual(avgWps.count, 1)
+        XCTAssertEqual(avgWps[0].time, t0)
+        XCTAssertEqual(avgWps[0].latitude ?? 0, 45.48960, accuracy: 1e-5)
+        XCTAssertEqual(avgWps[0].longitude ?? 0, 9.24370, accuracy: 1e-5)
+        XCTAssertEqual(avgWps[0].elevation ?? 0, 123.0, accuracy: 1e-3)
+        XCTAssertEqual(avgWps[0].extensions?["Steps"].text, "100")
+    }
+
+    func testAutoMergeVisitsRespectsPolygonRadiusTracksAndSentinels() {
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+        let polygonPlace = Place(
+            placeId: "CAMPUS",
+            name: "Campus",
+            center: Center(latitude: 45.5000, longitude: 9.2000),
+            radius: 50,
+            perimeterPolygonPoints: [
+                Center(latitude: 45.4990, longitude: 9.1990),
+                Center(latitude: 45.4990, longitude: 9.2010),
+                Center(latitude: 45.5010, longitude: 9.2010),
+                Center(latitude: 45.5010, longitude: 9.1990)
+            ]
+        )
+
+        func wp(_ lat: Double, _ lon: Double, _ sec: TimeInterval, placeId: String?) -> GPXWaypoint {
+            let w = GPXWaypoint(latitude: lat, longitude: lon)
+            w.time = t0.addingTimeInterval(sec)
+            if let placeId {
+                GPXUtils.updateExtension(for: w, with: [GPXExtensionKey.placeId.rawValue: placeId])
+            }
+            return w
+        }
+
+        // 1. Both inside polygon -> merges
+        var insidePoly = [
+            wp(45.4995, 9.1995, 0, placeId: "CAMPUS"),
+            wp(45.5005, 9.2005, 300, placeId: "CAMPUS")
+        ]
+        let polyMerged = AutomaticVisitMerger.mergeConsecutiveSamePlaceVisits(
+            waypoints: &insidePoly,
+            tracks: [],
+            positionMode: .earlier,
+            addSteps: true,
+            places: [polygonPlace]
+        )
+        XCTAssertEqual(polyMerged.mergedPairsCount, 1)
+        XCTAssertEqual(insidePoly.count, 1)
+
+        // 2. Second visit outside polygon (even with same PlaceId) -> does NOT merge
+        var outsidePoly = [
+            wp(45.5000, 9.2000, 0, placeId: "CAMPUS"),
+            wp(45.5050, 9.2050, 300, placeId: "CAMPUS")
+        ]
+        let polyBlocked = AutomaticVisitMerger.mergeConsecutiveSamePlaceVisits(
+            waypoints: &outsidePoly,
+            tracks: [],
+            positionMode: .earlier,
+            addSteps: true,
+            places: [polygonPlace]
+        )
+        XCTAssertFalse(polyBlocked.didMerge)
+        XCTAssertEqual(outsidePoly.count, 2)
+
+        // 3. Intervening track between two visits to same place -> does NOT merge
+        var withMiddleTrack = [
+            wp(45.5000, 9.2000, 0, placeId: "CAMPUS"),
+            wp(45.5002, 9.2002, 600, placeId: "CAMPUS")
+        ]
+        let middleTrack = makeTrack(type: "walking", pointCount: 3, startingAt: t0.addingTimeInterval(120))
+        let blockedByTrack = AutomaticVisitMerger.mergeConsecutiveSamePlaceVisits(
+            waypoints: &withMiddleTrack,
+            tracks: [middleTrack],
+            positionMode: .earlier,
+            addSteps: true,
+            places: [polygonPlace]
+        )
+        XCTAssertFalse(blockedByTrack.didMerge)
+        XCTAssertEqual(withMiddleTrack.count, 2)
+
+        // 4. Tracks strictly before w1 and strictly after w2 do NOT block merge
+        var withOuterTracks = [
+            wp(45.5000, 9.2000, 100, placeId: "CAMPUS"),
+            wp(45.5002, 9.2002, 300, placeId: "CAMPUS")
+        ]
+        let beforeTrack = makeTrack(type: "walking", pointCount: 3, startingAt: t0.addingTimeInterval(0)) // 0..2 <= 100
+        let afterTrack = makeTrack(type: "walking", pointCount: 3, startingAt: t0.addingTimeInterval(300)) // 300..302 >= 300
+        let mergedWithOuter = AutomaticVisitMerger.mergeConsecutiveSamePlaceVisits(
+            waypoints: &withOuterTracks,
+            tracks: [beforeTrack, afterTrack],
+            positionMode: .earlier,
+            addSteps: true,
+            places: [polygonPlace]
+        )
+        XCTAssertEqual(mergedWithOuter.mergedPairsCount, 1)
+        XCTAssertEqual(withOuterTracks.count, 1)
+
+        // 5. Sentinel "-1" and unknown (nil) visits NEVER merge
+        var sentinels = [
+            wp(45.5000, 9.2000, 0, placeId: "-1"),
+            wp(45.5000, 9.2000, 300, placeId: "-1"),
+            wp(45.5000, 9.2000, 600, placeId: nil),
+            wp(45.5000, 9.2000, 900, placeId: nil)
+        ]
+        let sentinelRes = AutomaticVisitMerger.mergeConsecutiveSamePlaceVisits(
+            waypoints: &sentinels,
+            tracks: [],
+            positionMode: .earlier,
+            addSteps: true,
+            places: [polygonPlace]
+        )
+        XCTAssertFalse(sentinelRes.didMerge)
+        XCTAssertEqual(sentinels.count, 4)
+    }
+
+    func testAutoMergeOnDeleteOnlyMergesAcrossDeletedRanges() {
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+        // 1. Deleting a visit at t0+600 between two walking tracks merges ONLY those two,
+        // leaving an unrelated earlier pair of walking tracks untouched!
+        let earlyWalk1 = makeTrack(type: "walking", pointCount: 3, startingAt: t0.addingTimeInterval(0))
+        let earlyWalk2 = makeTrack(type: "walking", pointCount: 3, startingAt: t0.addingTimeInterval(60))
+        let lateWalk1 = makeTrack(type: "walking", pointCount: 3, startingAt: t0.addingTimeInterval(500))
+        let lateWalk2 = makeTrack(type: "walking", pointCount: 3, startingAt: t0.addingTimeInterval(700))
+        var tracks = [earlyWalk1, earlyWalk2, lateWalk1, lateWalk2]
+
+        let trackRes = AutomaticTrackMerger.mergeContiguousTracksAcrossDeletedRanges(
+            tracks: &tracks,
+            waypoints: [],
+            deletedRanges: [(start: t0.addingTimeInterval(600), end: t0.addingTimeInterval(600))],
+            mergeSameKnownType: true,
+            absorbAdjacentSmallUnknowns: true,
+            maximumUnknownPoints: 2,
+            minimumKnownPoints: 3
+        )
+        XCTAssertEqual(trackRes.sameTypeTracksMerged, 1)
+        XCTAssertEqual(tracks.count, 3, "Only the tracks flanking the deleted 600s visit should merge")
+        XCTAssertEqual(GPXUtils.trackPointCount(tracks[2]), 6)
+
+        // 2. Deleting a spurious visit between a 2-pt unknown track and a 4-pt automotive track absorbs the unknown
+        let smallUnknown = makeTrack(type: nil, pointCount: 2, startingAt: t0.addingTimeInterval(100))
+        let autoTrack = makeTrack(type: "automotive", pointCount: 4, startingAt: t0.addingTimeInterval(300))
+        var tracksWithUnknown = [smallUnknown, autoTrack]
+        let unknownRes = AutomaticTrackMerger.mergeContiguousTracksAcrossDeletedRanges(
+            tracks: &tracksWithUnknown,
+            waypoints: [],
+            deletedRanges: [(start: t0.addingTimeInterval(200), end: t0.addingTimeInterval(200))],
+            mergeSameKnownType: true,
+            absorbAdjacentSmallUnknowns: true,
+            maximumUnknownPoints: 2,
+            minimumKnownPoints: 3
+        )
+        XCTAssertEqual(unknownRes.unknownTracksAbsorbed, 1)
+        XCTAssertEqual(tracksWithUnknown.count, 1)
+        XCTAssertEqual(tracksWithUnknown[0].type, "automotive")
+        XCTAssertEqual(GPXUtils.trackPointCount(tracksWithUnknown[0]), 6)
+
+        // 3. Deleting an intervening track/visit between two Casa visits merges ONLY those two Casa visits,
+        // leaving an unrelated earlier manually-split pair of Casa visits intact!
+        let casa = Place(placeId: "CASA", name: "Casa", center: Center(latitude: 45.4896, longitude: 9.2437), radius: 100)
+        func casaWp(_ sec: TimeInterval, steps: Int) -> GPXWaypoint {
+            let w = GPXWaypoint(latitude: 45.4896, longitude: 9.2437)
+            w.time = t0.addingTimeInterval(sec)
+            GPXUtils.updateExtension(for: w, with: [
+                GPXExtensionKey.placeId.rawValue: "CASA",
+                GPXExtensionKey.steps.rawValue: String(steps)
+            ])
+            return w
+        }
+        var visits = [
+            casaWp(0, steps: 10),     // earlier manual split #1
+            casaWp(60, steps: 20),    // earlier manual split #2 (untouched!)
+            casaWp(1000, steps: 100), // before deleted item at 1100..1200
+            casaWp(1200, steps: 150)  // after deleted item at 1100..1200
+        ]
+        let visitRes = AutomaticVisitMerger.mergeConsecutiveSamePlaceVisits(
+            waypoints: &visits,
+            tracks: [],
+            positionMode: .earlier,
+            addSteps: true,
+            places: [casa],
+            restrictToDeletedRanges: [(start: t0.addingTimeInterval(1100), end: t0.addingTimeInterval(1200))]
+        )
+        XCTAssertEqual(visitRes.mergedPairsCount, 1)
+        XCTAssertEqual(visits.count, 3)
+        XCTAssertEqual(visits[2].extensions?["Steps"].text, "250")
+    }
+
+    func testDeleteVisitBetweenTracksEndToEndPreservesAllPointsInSingleSegment() throws {
+        // Deterministic end-to-end test through REAL GPXManager (deleteWaypoint + deleteItems) ->
+        // XML on disk -> GPXParser -> loadTimelineForDate, including an UNSORTED GPX file!
+        let docsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let prevAutoMergeTrack = SettingsManager.shared.autoMergeContiguousTracksOnTypeChange
+        let prevAutoMergeUnknown = SettingsManager.shared.automaticallyMergeUnknownToKnownTypeTracks
+        let prevAutoMergeVisits = SettingsManager.shared.autoMergeConsecutiveSamePlaceVisits
+        SettingsManager.shared.autoMergeContiguousTracksOnTypeChange = true
+        SettingsManager.shared.automaticallyMergeUnknownToKnownTypeTracks = true
+        SettingsManager.shared.autoMergeConsecutiveSamePlaceVisits = true
+        defer {
+            SettingsManager.shared.autoMergeContiguousTracksOnTypeChange = prevAutoMergeTrack
+            SettingsManager.shared.automaticallyMergeUnknownToKnownTypeTracks = prevAutoMergeUnknown
+            SettingsManager.shared.autoMergeConsecutiveSamePlaceVisits = prevAutoMergeVisits
+        }
+
+        let testDate = try XCTUnwrap(ArcDateHelper.deviceLocalNoon(forDateString: "2099-02-15"))
+        let targetDir = docsURL.appendingPathComponent("Gpx/2099", isDirectory: true)
+        try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
+        let targetURL = targetDir.appendingPathComponent("2099-02-15.gpx")
+        defer { try? FileManager.default.removeItem(at: targetURL) }
+
+        let base = try XCTUnwrap(ArcDateHelper.parseISO8601("2099-02-15T08:00:00Z"))
+
+        func pt(_ offsetSec: TimeInterval, _ lat: Double, _ lon: Double, steps: Int) -> GPXTrackPoint {
+            let p = GPXTrackPoint(latitude: lat, longitude: lon)
+            p.time = base.addingTimeInterval(offsetSec)
+            GPXUtils.updateExtension(for: p, with: [GPXExtensionKey.steps.rawValue: String(steps)])
+            return p
+        }
+
+        // Build an UNSORTED GPX file on disk:
+        // Chronological order: Track1 (walking 0..120s, 3 pts, 150 steps) -> Visit (180s, DELETED) -> Track2 (walking 240..360s, 3 pts, 200 steps) -> Visit2 (420s) -> Track3 (automotive 500..620s, 3 pts)
+        let track1 = GPXTrack()
+        track1.type = "walking"
+        let seg1 = GPXTrackSegment()
+        seg1.add(trackpoints: [
+            pt(0, 61.4400, 23.8400, steps: 50),
+            pt(60, 61.4410, 23.8400, steps: 50),
+            pt(120, 61.4420, 23.8400, steps: 50)
+        ])
+        track1.add(trackSegment: seg1)
+
+        let track2 = GPXTrack()
+        track2.type = "walking"
+        let seg2 = GPXTrackSegment()
+        seg2.add(trackpoints: [
+            pt(240, 61.4440, 23.8400, steps: 60),
+            pt(300, 61.4450, 23.8400, steps: 70),
+            pt(360, 61.4460, 23.8400, steps: 70)
+        ])
+        track2.add(trackSegment: seg2)
+
+        let track3 = GPXTrack()
+        track3.type = "automotive"
+        let seg3 = GPXTrackSegment()
+        seg3.add(trackpoints: [
+            pt(500, 61.4500, 23.8400, steps: 0),
+            pt(560, 61.4600, 23.8400, steps: 0),
+            pt(620, 61.4700, 23.8400, steps: 0)
+        ])
+        track3.add(trackSegment: seg3)
+
+        let midVisit = GPXWaypoint(latitude: 61.4430, longitude: 23.8400)
+        midVisit.time = base.addingTimeInterval(180)
+        midVisit.name = "Brief Stop"
+
+        let visit2 = GPXWaypoint(latitude: 61.4470, longitude: 23.8400)
+        visit2.time = base.addingTimeInterval(420)
+        visit2.name = "Parking"
+
+        // Intentionally save tracks OUT OF ORDER ([track2, track3, track1])!
+        XCTAssertTrue(GPXManager.shared.saveLocationData([visit2, midVisit], tracks: [track2, track3, track1], forDate: testDate, createBackup: false))
+
+        // Delete midVisit via deleteWaypoint
+        let delExp = expectation(description: "deleteWaypoint")
+        var delOk = false
+        GPXManager.shared.deleteWaypoint(originalWaypoint: midVisit, forDate: testDate) { ok in
+            delOk = ok
+            delExp.fulfill()
+        }
+        wait(for: [delExp], timeout: 5.0)
+        XCTAssertTrue(delOk)
+
+        // Verify disk XML has 2 tracks: merged walking (1 segment, ALL 6 points!) + automotive (3 points)
+        let afterRoot = try XCTUnwrap(GPXParser(withURL: targetURL)?.parsedData())
+        XCTAssertEqual(afterRoot.tracks.count, 2)
+        let mergedWalk = try XCTUnwrap(afterRoot.tracks.first { $0.type == "walking" })
+        XCTAssertEqual(mergedWalk.segments.count, 1, "Merged track should combine into one chronological segment")
+        let mergedPoints = mergedWalk.segments[0].points
+        XCTAssertEqual(mergedPoints.count, 6, "All points from BOTH Track 1 and Track 2 must be preserved")
+        XCTAssertEqual(mergedPoints.compactMap(\.time), [0, 60, 120, 240, 300, 360].map { base.addingTimeInterval($0) })
+        XCTAssertEqual(mergedPoints.last?.latitude ?? 0, 61.4460, accuracy: 1e-5, "Track 2's final coordinate must be preserved")
+
+        // Verify TimelineManager renders full merged duration, steps, points, and distance (including bridge leg!)
+        let tlExp = expectation(description: "loadTimeline")
+        var tlObjects: [TimelineObject] = []
+        loadTimelineForDate(testDate) { objs in
+            tlObjects = objs
+            tlExp.fulfill()
+        }
+        wait(for: [tlExp], timeout: 5.0)
+        let walkObj = try XCTUnwrap(tlObjects.first { $0.type == .track && $0.trackType == "walking" })
+        XCTAssertEqual(walkObj.points.count, 6)
+        XCTAssertEqual(walkObj.steps, 350)
+        XCTAssertEqual(walkObj.startDate, base)
+        XCTAssertEqual(walkObj.endDate, base.addingTimeInterval(360))
+        // 61.4400 -> 61.4460 is ~667m (without bridge leg it would only be ~445m!)
+        XCTAssertGreaterThan(walkObj.meters, 600, "Distance must include bridging leg between Track 1 and Track 2")
+
+        // Now delete visit2 (between walking and automotive -> different types: must NOT merge or kill automotive!)
+        let del2Exp = expectation(description: "deleteVisitBetweenDifferentTypes")
+        var del2Ok = false
+        GPXManager.shared.deleteItems(waypointsToDelete: [visit2], tracksToDelete: [], forDate: testDate) { ok in
+            del2Ok = ok
+            del2Exp.fulfill()
+        }
+        wait(for: [del2Exp], timeout: 5.0)
+        XCTAssertTrue(del2Ok)
+
+        let afterDiff = try XCTUnwrap(GPXParser(withURL: targetURL)?.parsedData())
+        XCTAssertEqual(afterDiff.tracks.count, 2, "Different-type tracks must stay separate and neither may be killed")
+        XCTAssertEqual(afterDiff.tracks.reduce(0) { $0 + GPXUtils.trackPointCount($1) }, 9)
+
+        // Verify chain case: [walking(3)] -> [unknown(1)] -> <deleted visit> -> [walking(3)] merges all 3 into 1 walking(7)!
+        let chainW1 = makeTrack(type: "walking", pointCount: 3, startingAt: base)
+        let chainUnk = makeTrack(type: nil, pointCount: 1, startingAt: base.addingTimeInterval(60))
+        let chainW2 = makeTrack(type: "walking", pointCount: 3, startingAt: base.addingTimeInterval(180))
+        var chainTracks = [chainW2, chainW1, chainUnk] // intentionally unsorted!
+        let chainRes = AutomaticTrackMerger.mergeContiguousTracksAcrossDeletedRanges(
+            tracks: &chainTracks,
+            waypoints: [],
+            deletedRanges: [(start: base.addingTimeInterval(120), end: base.addingTimeInterval(120))],
+            mergeSameKnownType: true,
+            absorbAdjacentSmallUnknowns: true,
+            maximumUnknownPoints: 2,
+            minimumKnownPoints: 3
+        )
+        XCTAssertEqual(chainRes.unknownTracksAbsorbed, 1)
+        XCTAssertEqual(chainRes.sameTypeTracksMerged, 1)
+        XCTAssertEqual(chainTracks.count, 1)
+        XCTAssertEqual(chainTracks[0].segments.count, 1)
+        XCTAssertEqual(GPXUtils.trackPointCount(chainTracks[0]), 7)
+    }
+
+    func testRealFilesDeleteVisitBetweenTracksEndToEnd() throws {
+        // Exhaustively test REAL GPXManager.deleteWaypoint AND deleteItems across real files from
+        // Docs/2026 (including ALL unsorted files!), Docs/2025, Docs/2024, and Docs/Moves-Arc-v1!
+        let docsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let prevAutoMergeTrack = SettingsManager.shared.autoMergeContiguousTracksOnTypeChange
+        let prevAutoMergeUnknown = SettingsManager.shared.automaticallyMergeUnknownToKnownTypeTracks
+        let prevAutoMergeVisits = SettingsManager.shared.autoMergeConsecutiveSamePlaceVisits
+        SettingsManager.shared.autoMergeContiguousTracksOnTypeChange = true
+        SettingsManager.shared.automaticallyMergeUnknownToKnownTypeTracks = true
+        SettingsManager.shared.autoMergeConsecutiveSamePlaceVisits = true
+        defer {
+            SettingsManager.shared.autoMergeContiguousTracksOnTypeChange = prevAutoMergeTrack
+            SettingsManager.shared.automaticallyMergeUnknownToKnownTypeTracks = prevAutoMergeUnknown
+            SettingsManager.shared.autoMergeConsecutiveSamePlaceVisits = prevAutoMergeVisits
+        }
+
+        // Explicitly prioritize unsorted real files + representative files across years
+        let priorityUnsorted = [
+            "/Users/marco/Documents/GitHub/Life2Gpx/Docs/2026/2026-06-02.gpx",
+            "/Users/marco/Documents/GitHub/Life2Gpx/Docs/2026/2026-07-07.gpx",
+            "/Users/marco/Documents/GitHub/Life2Gpx/Docs/2026/2026-07-11.gpx",
+            "/Users/marco/Documents/GitHub/Life2Gpx/Docs/2026/2026-07-15.gpx",
+            "/Users/marco/Documents/GitHub/Life2Gpx/Docs/2026/2026-07-25.gpx",
+            "/Users/marco/Documents/GitHub/Life2Gpx/Docs/2026/2026-08-07.gpx",
+            "/Users/marco/Documents/GitHub/Life2Gpx/Docs/2026/2026-08-18.gpx",
+            "/Users/marco/Documents/GitHub/Life2Gpx/Docs/2026/2026-09-10.gpx",
+            "/Users/marco/Documents/GitHub/Life2Gpx/Docs/2026/2026-10-03.gpx",
+            "/Users/marco/Documents/GitHub/Life2Gpx/Docs/2026/2026-10-06.gpx",
+            "/Users/marco/Documents/GitHub/Life2Gpx/Docs/2026/2026-10-07.gpx",
+            "/Users/marco/Documents/GitHub/Life2Gpx/Docs/2026/2026-11-08.gpx"
+        ].map(URL.init(fileURLWithPath:)).filter { FileManager.default.fileExists(atPath: $0.path) }
+
+        guard !priorityUnsorted.isEmpty else { return }
+
+        let candidateDirs = [
+            "/Users/marco/Documents/GitHub/Life2Gpx/Docs/2026",
+            "/Users/marco/Documents/GitHub/Life2Gpx/Docs/2025",
+            "/Users/marco/Documents/GitHub/Life2Gpx/Docs/2024",
+            "/Users/marco/Documents/GitHub/Life2Gpx/Docs/Moves-Arc-v1/2020"
+        ]
+        var allFiles: [URL] = priorityUnsorted
+        let seen = Set(priorityUnsorted.map(\.path))
+        for dir in candidateDirs {
+            let url = URL(fileURLWithPath: dir)
+            if let contents = try? FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil) {
+                for f in contents.filter({ $0.pathExtension == "gpx" && !seen.contains($0.path) }).sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                    allFiles.append(f)
+                }
+            }
+        }
+
+        let targetDir = docsURL.appendingPathComponent("Gpx/2099", isDirectory: true)
+        try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
+
+        var testedCases = 0
+        var failures: [String] = []
+
+        for sourceURL in allFiles {
+            guard testedCases < 60 else { break }
+            guard let parsed = GPXParser(withURL: sourceURL)?.parsedData(),
+                  parsed.tracks.count >= 2, !parsed.waypoints.isEmpty else { continue }
+
+            enum Kind { case wpt(GPXWaypoint, Date), trk(GPXTrack, Date, Date, String?, Int) }
+            var timeline: [Kind] = []
+            for w in parsed.waypoints {
+                if let t = w.time { timeline.append(.wpt(w, t)) }
+            }
+            for tr in parsed.tracks {
+                if let r = GPXUtils.trackTimeRange(tr) {
+                    timeline.append(.trk(tr, r.start, r.end, AutomaticTrackMerger.normalizedKnownType(tr.type), GPXUtils.trackPointCount(tr)))
+                }
+            }
+            timeline.sort { a, b in
+                let ta: Date = { switch a { case .wpt(_, let t): return t; case .trk(_, let s, _, _, _): return s } }()
+                let tb: Date = { switch b { case .wpt(_, let t): return t; case .trk(_, let s, _, _, _): return s } }()
+                return ta < tb
+            }
+
+            var candidateWp: (GPXWaypoint, GPXTrack, GPXTrack, String?, Int, String?, Int, Date)? = nil
+            for i in 0..<(max(0, timeline.count - 2)) {
+                if case .trk(let tr1, _, _, let t1, let p1) = timeline[i],
+                   case .wpt(let w, let wt) = timeline[i + 1],
+                   case .trk(let tr2, _, _, let t2, let p2) = timeline[i + 2] {
+                    if (t1 != nil && t1 == t2) || (t1 != nil && t2 == nil && p2 <= 2 && p1 >= 3) || (t1 == nil && t2 != nil && p1 <= 2 && p2 >= 3) {
+                        candidateWp = (w, tr1, tr2, t1, p1, t2, p2, wt)
+                        break
+                    }
+                }
+            }
+            guard let (targetWp, tr1, tr2, t1, p1, t2, p2, wTime) = candidateWp else { continue }
+            testedCases += 1
+
+            let fakeDayStr = String(format: "2099-03-%02d", (testedCases % 28) + 1)
+            let testDate = try XCTUnwrap(ArcDateHelper.deviceLocalNoon(forDateString: fakeDayStr))
+            let targetURL = targetDir.appendingPathComponent("\(fakeDayStr).gpx")
+            try? FileManager.default.removeItem(at: targetURL)
+            try FileManager.default.copyItem(at: sourceURL, to: targetURL)
+            defer { try? FileManager.default.removeItem(at: targetURL) }
+
+            let beforeTotalTrackPts = parsed.tracks.reduce(0) { $0 + GPXUtils.trackPointCount($1) }
+            let beforeTrackCount = parsed.tracks.count
+            let tr2PointTimes = Set(tr2.segments.flatMap(\.points).compactMap(\.time).map { Int($0.timeIntervalSince1970) })
+            let tr1PointTimes = Set(tr1.segments.flatMap(\.points).compactMap(\.time).map { Int($0.timeIntervalSince1970) })
+            let useBulkDelete = (testedCases % 2 == 0)
+
+            let exp = expectation(description: "del \(sourceURL.lastPathComponent)")
+            var deleteSucceeded = false
+            if useBulkDelete {
+                GPXManager.shared.deleteItems(waypointsToDelete: [targetWp], tracksToDelete: [], forDate: testDate) { ok in
+                    deleteSucceeded = ok
+                    exp.fulfill()
+                }
+            } else {
+                GPXManager.shared.deleteWaypoint(originalWaypoint: targetWp, forDate: testDate) { ok in
+                    deleteSucceeded = ok
+                    exp.fulfill()
+                }
+            }
+            wait(for: [exp], timeout: 5.0)
+
+            guard deleteSucceeded else {
+                failures.append("\(sourceURL.lastPathComponent): delete returned false")
+                continue
+            }
+
+            let afterRoot = try XCTUnwrap(GPXParser(withURL: targetURL)?.parsedData())
+            let afterTotalTrackPts = afterRoot.tracks.reduce(0) { $0 + GPXUtils.trackPointCount($1) }
+            let afterTrackCount = afterRoot.tracks.count
+
+            if afterTotalTrackPts != beforeTotalTrackPts {
+                failures.append("\(sourceURL.lastPathComponent): POINTS LOST \(beforeTotalTrackPts) -> \(afterTotalTrackPts)")
+            }
+            if afterTrackCount >= beforeTrackCount {
+                failures.append("\(sourceURL.lastPathComponent): DID NOT MERGE tracks \(beforeTrackCount) -> \(afterTrackCount) (around \(t1 ?? "nil")(\(p1)) -> wpt(\(wTime)) -> \(t2 ?? "nil")(\(p2)))")
+            }
+            // Verify every single Track 1 & Track 2 timestamp landed inside ONE single-segment merged track!
+            let matchingMergedTrack = afterRoot.tracks.first { tr in
+                let times = Set(tr.segments.flatMap(\.points).compactMap(\.time).map { Int($0.timeIntervalSince1970) })
+                return tr1PointTimes.isSubset(of: times) && tr2PointTimes.isSubset(of: times)
+            }
+            if let merged = matchingMergedTrack {
+                if merged.segments.count != 1 {
+                    failures.append("\(sourceURL.lastPathComponent): merged track has \(merged.segments.count) segments instead of 1")
+                }
+            } else {
+                failures.append("\(sourceURL.lastPathComponent): Track 1 and Track 2 points were NOT merged into one track!")
+            }
+        }
+
+        print("[RealDeleteAudit] Tested \(testedCases) real files (including unsorted), failures=\(failures.count)")
+        for f in failures {
+            print("[RealDeleteAudit]   FAIL: \(f)")
+        }
+        XCTAssertGreaterThan(testedCases, 20)
+        XCTAssertTrue(failures.isEmpty, "Failures:\n" + failures.joined(separator: "\n"))
+    }
+
     func testArcImporterRealUserBackupDryRunSmoke() async throws {
         // Set RUN_REAL_ARC_BACKUP_TEST=1 in scheme env to execute the full 180k-file real-data dry-run (~2.5m in Debug).
         guard ProcessInfo.processInfo.environment["RUN_REAL_ARC_BACKUP_TEST"] == "1" else {

@@ -86,8 +86,8 @@ struct SettingsGPXFilesView: View {
                         )
                         FieldToggleRow(title: ext.rawValue, state: extBinding)
                     }
-                } else if selectedElement == 2 {
-                    ForEach(GPXExtensionKey.trackpointCases) { ext in
+                } else if selectedElement == 1 {
+                    ForEach(GPXExtensionKey.trackCases) { ext in
                         let extBinding = Binding<GPXFieldState>(
                             get: { binding.wrappedValue.extensions[ext.rawValue] ?? GPXFieldState(export: true, visible: false) },
                             set: { binding.wrappedValue.extensions[ext.rawValue] = $0 }
@@ -95,8 +95,13 @@ struct SettingsGPXFilesView: View {
                         FieldToggleRow(title: ext.rawValue, state: extBinding)
                     }
                 } else {
-                    Text("No standard extensions for tracks")
-                        .foregroundColor(.gray)
+                    ForEach(GPXExtensionKey.trackpointCases) { ext in
+                        let extBinding = Binding<GPXFieldState>(
+                            get: { binding.wrappedValue.extensions[ext.rawValue] ?? GPXFieldState(export: true, visible: false) },
+                            set: { binding.wrappedValue.extensions[ext.rawValue] = $0 }
+                        )
+                        FieldToggleRow(title: ext.rawValue, state: extBinding)
+                    }
                 }
             }
         }

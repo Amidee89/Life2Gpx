@@ -260,8 +260,10 @@ class ActivityRulesManager: ObservableObject {
         previousWaypoint: GPXWaypoint?,
         nextWaypoint: GPXWaypoint?
     ) async -> [GPXTrack] {
+        guard !GPXUtils.isZeroPointTrack(track) else { return [] }
         let workingTrack = GPXUtils.deepCopyTrack(track)
-        let splitTracks = split(track: workingTrack)
+        let splitTracks = split(track: workingTrack).filter { !GPXUtils.isZeroPointTrack($0) }
+        guard !splitTracks.isEmpty else { return [] }
         var categorizedTracks: [GPXTrack] = []
 
         for splitTrack in splitTracks {
@@ -357,12 +359,27 @@ class ActivityRulesManager: ObservableObject {
         date: Date,
         createBackup: Bool = false
     ) async {
+        // Never process or notify on empty 0-point tracks.
+        guard !GPXUtils.isZeroPointTrack(track) else { return }
+
+        // Respect user-confirmed tracks when protection is enabled.
+        if SettingsManager.shared.ignoreActivityEngineForUserConfirmedTracks && GPXUtils.isUserConfirmedTrack(track) {
+            LogManager.shared.logData(context: "ActivityRulesManager", content: "Skipping rule evaluation for user-confirmed track (\(track.type ?? "unknown")).", verbosity: 3)
+            if NotificationManager.isUnknownTrack(track) {
+                NotificationManager.shared.checkAndNotifyUnknownTracks(forDate: date)
+            } else {
+                NotificationManager.shared.updateOrCancelUnknownTrackNotification(forDate: date)
+            }
+            return
+        }
+
         // Snapshot original track to avoid in-place mutation breaking GPXManager matching or equality checks
         let originalTrackSnapshot = GPXUtils.deepCopyTrack(track)
         let originalNormalizedType = normalizedTrackType(originalTrackSnapshot.type)
         let workingTrack = GPXUtils.deepCopyTrack(track)
 
-        let splitTracks = split(track: workingTrack)
+        let splitTracks = split(track: workingTrack).filter { !GPXUtils.isZeroPointTrack($0) }
+        guard !splitTracks.isEmpty else { return }
         var categorizedTracks: [GPXTrack] = []
         
         for splitTrack in splitTracks {
@@ -418,7 +435,8 @@ class ActivityRulesManager: ObservableObject {
                 addWaypoints: [],
                 addTracks: mergedTracks,
                 forDate: date,
-                createBackup: createBackup
+                createBackup: createBackup,
+                skipIfTargetTrackProtected: true
             ) { success in
                 if success {
                     if hasAnyUnknownInResult {
@@ -450,7 +468,7 @@ class ActivityRulesManager: ObservableObject {
     func split(track: GPXTrack) -> [GPXTrack] {
         let allPoints = track.segments.flatMap { $0.points }
         guard !allPoints.isEmpty else {
-            return [track]
+            return []
         }
         
         if workoutSplitRule.isActive {
@@ -540,7 +558,7 @@ class ActivityRulesManager: ObservableObject {
     private func splitByMotionRules(track: GPXTrack) -> [GPXTrack] {
         let allPoints = track.segments.flatMap { $0.points }
         guard !allPoints.isEmpty else {
-            return [track]
+            return []
         }
         let activeSplitRules = splitRules.filter { $0.isActive }
         

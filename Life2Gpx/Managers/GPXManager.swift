@@ -53,15 +53,66 @@ class GPXManager {
         tracks.sort { trackStartDate($0) < trackStartDate($1) }
     }
 
-    private func trackStartDate(_ track: GPXTrack) -> Date {
-        for segment in track.segments {
-            for point in segment.points {
-                if let time = point.time {
-                    return time
-                }
-            }
+    private func applyAutoMergeVisitsIfEnabled(
+        waypoints: inout [GPXWaypoint],
+        tracks: [GPXTrack],
+        dateStr: String,
+        enabled: Bool,
+        restrictToDeletedRanges: [(start: Date, end: Date)]? = nil,
+        restrictToTargetWaypoint: GPXWaypoint? = nil
+    ) {
+        guard enabled, waypoints.count >= 2 else { return }
+        let settings = SettingsManager.shared
+        let mergeResult = AutomaticVisitMerger.mergeConsecutiveSamePlaceVisits(
+            waypoints: &waypoints,
+            tracks: tracks,
+            positionMode: settings.autoMergeVisitPositionMode,
+            addSteps: settings.mergeVisitAddSteps,
+            places: PlaceManager.shared.getAllPlaces(),
+            restrictToDeletedRanges: restrictToDeletedRanges,
+            restrictToTargetWaypoint: restrictToTargetWaypoint
+        )
+        if mergeResult.didMerge {
+            LogManager.shared.logData(
+                context: "GPXManager",
+                content: "Auto-merged \(mergeResult.mergedPairsCount) consecutive same-place visit(s) on \(dateStr) using '\(settings.autoMergeVisitPositionMode.rawValue)' position.",
+                verbosity: 3
+            )
         }
-        return Date.distantPast
+    }
+
+    private func applyAutoMergeTracksAfterDelete(
+        tracks: inout [GPXTrack],
+        waypoints: [GPXWaypoint],
+        deletedRanges: [(start: Date, end: Date)],
+        dateStr: String
+    ) {
+        guard !deletedRanges.isEmpty, tracks.count >= 2 else { return }
+        let settings = SettingsManager.shared
+        let mergeSameType = settings.autoMergeContiguousTracksOnTypeChange
+        let absorbUnknown = settings.automaticallyMergeUnknownToKnownTypeTracks
+        guard mergeSameType || absorbUnknown else { return }
+
+        let mergeResult = AutomaticTrackMerger.mergeContiguousTracksAcrossDeletedRanges(
+            tracks: &tracks,
+            waypoints: waypoints,
+            deletedRanges: deletedRanges,
+            mergeSameKnownType: mergeSameType,
+            absorbAdjacentSmallUnknowns: absorbUnknown,
+            maximumUnknownPoints: settings.automaticMergeUnknownTrackMaxPoints,
+            minimumKnownPoints: settings.automaticMergeKnownTrackMinimumPoints
+        )
+        if mergeResult.didMerge {
+            LogManager.shared.logData(
+                context: "GPXManager",
+                content: "Post-delete auto-merge on \(dateStr): merged \(mergeResult.sameTypeTracksMerged) contiguous same-type track(s) and absorbed \(mergeResult.unknownTracksAbsorbed) adjacent unknown track(s).",
+                verbosity: 3
+            )
+        }
+    }
+
+    private func trackStartDate(_ track: GPXTrack) -> Date {
+        GPXUtils.trackTimeRange(track)?.start ?? Date.distantPast
     }
 
     /// Executes an atomic load -> mutate -> optional save transaction on the serial I/O queue.
@@ -181,8 +232,13 @@ class GPXManager {
         diagnosticsSignposter.endInterval("GPX parse", state)
         let executionTime = Date().timeIntervalSince(startTime)
         ResourceTracker.shared.logResourceEvent(context: "GPXLoad", executionTime: executionTime)
-        LogManager.shared.logData(context: "GPXManager", content: "Successfully loaded and parsed GPX file: \(fileName). Waypoints: \(gpx.waypoints.count), Tracks: \(gpx.tracks.count)", verbosity: 3)
-        return (gpx.waypoints, gpx.tracks)
+        let cleanedTracks = GPXUtils.pruneEmptySegmentsAndTracks(gpx.tracks)
+        let droppedEmptyTracks = gpx.tracks.count - cleanedTracks.count
+        if droppedEmptyTracks > 0 {
+            LogManager.shared.logData(context: "GPXManager", content: "Skipped \(droppedEmptyTracks) empty 0-point track(s) while loading \(fileName).", verbosity: 3)
+        }
+        LogManager.shared.logData(context: "GPXManager", content: "Successfully loaded and parsed GPX file: \(fileName). Waypoints: \(gpx.waypoints.count), Tracks: \(cleanedTracks.count)", verbosity: 3)
+        return (gpx.waypoints, cleanedTracks)
     }
 
     /// Canonical path for new writes: Gpx/year/yyyy-MM-dd.gpx
@@ -268,7 +324,13 @@ class GPXManager {
         }
     }
 
-    func updateWaypoint(originalWaypoint: GPXWaypoint, updatedWaypoint: GPXWaypoint, forDate date: Date, completion: ((Bool, String?) -> Void)? = nil) {
+    func updateWaypoint(
+        originalWaypoint: GPXWaypoint,
+        updatedWaypoint: GPXWaypoint,
+        forDate date: Date,
+        autoMergeSamePlaceVisits: Bool = SettingsManager.shared.autoMergeConsecutiveSamePlaceVisits,
+        completion: ((Bool, String?) -> Void)? = nil
+    ) {
         ioQueue.async { [weak self] in
             guard let self = self else {
                 DispatchQueue.main.async { completion?(false, "Internal system error.") }
@@ -284,6 +346,13 @@ class GPXManager {
             }) {
                 fileWaypoints[index] = updatedWaypoint
                 self.sortWaypointsChronologically(&fileWaypoints)
+                self.applyAutoMergeVisitsIfEnabled(
+                    waypoints: &fileWaypoints,
+                    tracks: tracks,
+                    dateStr: dateStr,
+                    enabled: autoMergeSamePlaceVisits,
+                    restrictToTargetWaypoint: updatedWaypoint
+                )
                 LogManager.shared.logData(context: "GPXManager", content: "Found waypoint at index \(index). Updating.", verbosity: 3)
                 let success = self._saveLocationDataSync(fileWaypoints, tracks: tracks, forDate: date, createBackup: true)
                 DispatchQueue.main.async {
@@ -314,13 +383,36 @@ class GPXManager {
             LogManager.shared.logData(context: "GPXManager", content: "Attempting to delete waypoint for date: \(dateStr)", verbosity: 4)
 
             var fileWaypoints = waypoints
+            var fileTracks = tracks
             if let index = fileWaypoints.firstIndex(where: { currentFileWaypoint in
                 return GPXUtils.arePointsTheSame(currentFileWaypoint, originalWaypoint, confidenceLevel: self.comparisonConfidenceLevel)
             }) {
+                let removedTime = fileWaypoints[index].time ?? originalWaypoint.time
                 fileWaypoints.remove(at: index)
+                if let deletedTime = removedTime {
+                    let deletedRanges = [(start: deletedTime, end: deletedTime)]
+                    self.applyAutoMergeVisitsIfEnabled(
+                        waypoints: &fileWaypoints,
+                        tracks: fileTracks,
+                        dateStr: dateStr,
+                        enabled: SettingsManager.shared.autoMergeConsecutiveSamePlaceVisits,
+                        restrictToDeletedRanges: deletedRanges
+                    )
+                    self.applyAutoMergeTracksAfterDelete(
+                        tracks: &fileTracks,
+                        waypoints: fileWaypoints,
+                        deletedRanges: deletedRanges,
+                        dateStr: dateStr
+                    )
+                }
                 LogManager.shared.logData(context: "GPXManager", content: "Found waypoint at index \(index). Deleting.", verbosity: 3)
-                let success = self._saveLocationDataSync(fileWaypoints, tracks: tracks, forDate: date, createBackup: true)
-                DispatchQueue.main.async { completion?(success) }
+                let success = self._saveLocationDataSync(fileWaypoints, tracks: fileTracks, forDate: date, createBackup: true)
+                DispatchQueue.main.async {
+                    if success {
+                        NotificationManager.shared.updateOrCancelUnknownTrackNotification(forDate: date)
+                    }
+                    completion?(success)
+                }
             } else {
                 print("Waypoint not found for deletion")
                 LogManager.shared.logData(context: "GPXManager", content: "Waypoint not found for deletion.", verbosity: 2)
@@ -339,14 +431,37 @@ class GPXManager {
             let dateStr = self.dateString(for: date)
             LogManager.shared.logData(context: "GPXManager", content: "Attempting to delete track for date: \(dateStr)", verbosity: 4)
 
+            var fileWaypoints = waypoints
             var fileTracks = tracks
             if let index = fileTracks.firstIndex(where: { currentFileTrack in
                 return GPXUtils.areTracksTheSame(currentFileTrack, originalTrack, confidenceLevel: self.comparisonConfidenceLevel)
             }) {
+                let removedRange = GPXUtils.trackTimeRange(fileTracks[index]) ?? GPXUtils.trackTimeRange(originalTrack)
                 fileTracks.remove(at: index)
+                if let deletedRange = removedRange {
+                    let deletedRanges = [deletedRange]
+                    self.applyAutoMergeVisitsIfEnabled(
+                        waypoints: &fileWaypoints,
+                        tracks: fileTracks,
+                        dateStr: dateStr,
+                        enabled: SettingsManager.shared.autoMergeConsecutiveSamePlaceVisits,
+                        restrictToDeletedRanges: deletedRanges
+                    )
+                    self.applyAutoMergeTracksAfterDelete(
+                        tracks: &fileTracks,
+                        waypoints: fileWaypoints,
+                        deletedRanges: deletedRanges,
+                        dateStr: dateStr
+                    )
+                }
                 LogManager.shared.logData(context: "GPXManager", content: "Found track at index \(index). Deleting.", verbosity: 3)
-                let success = self._saveLocationDataSync(waypoints, tracks: fileTracks, forDate: date, createBackup: true)
-                DispatchQueue.main.async { completion?(success) }
+                let success = self._saveLocationDataSync(fileWaypoints, tracks: fileTracks, forDate: date, createBackup: true)
+                DispatchQueue.main.async {
+                    if success {
+                        NotificationManager.shared.updateOrCancelUnknownTrackNotification(forDate: date)
+                    }
+                    completion?(success)
+                }
             } else {
                 print("Track not found for deletion")
                 LogManager.shared.logData(context: "GPXManager", content: "Track not found for deletion.", verbosity: 2)
@@ -355,7 +470,14 @@ class GPXManager {
         }
     }
 
-    func updateTrack(originalTrack: GPXTrack, updatedTrack: GPXTrack, forDate date: Date, completion: ((Bool, String?) -> Void)? = nil) {
+    func updateTrack(
+        originalTrack: GPXTrack,
+        updatedTrack: GPXTrack,
+        forDate date: Date,
+        autoMergeContiguousSameType: Bool = false,
+        recheckAdjacentUnknownMerge: Bool = false,
+        completion: ((Bool, String?) -> Void)? = nil
+    ) {
         ioQueue.async { [weak self] in
             guard let self = self else {
                 DispatchQueue.main.async { completion?(false, "Internal system error.") }
@@ -371,6 +493,28 @@ class GPXManager {
             }) {
                 fileTracks[index] = updatedTrack
                 self.sortTracksChronologically(&fileTracks)
+
+                if (autoMergeContiguousSameType || recheckAdjacentUnknownMerge),
+                   let updatedIndex = fileTracks.firstIndex(where: { $0 === updatedTrack }) {
+                    let settings = SettingsManager.shared
+                    let mergeResult = AutomaticTrackMerger.mergeContiguousTracksAround(
+                        index: updatedIndex,
+                        tracks: &fileTracks,
+                        waypoints: waypoints,
+                        mergeSameKnownType: autoMergeContiguousSameType,
+                        absorbAdjacentSmallUnknowns: recheckAdjacentUnknownMerge,
+                        maximumUnknownPoints: settings.automaticMergeUnknownTrackMaxPoints,
+                        minimumKnownPoints: settings.automaticMergeKnownTrackMinimumPoints
+                    )
+                    if mergeResult.didMerge {
+                        LogManager.shared.logData(
+                            context: "GPXManager",
+                            content: "Post-edit auto-merge on \(dateStr): merged \(mergeResult.sameTypeTracksMerged) contiguous same-type track(s) and absorbed \(mergeResult.unknownTracksAbsorbed) adjacent unknown track(s).",
+                            verbosity: 3
+                        )
+                    }
+                }
+
                 LogManager.shared.logData(context: "GPXManager", content: "Found track at index \(index). Updating.", verbosity: 3)
                 let success = self._saveLocationDataSync(waypoints, tracks: fileTracks, forDate: date, createBackup: true)
                 DispatchQueue.main.async {
@@ -403,8 +547,12 @@ class GPXManager {
 
             var fileWaypoints = waypoints
             var deletedWaypointsCount = 0
+            var deletedRanges: [(start: Date, end: Date)] = []
             for wpToDelete in waypointsToDelete {
                 if let index = fileWaypoints.firstIndex(where: { GPXUtils.arePointsTheSame($0, wpToDelete, confidenceLevel: self.comparisonConfidenceLevel) }) {
+                    if let t = fileWaypoints[index].time ?? wpToDelete.time {
+                        deletedRanges.append((start: t, end: t))
+                    }
                     fileWaypoints.remove(at: index)
                     deletedWaypointsCount += 1
                 }
@@ -414,6 +562,9 @@ class GPXManager {
             var deletedTracksCount = 0
             for trackToDelete in tracksToDelete {
                 if let index = fileTracks.firstIndex(where: { GPXUtils.areTracksTheSame($0, trackToDelete, confidenceLevel: self.comparisonConfidenceLevel) }) {
+                    if let range = GPXUtils.trackTimeRange(fileTracks[index]) ?? GPXUtils.trackTimeRange(trackToDelete) {
+                        deletedRanges.append(range)
+                    }
                     fileTracks.remove(at: index)
                     deletedTracksCount += 1
                 }
@@ -425,9 +576,30 @@ class GPXManager {
                 return
             }
 
+            if !deletedRanges.isEmpty {
+                self.applyAutoMergeVisitsIfEnabled(
+                    waypoints: &fileWaypoints,
+                    tracks: fileTracks,
+                    dateStr: dateStr,
+                    enabled: SettingsManager.shared.autoMergeConsecutiveSamePlaceVisits,
+                    restrictToDeletedRanges: deletedRanges
+                )
+                self.applyAutoMergeTracksAfterDelete(
+                    tracks: &fileTracks,
+                    waypoints: fileWaypoints,
+                    deletedRanges: deletedRanges,
+                    dateStr: dateStr
+                )
+            }
+
             let success = self._saveLocationDataSync(fileWaypoints, tracks: fileTracks, forDate: date, createBackup: true)
             LogManager.shared.logData(context: "GPXManager", content: "Bulk delete completed. Remaining waypoints: \(fileWaypoints.count), tracks: \(fileTracks.count)", verbosity: 3)
-            DispatchQueue.main.async { completion?(success) }
+            DispatchQueue.main.async {
+                if success {
+                    NotificationManager.shared.updateOrCancelUnknownTrackNotification(forDate: date)
+                }
+                completion?(success)
+            }
         }
     }
 
@@ -469,6 +641,13 @@ class GPXManager {
             if let newWaypoint = addWaypoint {
                 fileWaypoints.append(newWaypoint)
                 self.sortWaypointsChronologically(&fileWaypoints)
+                self.applyAutoMergeVisitsIfEnabled(
+                    waypoints: &fileWaypoints,
+                    tracks: fileTracks,
+                    dateStr: dateStr,
+                    enabled: SettingsManager.shared.autoMergeConsecutiveSamePlaceVisits,
+                    restrictToTargetWaypoint: newWaypoint
+                )
                 LogManager.shared.logData(context: "GPXManager", content: "Added merged waypoint at time \(newWaypoint.time?.description ?? "N/A")", verbosity: 3)
             }
 
@@ -485,7 +664,16 @@ class GPXManager {
     }
 
     /// Replace items with multiple items (useful for splitting or rule-engine classification)
-    func replaceItemWithMultiple(deleteWaypoints: [GPXWaypoint], deleteTracks: [GPXTrack], addWaypoints: [GPXWaypoint], addTracks: [GPXTrack], forDate date: Date, createBackup: Bool = true, completion: ((Bool) -> Void)? = nil) {
+    func replaceItemWithMultiple(
+        deleteWaypoints: [GPXWaypoint],
+        deleteTracks: [GPXTrack],
+        addWaypoints: [GPXWaypoint],
+        addTracks: [GPXTrack],
+        forDate date: Date,
+        createBackup: Bool = true,
+        skipIfTargetTrackProtected: Bool = false,
+        completion: ((Bool) -> Void)? = nil
+    ) {
         ioQueue.async { [weak self] in
             guard let self = self else {
                 DispatchQueue.main.async { completion?(false) }
@@ -508,6 +696,21 @@ class GPXManager {
             var deletedTracksCount = 0
             for trackToDelete in deleteTracks {
                 if let index = fileTracks.firstIndex(where: { GPXUtils.areTracksTheSame($0, trackToDelete, confidenceLevel: self.comparisonConfidenceLevel) }) {
+                    if skipIfTargetTrackProtected {
+                        let settings = SettingsManager.shared
+                        let matchedTrack = fileTracks[index]
+                        if settings.ignoreActivityEngineForUserConfirmedTracks && GPXUtils.isUserConfirmedTrack(matchedTrack) {
+                            LogManager.shared.logData(context: "GPXManager", content: "Skipping activity engine overwrite on \(dateStr): target track is user-confirmed.", verbosity: 3)
+                            DispatchQueue.main.async { completion?(false) }
+                            return
+                        }
+                        if settings.preventActivityEngineChangingCurrentTrack
+                            && AutomaticTrackMerger.isTrackCurrentlyActive(matchedTrack, in: fileTracks, waypoints: fileWaypoints, fileDate: date) {
+                            LogManager.shared.logData(context: "GPXManager", content: "Skipping activity engine overwrite on \(dateStr): target track is currently active.", verbosity: 3)
+                            DispatchQueue.main.async { completion?(false) }
+                            return
+                        }
+                    }
                     fileTracks.remove(at: index)
                     deletedTracksCount += 1
                 }
@@ -523,8 +726,9 @@ class GPXManager {
                 fileWaypoints.append(contentsOf: addWaypoints)
                 self.sortWaypointsChronologically(&fileWaypoints)
             }
-            if !addTracks.isEmpty {
-                fileTracks.append(contentsOf: addTracks)
+            let nonEmptyAddedTracks = GPXUtils.pruneEmptySegmentsAndTracks(addTracks)
+            if !nonEmptyAddedTracks.isEmpty {
+                fileTracks.append(contentsOf: nonEmptyAddedTracks)
                 self.sortTracksChronologically(&fileTracks)
             }
 

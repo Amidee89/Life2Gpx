@@ -166,8 +166,15 @@ class WorkoutManager: ObservableObject {
                 var fileModified = false
                 let sortedWaypoints = waypoints.sorted { ($0.time ?? .distantPast) < ($1.time ?? .distantPast) }
                 
+                let settings = SettingsManager.shared
                 for trackIndex in 0..<tracks.count {
                     let track = tracks[trackIndex]
+                    guard !GPXUtils.isZeroPointTrack(track) else { continue }
+                    let isConfirmedProtected = settings.ignoreActivityEngineForUserConfirmedTracks && GPXUtils.isUserConfirmedTrack(track)
+                    let isActiveProtected = settings.preventActivityEngineChangingCurrentTrack
+                        && AutomaticTrackMerger.isTrackCurrentlyActive(track, in: tracks, waypoints: waypoints, fileDate: date)
+                    let shouldProtectTrackType = isConfirmedProtected || isActiveProtected
+
                     var trackModified = false
                     var trackMatchedWorkout = false
                     var trackWorkoutType: String? = nil
@@ -194,7 +201,7 @@ class WorkoutManager: ObservableObject {
                         }
                     }
                     
-                    if trackMatchedWorkout, let workoutType = trackWorkoutType {
+                    if !shouldProtectTrackType, trackMatchedWorkout, let workoutType = trackWorkoutType {
                         if track.type == nil || track.type == "unknown" || track.type != workoutType {
                             track.type = workoutType
                             fileModified = true
@@ -202,7 +209,7 @@ class WorkoutManager: ObservableObject {
                         }
                     }
 
-                    if trackModified {
+                    if trackModified && !shouldProtectTrackType {
                         let trackTimes = track.segments.flatMap(\.points).compactMap(\.time)
                         let trackStart = trackTimes.min()
                         let trackEnd = trackTimes.max()

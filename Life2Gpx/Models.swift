@@ -111,11 +111,16 @@ enum GPXExtensionKey: String, CaseIterable, Identifiable {
     case course = "Course"
     case courseAccuracy = "CourseAccuracy"
     case workoutType = "WorkoutType"
+    case userConfirmed = "UserConfirmed"
 
     static var waypointCases: [GPXExtensionKey] {
         return [.address, .facebookPlaceId, .mapboxPlaceId, .mapboxCategoryId, .foursquareVenueId, .foursquareCategoryId, .googlePlacesId, .googlePlacesCategoryId, .yelpId, .yelpCategoryId, .applePlaceId, .appleCategoryId, .osmNodeId, .osmCategoryId, .herePlaceId, .hereCategoryId, .gaodePlaceId, .gaodeCategoryId, .placeId, .steps, .horizontalPrecision, .verticalPrecision, .debug]
     }
     
+    static var trackCases: [GPXExtensionKey] {
+        return [.userConfirmed]
+    }
+
     static var trackpointCases: [GPXExtensionKey] {
         return [.workoutType, .activityConfidence, .walking, .running, .cycling, .automotive, .stationary, .steps, .horizontalPrecision, .verticalPrecision, .speed, .speedAccuracy, .course, .courseAccuracy, .debug]
     }
@@ -132,7 +137,7 @@ enum GPXExtensionKey: String, CaseIterable, Identifiable {
             return .double
         case .timezoneOffset, .steps:
             return .integer
-        case .walking, .running, .cycling, .automotive, .stationary:
+        case .walking, .running, .cycling, .automotive, .stationary, .userConfirmed:
             return .boolean
         case .activityConfidence:
             return .activityConfidence

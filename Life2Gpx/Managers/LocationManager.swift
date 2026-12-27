@@ -905,6 +905,7 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
         }
         
         var windowActivities: [CMMotionActivity] = []
+        var departureWindowActivities: [CMMotionActivity] = []
         if CMMotionActivityManager.isActivityAvailable() {
             dispatchGroup.enter()
             let activityQueryTime = location.timestamp
@@ -926,6 +927,30 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
                     LogManager.shared.logData(context: "GPXAppend", content: "[\(appendId)] CMMotionActivityManager query error: \(error.localizedDescription)", verbosity: 3)
                 } else {
                     LogManager.shared.logMotionData(message: "Historical query [loc_ts: \(activityQueryTime)] returned empty.")
+                }
+            }
+
+            // When starting movement from stationary, fetch the wider CoreMotion history back to lastSkippedLocation
+            // so "Added from stationary" can estimate when movement actually began.
+            let settings = SettingsManager.shared
+            if type == .moving,
+               settings.useLastStationaryAsFirstTrackPoint,
+               settings.useActivityToEstimateStationaryStart,
+               let lastSkipped = self.lastSkippedLocation {
+                let startOfLocDay = Calendar.autoupdatingCurrent.startOfDay(for: activityQueryTime)
+                let minLookback = activityQueryTime.addingTimeInterval(-86_400)
+                let departureQueryStart = max(lastSkipped.timestamp, max(startOfLocDay, minLookback))
+                if departureQueryStart < activityQueryStart {
+                    dispatchGroup.enter()
+                    self.motionActivityManager.queryActivityStarting(from: departureQueryStart, to: activityQueryTime, to: .main) { activities, error in
+                        defer { dispatchGroup.leave() }
+                        if let activities = activities, !activities.isEmpty {
+                            departureWindowActivities = activities
+                            LogManager.shared.logData(context: "GPXAppend", content: "[\(appendId)] Fetched \(activities.count) CoreMotion events for stationary departure estimation (\(departureQueryStart) -> \(activityQueryTime)).", verbosity: 4)
+                        } else if let error = error {
+                            LogManager.shared.logData(context: "GPXAppend", content: "[\(appendId)] Departure CoreMotion query error: \(error.localizedDescription)", verbosity: 3)
+                        }
+                    }
                 }
             }
         }
@@ -1098,11 +1123,12 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
                     }
                     
                     let latestWaypointTime = gpxWaypoints.compactMap(\.time).max() ?? Date.distantPast
-                    if let lastTrack = gpxTracks.last, 
-                        let lastSegment = lastTrack.segments.last,
-                        (lastSegment.points.last?.time ?? Date.distantFuture) > latestWaypointTime
+                    if let lastTrackIndex = gpxTracks.lastIndex(where: { !GPXUtils.isZeroPointTrack($0) }),
+                       let lastSegment = gpxTracks[lastTrackIndex].segments.last(where: { !$0.points.isEmpty }),
+                       let lastTrackEnd = GPXUtils.trackTimeRange(gpxTracks[lastTrackIndex])?.end,
+                       lastTrackEnd > latestWaypointTime
                     {
-                        let modifiedLastTrack = lastTrack
+                        let modifiedLastTrack = gpxTracks[lastTrackIndex]
                         let modifiedLastSegment = lastSegment
                         modifiedLastSegment.add(trackpoint: newTrackPoint)
                         
@@ -1136,13 +1162,18 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
                             }
                         }
                         
-                        if let workoutType = WorkoutManager.shared.activeWorkoutType ?? newTrackPoint.extensions?[GPXExtensionKey.workoutType.rawValue].text {
-                            modifiedLastTrack.type = workoutType
-                        } else {
-                            modifiedLastTrack.type = predominantActivity
+                        let settings = SettingsManager.shared
+                        let isUserConfirmedLocked = settings.ignoreActivityEngineForUserConfirmedTracks && GPXUtils.isUserConfirmedTrack(modifiedLastTrack)
+                        let isCurrentTrackTypeLocked = settings.preventActivityEngineChangingCurrentTrack && !NotificationManager.isUnknownTrack(modifiedLastTrack)
+                        if !isUserConfirmedLocked && !isCurrentTrackTypeLocked {
+                            if let workoutType = WorkoutManager.shared.activeWorkoutType ?? newTrackPoint.extensions?[GPXExtensionKey.workoutType.rawValue].text {
+                                modifiedLastTrack.type = workoutType
+                            } else {
+                                modifiedLastTrack.type = predominantActivity
+                            }
                         }
                         modifiedLastSegment.points[modifiedLastSegment.points.count - 1] = newTrackPoint
-                        gpxTracks[gpxTracks.count - 1] = modifiedLastTrack
+                        gpxTracks[lastTrackIndex] = modifiedLastTrack
                         
                     } else {
                         let newSegment = GPXTrackSegment()
@@ -1153,12 +1184,12 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
                             
                             let wpLat = lastSkipped.coordinate.latitude
                             let wpLon = lastSkipped.coordinate.longitude
-                            var wpTime = lastSkipped.timestamp
+                            var baseWpTime = lastSkipped.timestamp
                             
-                            if let lastVisitTime = gpxWaypoints.compactMap(\.time).max(), lastVisitTime > wpTime {
-                                wpTime = lastVisitTime
+                            if let lastVisitTime = gpxWaypoints.compactMap(\.time).max(), lastVisitTime > baseWpTime {
+                                baseWpTime = lastVisitTime
                             }
-                            wpTime = max(wpTime, startOfSaveDay)
+                            baseWpTime = max(baseWpTime, startOfSaveDay)
                             
                             if let newLat = newTrackPoint.latitude,
                                let newLon = newTrackPoint.longitude,
@@ -1168,12 +1199,30 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
                                 let newLocation = CLLocation(latitude: newLat, longitude: newLon)
                                 
                                 let distance = newLocation.distance(from: lastWpLocation)
-                                let timeDiff = newTime.timeIntervalSince(wpTime)
+                                let timeDiff = newTime.timeIntervalSince(baseWpTime)
                                 
                                 let distanceThreshold = Double(settings.lastStationaryDistanceThreshold)
                                 let timeThreshold = Double(settings.lastStationaryTimeThreshold * 60)
                                 
                                 if distance >= distanceThreshold && timeDiff >= timeThreshold {
+                                    var wpTime = baseWpTime
+                                    if settings.useActivityToEstimateStationaryStart {
+                                        let rawActivities = departureWindowActivities.isEmpty ? windowActivities : departureWindowActivities
+                                        let entries = rawActivities.map(MotionHistoryEntry.init(activity:))
+                                        if let estimatedStart = StationaryDepartureEstimator.estimateMovementStart(
+                                            activities: entries,
+                                            windowStart: baseWpTime,
+                                            windowEnd: newTime
+                                        ) {
+                                            LogManager.shared.logData(
+                                                context: "GPXAppend",
+                                                content: "[\(appendId)] Refined 'Added from stationary' start time using CoreMotion: \(baseWpTime) -> \(estimatedStart).",
+                                                verbosity: 3
+                                            )
+                                            wpTime = estimatedStart
+                                        }
+                                    }
+
                                     let firstPoint = GPXTrackPoint(latitude: wpLat, longitude: wpLon)
                                     firstPoint.time = wpTime
                                     firstPoint.elevation = lastSkipped.altitude
@@ -1297,17 +1346,47 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
                     }
                     
                     gpxWaypoints.append(newWaypoint)
+                    let settings = SettingsManager.shared
+                    var finalAnchorLat = newWaypoint.latitude ?? location.coordinate.latitude
+                    var finalAnchorLon = newWaypoint.longitude ?? location.coordinate.longitude
+                    var finalAnchorPlaceId = PersistedTrackingAnchor.normalizedPlaceId(newWaypoint.extensions?[GPXExtensionKey.placeId.rawValue].text)
+
+                    if settings.autoMergeConsecutiveSamePlaceVisits {
+                        let visitMergeResult = AutomaticVisitMerger.mergeConsecutiveSamePlaceVisits(
+                            waypoints: &gpxWaypoints,
+                            tracks: gpxTracks,
+                            positionMode: settings.autoMergeVisitPositionMode,
+                            addSteps: settings.mergeVisitAddSteps,
+                            places: PlaceManager.shared.getAllPlaces()
+                        )
+                        if visitMergeResult.didMerge, let lastWp = gpxWaypoints.last {
+                            finalAnchorLat = lastWp.latitude ?? finalAnchorLat
+                            finalAnchorLon = lastWp.longitude ?? finalAnchorLon
+                            finalAnchorPlaceId = PersistedTrackingAnchor.normalizedPlaceId(lastWp.extensions?[GPXExtensionKey.placeId.rawValue].text) ?? finalAnchorPlaceId
+                            LogManager.shared.logData(
+                                context: "AutomaticVisitMerge",
+                                content: "[\(appendId)] Auto-merged \(visitMergeResult.mergedPairsCount) consecutive same-place visit(s) using '\(settings.autoMergeVisitPositionMode.rawValue)' position.",
+                                verbosity: 3
+                            )
+                        }
+                    }
+
                     committedAnchor = PersistedTrackingAnchor(
-                        latitude: newWaypoint.latitude ?? location.coordinate.latitude,
-                        longitude: newWaypoint.longitude ?? location.coordinate.longitude,
+                        latitude: finalAnchorLat,
+                        longitude: finalAnchorLon,
                         timestamp: newWaypoint.time ?? saveDate,
                         type: .stationary,
-                        placeId: PersistedTrackingAnchor.normalizedPlaceId(newWaypoint.extensions?[GPXExtensionKey.placeId.rawValue].text)
+                        placeId: finalAnchorPlaceId
                     )
                     
-                    if let lastTrack = gpxTracks.last {
+                    if let lastTrack = gpxTracks.last(where: { !GPXUtils.isZeroPointTrack($0) }) {
+                        let isUserConfirmedLocked = SettingsManager.shared.ignoreActivityEngineForUserConfirmedTracks && GPXUtils.isUserConfirmedTrack(lastTrack)
                         let hasWorkoutType = lastTrack.segments.flatMap({ $0.points }).contains(where: { $0.extensions?[GPXExtensionKey.workoutType.rawValue].text != nil })
-                        if !hasWorkoutType {
+                        if isUserConfirmedLocked {
+                            if NotificationManager.isUnknownTrack(lastTrack) {
+                                shouldNotifyUnknownTracksDirectly = true
+                            }
+                        } else if !hasWorkoutType {
                             let prevWp = gpxWaypoints.count > 1 ? GPXUtils.deepCopyAsWaypoint(gpxWaypoints[gpxWaypoints.count - 2]) : nil
                             pendingRuleEvaluation = (
                                 track: GPXUtils.deepCopyTrack(lastTrack),
@@ -1422,13 +1501,13 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
         let settings = SettingsManager.shared
         guard settings.filterSmallRoundTrips else { return .notFiltered }
 
-        guard let lastTrack = gpxTracks.last,
-              let firstSegment = lastTrack.segments.first,
-              let firstPointTime = firstSegment.points.first?.time,
-              lastTrack.segments.last?.points.last?.time ?? Date.distantPast > gpxWaypoints.last?.time ?? Date.distantPast
+        guard let lastTrack = gpxTracks.last(where: { !GPXUtils.isZeroPointTrack($0) }),
+              let trackRange = GPXUtils.trackTimeRange(lastTrack),
+              trackRange.end > gpxWaypoints.last?.time ?? Date.distantPast
         else {
             return .notFiltered
         }
+        let firstPointTime = trackRange.start
 
         let totalTrackPoints = lastTrack.segments.reduce(0) { $0 + $1.points.count }
         guard totalTrackPoints <= settings.roundTripMaxPoints else {
@@ -1576,21 +1655,33 @@ enum AutomaticTrackMerger {
         let knownType: String
     }
 
+    struct PostEditMergeResult: Equatable {
+        let sameTypeTracksMerged: Int
+        let unknownTracksAbsorbed: Int
+        let resultingTrackIndex: Int
+
+        var didMerge: Bool {
+            sameTypeTracksMerged > 0 || unknownTracksAbsorbed > 0
+        }
+    }
+
     static func mergePreviousUnknownTrackIfEligible(
         tracks: inout [GPXTrack],
         waypoints: [GPXWaypoint],
         maximumUnknownPoints: Int,
         minimumKnownPoints: Int
     ) -> MergeResult? {
-        guard tracks.count >= 2 else { return nil }
+        let nonEmptyIndices = tracks.indices.filter { !GPXUtils.isZeroPointTrack(tracks[$0]) }
+        guard nonEmptyIndices.count >= 2 else { return nil }
 
-        let knownTrackIndex = tracks.count - 1
-        let unknownTrackIndex = knownTrackIndex - 1
+        let knownTrackIndex = nonEmptyIndices[nonEmptyIndices.count - 1]
+        let unknownTrackIndex = nonEmptyIndices[nonEmptyIndices.count - 2]
         let knownTrack = tracks[knownTrackIndex]
         let unknownTrack = tracks[unknownTrackIndex]
 
         guard let knownType = normalizedKnownType(knownTrack.type),
-              isUnknownType(unknownTrack.type)
+              isUnknownType(unknownTrack.type),
+              !GPXUtils.isUserConfirmedTrack(unknownTrack)
         else {
             return nil
         }
@@ -1600,19 +1691,18 @@ enum AutomaticTrackMerger {
         guard knownPointCount >= minimumKnownPoints,
               unknownPointCount > 0,
               unknownPointCount <= maximumUnknownPoints,
-              let unknownEndTime = unknownTrack.segments.last?.points.last?.time,
-              let knownStartTime = knownTrack.segments.first?.points.first?.time,
-              unknownEndTime <= knownStartTime
+              let unknownRange = GPXUtils.trackTimeRange(unknownTrack),
+              let knownRange = GPXUtils.trackTimeRange(knownTrack),
+              unknownRange.end <= knownRange.start
         else {
             return nil
         }
 
-        if let mostRecentWaypointTime = waypoints.compactMap(\.time).max(),
-           mostRecentWaypointTime > unknownEndTime {
+        if hasInterveningWaypoint(between: unknownTrack, and: knownTrack, waypoints: waypoints) {
             return nil
         }
 
-        knownTrack.segments.insert(contentsOf: unknownTrack.segments, at: 0)
+        mergePoints(from: unknownTrack, into: knownTrack)
         tracks.remove(at: unknownTrackIndex)
 
         return MergeResult(
@@ -1622,20 +1712,604 @@ enum AutomaticTrackMerger {
         )
     }
 
-    private static func pointCount(in track: GPXTrack) -> Int {
-        track.segments.reduce(0) { $0 + $1.points.count }
+    /// Merges all points from `source` into `target` as a single chronologically sorted `<trkseg>`
+    /// (matching `MergeItemsView` and `ActivityRulesManager` so distance, EditTrackView polylines,
+    /// and live tracking all treat the merged track as one continuous path without losing points).
+    static func mergePoints(from source: GPXTrack, into target: GPXTrack) {
+        var combinedPoints: [GPXTrackPoint] = []
+        for seg in target.segments {
+            combinedPoints.append(contentsOf: seg.points)
+        }
+        for seg in source.segments {
+            combinedPoints.append(contentsOf: seg.points)
+        }
+        combinedPoints.sort { ($0.time ?? Date.distantPast) < ($1.time ?? Date.distantPast) }
+
+        let mergedSegment = GPXTrackSegment()
+        for pt in combinedPoints {
+            mergedSegment.add(trackpoint: pt)
+        }
+        target.segments = combinedPoints.isEmpty ? [] : [mergedSegment]
+
+        if GPXUtils.isUserConfirmedTrack(source) {
+            GPXUtils.setUserConfirmed(true, for: target)
+        }
     }
 
-    private static func normalizedKnownType(_ type: String?) -> String? {
+    /// Merges contiguous tracks immediately before/after `index` after a user edits a track's type.
+    /// - `mergeSameKnownType`: merges immediately contiguous previous/next tracks with the exact same known type.
+    /// - `absorbAdjacentSmallUnknowns`: absorbs immediately contiguous small unknown tracks (<= `maximumUnknownPoints`)
+    ///   when the target track has at least `minimumKnownPoints` points.
+    /// Never merges across an intervening waypoint and never absorbs user-confirmed unknown tracks.
+    static func mergeContiguousTracksAround(
+        index: Int,
+        tracks: inout [GPXTrack],
+        waypoints: [GPXWaypoint],
+        mergeSameKnownType: Bool,
+        absorbAdjacentSmallUnknowns: Bool,
+        maximumUnknownPoints: Int,
+        minimumKnownPoints: Int
+    ) -> PostEditMergeResult {
+        guard tracks.indices.contains(index),
+              mergeSameKnownType || absorbAdjacentSmallUnknowns else {
+            return PostEditMergeResult(sameTypeTracksMerged: 0, unknownTracksAbsorbed: 0, resultingTrackIndex: index)
+        }
+
+        var currentIndex = index
+        guard let targetType = normalizedKnownType(tracks[currentIndex].type),
+              !GPXUtils.isZeroPointTrack(tracks[currentIndex]) else {
+            return PostEditMergeResult(sameTypeTracksMerged: 0, unknownTracksAbsorbed: 0, resultingTrackIndex: currentIndex)
+        }
+
+        var sameTypeMerged = 0
+        var unknownsAbsorbed = 0
+        var changed = true
+
+        while changed {
+            changed = false
+            let currentTrack = tracks[currentIndex]
+
+            // 1. Check previous contiguous non-empty track
+            if let prevIndex = (0..<currentIndex).reversed().first(where: { !GPXUtils.isZeroPointTrack(tracks[$0]) }) {
+                let prevTrack = tracks[prevIndex]
+                if !hasInterveningWaypoint(between: prevTrack, and: currentTrack, waypoints: waypoints) {
+                    let prevType = normalizedKnownType(prevTrack.type)
+                    let prevPoints = pointCount(in: prevTrack)
+                    let curPoints = pointCount(in: currentTrack)
+
+                    let shouldMergeSameType = mergeSameKnownType && prevType == targetType
+                    let shouldAbsorbUnknown = absorbAdjacentSmallUnknowns
+                        && prevType == nil
+                        && !GPXUtils.isUserConfirmedTrack(prevTrack)
+                        && prevPoints > 0
+                        && prevPoints <= maximumUnknownPoints
+                        && curPoints >= minimumKnownPoints
+
+                    if shouldMergeSameType || shouldAbsorbUnknown {
+                        mergePoints(from: prevTrack, into: currentTrack)
+                        tracks.remove(at: prevIndex)
+                        currentIndex -= 1
+                        if shouldMergeSameType { sameTypeMerged += 1 } else { unknownsAbsorbed += 1 }
+                        changed = true
+                        continue
+                    }
+                }
+            }
+
+            // 2. Check next contiguous non-empty track
+            if let nextIndex = ((currentIndex + 1)..<tracks.count).first(where: { !GPXUtils.isZeroPointTrack(tracks[$0]) }) {
+                let nextTrack = tracks[nextIndex]
+                if !hasInterveningWaypoint(between: currentTrack, and: nextTrack, waypoints: waypoints) {
+                    let nextType = normalizedKnownType(nextTrack.type)
+                    let nextPoints = pointCount(in: nextTrack)
+                    let curPoints = pointCount(in: currentTrack)
+
+                    let shouldMergeSameType = mergeSameKnownType && nextType == targetType
+                    let shouldAbsorbUnknown = absorbAdjacentSmallUnknowns
+                        && nextType == nil
+                        && !GPXUtils.isUserConfirmedTrack(nextTrack)
+                        && nextPoints > 0
+                        && nextPoints <= maximumUnknownPoints
+                        && curPoints >= minimumKnownPoints
+
+                    if shouldMergeSameType || shouldAbsorbUnknown {
+                        mergePoints(from: nextTrack, into: currentTrack)
+                        tracks.remove(at: nextIndex)
+                        if shouldMergeSameType { sameTypeMerged += 1 } else { unknownsAbsorbed += 1 }
+                        changed = true
+                        continue
+                    }
+                }
+            }
+        }
+
+        return PostEditMergeResult(
+            sameTypeTracksMerged: sameTypeMerged,
+            unknownTracksAbsorbed: unknownsAbsorbed,
+            resultingTrackIndex: currentIndex
+        )
+    }
+
+    /// Merges newly-adjacent tracks across one or more deleted time ranges (e.g., after deleting an
+    /// intervening visit or spurious track), without touching unrelated tracks elsewhere in the day.
+    @discardableResult
+    static func mergeContiguousTracksAcrossDeletedRanges(
+        tracks: inout [GPXTrack],
+        waypoints: [GPXWaypoint],
+        deletedRanges: [(start: Date, end: Date)],
+        mergeSameKnownType: Bool,
+        absorbAdjacentSmallUnknowns: Bool,
+        maximumUnknownPoints: Int,
+        minimumKnownPoints: Int
+    ) -> PostEditMergeResult {
+        guard !deletedRanges.isEmpty,
+              tracks.count >= 2,
+              mergeSameKnownType || absorbAdjacentSmallUnknowns else {
+            return PostEditMergeResult(sameTypeTracksMerged: 0, unknownTracksAbsorbed: 0, resultingTrackIndex: 0)
+        }
+
+        // Real GPX files can contain unsorted <trk> entries; sort chronologically before checking adjacency.
+        tracks.sort {
+            (GPXUtils.trackTimeRange($0)?.start ?? Date.distantPast)
+                < (GPXUtils.trackTimeRange($1)?.start ?? Date.distantPast)
+        }
+
+        func touchesDeletedRange(earlier: GPXTrack, later: GPXTrack) -> Bool {
+            guard let eRange = GPXUtils.trackTimeRange(earlier),
+                  let lRange = GPXUtils.trackTimeRange(later) else {
+                return false
+            }
+            return deletedRanges.contains { del in
+                del.end >= eRange.start && del.start <= lRange.end
+            }
+        }
+
+        var sameTypeMerged = 0
+        var unknownsAbsorbed = 0
+        var idx = 0
+
+        while idx + 1 < tracks.count {
+            let currentTrack = tracks[idx]
+            let nextTrack = tracks[idx + 1]
+            guard !GPXUtils.isZeroPointTrack(currentTrack),
+                  !GPXUtils.isZeroPointTrack(nextTrack),
+                  touchesDeletedRange(earlier: currentTrack, later: nextTrack),
+                  !hasInterveningWaypoint(between: currentTrack, and: nextTrack, waypoints: waypoints) else {
+                idx += 1
+                continue
+            }
+
+            let curType = normalizedKnownType(currentTrack.type)
+            let nextType = normalizedKnownType(nextTrack.type)
+            let curPts = pointCount(in: currentTrack)
+            let nextPts = pointCount(in: nextTrack)
+
+            let shouldMergeSameType = mergeSameKnownType && curType != nil && curType == nextType
+            let shouldAbsorbNextUnknown = absorbAdjacentSmallUnknowns
+                && curType != nil && nextType == nil
+                && !GPXUtils.isUserConfirmedTrack(nextTrack)
+                && nextPts > 0 && nextPts <= maximumUnknownPoints
+                && curPts >= minimumKnownPoints
+            let shouldAbsorbPrevUnknown = absorbAdjacentSmallUnknowns
+                && curType == nil && nextType != nil
+                && !GPXUtils.isUserConfirmedTrack(currentTrack)
+                && curPts > 0 && curPts <= maximumUnknownPoints
+                && nextPts >= minimumKnownPoints
+
+            if shouldMergeSameType || shouldAbsorbNextUnknown {
+                mergePoints(from: nextTrack, into: currentTrack)
+                tracks.remove(at: idx + 1)
+                if shouldMergeSameType { sameTypeMerged += 1 } else { unknownsAbsorbed += 1 }
+            } else if shouldAbsorbPrevUnknown {
+                mergePoints(from: currentTrack, into: nextTrack)
+                tracks.remove(at: idx)
+                unknownsAbsorbed += 1
+                // Re-check previous track against the newly enlarged track at `idx`.
+                if idx > 0 { idx -= 1 }
+            } else {
+                idx += 1
+            }
+        }
+
+        return PostEditMergeResult(
+            sameTypeTracksMerged: sameTypeMerged,
+            unknownTracksAbsorbed: unknownsAbsorbed,
+            resultingTrackIndex: max(0, min(idx, tracks.count - 1))
+        )
+    }
+
+    static func hasInterveningWaypoint(
+        between earlier: GPXTrack,
+        and later: GPXTrack,
+        waypoints: [GPXWaypoint]
+    ) -> Bool {
+        guard let earlierRange = GPXUtils.trackTimeRange(earlier),
+              let laterRange = GPXUtils.trackTimeRange(later),
+              earlierRange.start <= laterRange.start else {
+            return true
+        }
+        return waypoints.contains { wp in
+            guard let wpTime = wp.time else { return false }
+            if wpTime > earlierRange.start && wpTime < laterRange.start {
+                return true
+            }
+            return wpTime == laterRange.start && wpTime >= earlierRange.end && wpTime > earlierRange.start
+        }
+    }
+
+    /// Returns true if `track` is today's latest open (currently recording) track with no subsequent closing waypoint.
+    static func isTrackCurrentlyActive(
+        _ track: GPXTrack,
+        in tracks: [GPXTrack],
+        waypoints: [GPXWaypoint],
+        fileDate: Date,
+        calendar: Calendar = .autoupdatingCurrent
+    ) -> Bool {
+        guard calendar.isDateInToday(fileDate),
+              let lastNonEmptyTrack = tracks.last(where: { !GPXUtils.isZeroPointTrack($0) }),
+              let lastTrackRange = GPXUtils.trackTimeRange(lastNonEmptyTrack) else {
+            return false
+        }
+        let latestWaypointTime = waypoints.compactMap(\.time).max() ?? Date.distantPast
+        guard lastTrackRange.end > latestWaypointTime else {
+            return false
+        }
+        return (track === lastNonEmptyTrack) || GPXUtils.areTracksTheSame(track, lastNonEmptyTrack, confidenceLevel: 4)
+    }
+
+    private static func pointCount(in track: GPXTrack) -> Int {
+        GPXUtils.trackPointCount(track)
+    }
+
+    static func normalizedKnownType(_ type: String?) -> String? {
         let normalized = type?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !normalized.isEmpty, normalized.caseInsensitiveCompare("unknown") != .orderedSame else {
             return nil
         }
-        return normalized
+        return normalized.lowercased()
     }
 
-    private static func isUnknownType(_ type: String?) -> Bool {
+    static func isUnknownType(_ type: String?) -> Bool {
         normalizedKnownType(type) == nil
+    }
+}
+
+/// Pure consecutive same-place visit merger: collapses adjacent waypoints that share the same known
+/// Place ID (including `previousIds`) and lie within that Place's polygon or radius with no track between them.
+enum AutomaticVisitMerger {
+    struct MergeResult: Equatable {
+        let mergedPairsCount: Int
+        let resultingWaypointCount: Int
+
+        var didMerge: Bool {
+            mergedPairsCount > 0
+        }
+    }
+
+    static func isCoordinate(_ coordinate: CLLocationCoordinate2D, inside place: Place) -> Bool {
+        guard coordinate.latitude.isFinite, coordinate.longitude.isFinite else { return false }
+        if let polygonPoints = place.perimeterPolygonPoints, polygonPoints.count >= 3 {
+            let polygon = polygonPoints.map { ($0.latitude, $0.longitude) }
+            return CoordinateConverter.pointInPolygon(lat: coordinate.latitude, lng: coordinate.longitude, polygon: polygon)
+        }
+        guard place.radius.isFinite, place.radius > 0 else { return false }
+        return coordinate.distance(to: place.centerCoordinate) <= place.radius
+    }
+
+    static func hasInterveningTrack(
+        between earlier: GPXWaypoint,
+        and later: GPXWaypoint,
+        tracks: [GPXTrack]
+    ) -> Bool {
+        guard let t1 = earlier.time, let t2 = later.time else { return true }
+        let start = min(t1, t2)
+        let end = max(t1, t2)
+        for track in tracks {
+            guard let range = GPXUtils.trackTimeRange(track) else { continue }
+            if range.end > start && range.start < end {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Collapses runs of consecutive visits sharing the same canonical Place ID (where every visit in the run
+    /// falls inside the Place's polygon or radius and has no intervening track) into a single visit per run.
+    /// - `restrictToDeletedRanges`: when provided (e.g., after deleting a track or visit), only merges adjacent
+    ///   visits that bracket at least one deleted time range so unrelated earlier manual splits stay intact.
+    /// - `restrictToTargetWaypoint`: when provided (e.g., after editing a specific visit), only merges the run
+    ///   containing that edited waypoint.
+    @discardableResult
+    static func mergeConsecutiveSamePlaceVisits(
+        waypoints: inout [GPXWaypoint],
+        tracks: [GPXTrack],
+        positionMode: AutoMergeVisitPositionMode,
+        addSteps: Bool,
+        places: [Place],
+        restrictToDeletedRanges: [(start: Date, end: Date)]? = nil,
+        restrictToTargetWaypoint: GPXWaypoint? = nil
+    ) -> MergeResult {
+        guard waypoints.count >= 2 else {
+            return MergeResult(mergedPairsCount: 0, resultingWaypointCount: waypoints.count)
+        }
+
+        // Build fast lookup for both primary placeId and previousIds
+        var placeById: [String: Place] = [:]
+        placeById.reserveCapacity(places.count)
+        for place in places {
+            placeById[place.placeId] = place
+            if let prevIds = place.previousIds {
+                for case let prevId? in prevIds where !prevId.isEmpty && placeById[prevId] == nil {
+                    placeById[prevId] = place
+                }
+            }
+        }
+
+        func resolvedPlaceIfInside(_ wp: GPXWaypoint) -> Place? {
+            guard let rawId = PersistedTrackingAnchor.normalizedPlaceId(wp.extensions?[GPXExtensionKey.placeId.rawValue].text),
+                  let place = placeById[rawId],
+                  let lat = wp.latitude,
+                  let lon = wp.longitude else {
+                return nil
+            }
+            let coord = CLLocationCoordinate2D(latitude: lat, longitude: lon)
+            return isCoordinate(coord, inside: place) ? place : nil
+        }
+
+        func pairAllowedByDeletedRanges(_ earlier: GPXWaypoint, _ later: GPXWaypoint) -> Bool {
+            guard let ranges = restrictToDeletedRanges else { return true }
+            guard let t1 = earlier.time, let t2 = later.time else { return false }
+            let start = min(t1, t2)
+            let end = max(t1, t2)
+            return ranges.contains { del in
+                del.end >= start && del.start <= end
+            }
+        }
+
+        // Preserve chronological order before grouping runs
+        let sorted = waypoints.sorted { ($0.time ?? Date.distantPast) < ($1.time ?? Date.distantPast) }
+        var result: [GPXWaypoint] = []
+        result.reserveCapacity(sorted.count)
+
+        var mergedCount = 0
+        var i = 0
+        while i < sorted.count {
+            let firstWp = sorted[i]
+            guard let runPlace = resolvedPlaceIfInside(firstWp) else {
+                result.append(firstWp)
+                i += 1
+                continue
+            }
+
+            var run: [GPXWaypoint] = [firstWp]
+            var j = i + 1
+            while j < sorted.count {
+                let candidate = sorted[j]
+                guard let candidatePlace = resolvedPlaceIfInside(candidate),
+                      candidatePlace.placeId == runPlace.placeId,
+                      !hasInterveningTrack(between: run.last!, and: candidate, tracks: tracks),
+                      pairAllowedByDeletedRanges(run.last!, candidate) else {
+                    break
+                }
+                run.append(candidate)
+                j += 1
+            }
+
+            let targetAllowed: Bool
+            if let target = restrictToTargetWaypoint {
+                targetAllowed = run.contains { $0 === target }
+            } else {
+                targetAllowed = true
+            }
+
+            if run.count == 1 || !targetAllowed {
+                result.append(contentsOf: run)
+            } else {
+                let merged = buildMergedWaypoint(from: run, positionMode: positionMode, addSteps: addSteps)
+                result.append(merged)
+                mergedCount += (run.count - 1)
+            }
+            i = j
+        }
+
+        if mergedCount > 0 {
+            waypoints = result
+        }
+        return MergeResult(mergedPairsCount: mergedCount, resultingWaypointCount: waypoints.count)
+    }
+
+    private static func buildMergedWaypoint(
+        from run: [GPXWaypoint],
+        positionMode: AutoMergeVisitPositionMode,
+        addSteps: Bool
+    ) -> GPXWaypoint {
+        let first = run.first!
+        let last = run.last!
+
+        let baseSource: GPXWaypoint
+        switch positionMode {
+        case .earlier, .average:
+            baseSource = first
+        case .later:
+            baseSource = last
+        }
+
+        let merged = GPXUtils.deepCopyAsWaypoint(baseSource)
+        // Always keep the earliest arrival timestamp so full stay duration is preserved
+        merged.time = first.time
+
+        switch positionMode {
+        case .earlier:
+            merged.latitude = first.latitude
+            merged.longitude = first.longitude
+            merged.elevation = first.elevation
+        case .later:
+            merged.latitude = last.latitude
+            merged.longitude = last.longitude
+            merged.elevation = last.elevation
+        case .average:
+            let lats = run.compactMap(\.latitude)
+            let lons = run.compactMap(\.longitude)
+            if !lats.isEmpty && lats.count == lons.count {
+                let avgLat = lats.reduce(0, +) / Double(lats.count)
+                let avgLon = lons.reduce(0, +) / Double(lons.count)
+                merged.latitude = avgLat.roundedTo5DecimalPlaces()
+                merged.longitude = avgLon.roundedTo5DecimalPlaces()
+            }
+            let elevations = run.compactMap(\.elevation)
+            if !elevations.isEmpty {
+                let avgEle = elevations.reduce(0, +) / Double(elevations.count)
+                merged.elevation = avgEle.roundedTo5DecimalPlaces()
+            }
+        }
+
+        // Combine non-conflicting extensions from all visits in the run (base wins on conflicts)
+        var combinedExt: [String: String] = [:]
+        for wp in run {
+            if let ext = wp.extensions {
+                for child in ext.children {
+                    if let text = child.text, !child.name.isEmpty, combinedExt[child.name] == nil {
+                        combinedExt[child.name] = text
+                    }
+                }
+            }
+        }
+        if let baseExt = baseSource.extensions {
+            for child in baseExt.children {
+                if let text = child.text, !child.name.isEmpty {
+                    combinedExt[child.name] = text
+                }
+            }
+        }
+
+        if addSteps {
+            let totalSteps = run.reduce(0) { sum, wp in
+                sum + (Int(wp.extensions?[GPXExtensionKey.steps.rawValue].text ?? "0") ?? 0)
+            }
+            if totalSteps > 0 {
+                combinedExt[GPXExtensionKey.steps.rawValue] = String(totalSteps)
+            } else {
+                combinedExt.removeValue(forKey: GPXExtensionKey.steps.rawValue)
+            }
+        }
+
+        if !combinedExt.isEmpty {
+            let newExt = GPXExtensions()
+            newExt.append(at: nil, contents: combinedExt)
+            merged.extensions = newExt
+        } else {
+            merged.extensions = nil
+        }
+
+        return merged
+    }
+}
+
+/// Value-type representation of a CoreMotion activity history record for testable departure estimation.
+struct MotionHistoryEntry: Equatable, Sendable {
+    let startDate: Date
+    let stationary: Bool
+    let walking: Bool
+    let running: Bool
+    let cycling: Bool
+    let automotive: Bool
+    let confidence: CMMotionActivityConfidence
+
+    var isActiveMotion: Bool {
+        walking || running || cycling || automotive
+    }
+
+    var isPureStationary: Bool {
+        stationary && !isActiveMotion
+    }
+
+    var isPureUnknown: Bool {
+        !stationary && !isActiveMotion
+    }
+
+    init(
+        startDate: Date,
+        stationary: Bool = false,
+        walking: Bool = false,
+        running: Bool = false,
+        cycling: Bool = false,
+        automotive: Bool = false,
+        confidence: CMMotionActivityConfidence = .medium
+    ) {
+        self.startDate = startDate
+        self.stationary = stationary
+        self.walking = walking
+        self.running = running
+        self.cycling = cycling
+        self.automotive = automotive
+        self.confidence = confidence
+    }
+
+    init(activity: CMMotionActivity) {
+        self.startDate = activity.startDate
+        self.stationary = activity.stationary
+        self.walking = activity.walking
+        self.running = activity.running
+        self.cycling = activity.cycling
+        self.automotive = activity.automotive
+        self.confidence = activity.confidence
+    }
+}
+
+/// Estimates when the user actually started moving between a stationary fix (`windowStart`)
+/// and the first moving GPS fix (`windowEnd`) using CoreMotion history.
+enum StationaryDepartureEstimator {
+    /// Maximum trailing stationary duration (e.g. pausing briefly at a crosswalk/doorway right before
+    /// GPS locks) that is skipped when scanning backward for the active departure run.
+    static let maxTrailingStationaryTolerance: TimeInterval = 180
+
+    static func estimateMovementStart(
+        activities: [MotionHistoryEntry],
+        windowStart: Date,
+        windowEnd: Date
+    ) -> Date? {
+        guard windowEnd > windowStart, !activities.isEmpty else { return nil }
+
+        // Keep chronological, non-unknown events up to windowEnd
+        let meaningful = activities
+            .filter { !$0.isPureUnknown && $0.startDate <= windowEnd }
+            .sorted { $0.startDate < $1.startDate }
+        guard !meaningful.isEmpty else { return nil }
+
+        // Prefer medium/high confidence events when confident active motion exists in the window
+        let confident = meaningful.filter { $0.confidence != .low }
+        let hasConfidentActiveInWindow = confident.contains {
+            $0.isActiveMotion && $0.startDate >= windowStart
+        }
+        let pool = hasConfidentActiveInWindow ? confident : meaningful
+
+        var earliestActiveStart: Date? = nil
+        var trailingStationaryStart: Date? = nil
+
+        for event in pool.reversed() {
+            if event.isActiveMotion {
+                if earliestActiveStart == nil, let trailStart = trailingStationaryStart {
+                    // Only bridge across a brief trailing stationary pause (e.g., waiting at a crosswalk),
+                    // NOT a multi-hour stationary stay after an earlier brief walk around the house.
+                    if windowEnd.timeIntervalSince(trailStart) > maxTrailingStationaryTolerance {
+                        return nil
+                    }
+                }
+                earliestActiveStart = event.startDate
+            } else if event.isPureStationary {
+                if earliestActiveStart != nil {
+                    // Reached the stationary state right before the final departure run!
+                    break
+                } else {
+                    trailingStationaryStart = event.startDate
+                }
+            }
+        }
+
+        guard let rawStart = earliestActiveStart else { return nil }
+        let clamped = max(windowStart, rawStart)
+        guard clamped < windowEnd else { return nil }
+        return clamped
     }
 }
 

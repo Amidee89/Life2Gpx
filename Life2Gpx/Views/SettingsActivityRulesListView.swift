@@ -112,6 +112,8 @@ struct SettingsActivityRulesView: View {
                         .onDelete(perform: deleteRules)
                     }
 
+                    TrackEngineProtectionSection()
+
                     Section {
                         Button(role: .destructive) {
                             showingResetRulesConfirmation = true

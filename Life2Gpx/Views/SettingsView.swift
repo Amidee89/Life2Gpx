@@ -700,6 +700,7 @@ struct SettingsLocationTrackingView: View {
     @AppStorage("stationaryLocationAccuracy") private var stationaryLocationAccuracy: Int = SettingsManager.shared.stationaryLocationAccuracy
     @AppStorage("movingLocationAccuracy") private var movingLocationAccuracy: Int = SettingsManager.shared.movingLocationAccuracy
     @AppStorage("useLastStationaryAsFirstTrackPoint") private var useLastStationaryAsFirstTrackPoint: Bool = SettingsManager.shared.useLastStationaryAsFirstTrackPoint
+    @AppStorage("useActivityToEstimateStationaryStart") private var useActivityToEstimateStationaryStart: Bool = SettingsManager.shared.useActivityToEstimateStationaryStart
     @AppStorage("lastStationaryTimeThreshold") private var lastStationaryTimeThreshold: Int = SettingsManager.shared.lastStationaryTimeThreshold
     @AppStorage("lastStationaryDistanceThreshold") private var lastStationaryDistanceThreshold: Int = SettingsManager.shared.lastStationaryDistanceThreshold
 
@@ -805,6 +806,17 @@ struct SettingsLocationTrackingView: View {
                             .foregroundColor(.gray)
                         
                         if useLastStationaryAsFirstTrackPoint {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Toggle("Estimate movement start from motion activity", isOn: $useActivityToEstimateStationaryStart)
+                                    .fixedSize(horizontal: false, vertical: true)
+
+                                Text("Uses CoreMotion history between the last stationary fix and the new track point to estimate when movement actually began.")
+                                    .font(.caption)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .foregroundColor(.gray)
+                            }
+                            .padding(.top, 8)
+
                             VStack(alignment: .leading) {
                                 HStack {
                                     Text("Minimum time difference from last known position")
@@ -1000,10 +1012,46 @@ struct SettingsPlaceSearchView: View {
     }
 }
 
+struct TrackEngineProtectionSection: View {
+    @AppStorage("ignoreActivityEngineForUserConfirmedTracks") private var ignoreActivityEngineForUserConfirmedTracks: Bool = SettingsManager.shared.ignoreActivityEngineForUserConfirmedTracks
+    @AppStorage("preventActivityEngineChangingCurrentTrack") private var preventActivityEngineChangingCurrentTrack: Bool = SettingsManager.shared.preventActivityEngineChangingCurrentTrack
+
+    var body: some View {
+        Section(header: Text("Activity Engine Protection")) {
+            VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle("Protect user-confirmed tracks", isOn: $ignoreActivityEngineForUserConfirmedTracks)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Text("When you manually set or lock a track's type, prevent Activity Rules, Workout sync, and live tracking from overwriting or re-splitting it.")
+                        .font(.caption)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .foregroundColor(.gray)
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle("Do not auto-change active track", isOn: $preventActivityEngineChangingCurrentTrack)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Text("Keep the currently recording track's type locked once set until the movement ends, instead of letting live motion updates or workout sync change it mid-trip.")
+                        .font(.caption)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .foregroundColor(.gray)
+                }
+            }
+            .padding(.vertical, 4)
+        }
+    }
+}
+
 struct SettingsAutomaticCleanupsView: View {
     @AppStorage("automaticallyMergeUnknownToKnownTypeTracks") private var automaticallyMergeUnknownToKnownTypeTracks: Bool = SettingsManager.shared.automaticallyMergeUnknownToKnownTypeTracks
     @AppStorage("automaticMergeUnknownTrackMaxPoints") private var automaticMergeUnknownTrackMaxPoints: Int = SettingsManager.shared.automaticMergeUnknownTrackMaxPoints
     @AppStorage("automaticMergeKnownTrackMinimumPoints") private var automaticMergeKnownTrackMinimumPoints: Int = SettingsManager.shared.automaticMergeKnownTrackMinimumPoints
+    @AppStorage("autoMergeContiguousTracksOnTypeChange") private var autoMergeContiguousTracksOnTypeChange: Bool = SettingsManager.shared.autoMergeContiguousTracksOnTypeChange
+    @AppStorage("recheckAutoMergeAfterUnknownAssignment") private var recheckAutoMergeAfterUnknownAssignment: Bool = SettingsManager.shared.recheckAutoMergeAfterUnknownAssignment
+    @AppStorage("autoMergeConsecutiveSamePlaceVisits") private var autoMergeConsecutiveSamePlaceVisits: Bool = SettingsManager.shared.autoMergeConsecutiveSamePlaceVisits
+    @AppStorage("autoMergeVisitPositionMode") private var autoMergeVisitPositionMode: String = SettingsManager.shared.autoMergeVisitPositionMode.rawValue
     @AppStorage("filterSmallRoundTrips") private var filterSmallRoundTrips: Bool = SettingsManager.shared.filterSmallRoundTrips
     @AppStorage("filterBeforeFirstWaypoint") private var filterBeforeFirstWaypoint: Bool = SettingsManager.shared.filterBeforeFirstWaypoint
     @AppStorage("roundTripMaxPoints") private var roundTripMaxPoints: Int = SettingsManager.shared.roundTripMaxPoints
@@ -1058,9 +1106,67 @@ struct SettingsAutomaticCleanupsView: View {
                                 .foregroundColor(.gray)
                         }
                     }
+
+                    Divider()
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Toggle("Auto-merge contiguous tracks on type change or delete", isOn: $autoMergeContiguousTracksOnTypeChange)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        Text("When you change a track's type or delete a visit/track between two tracks of the same type (leaving no visit in between), merge them automatically.")
+                            .font(.caption)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .foregroundColor(.gray)
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Toggle("Re-check unknown merge after assigning", isOn: $recheckAutoMergeAfterUnknownAssignment)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        Text("After assigning a known type to an unknown track, re-check immediately adjacent small unknown tracks and merge eligible ones into it.")
+                            .font(.caption)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .foregroundColor(.gray)
+                    }
                 }
                 .padding(.vertical)
             }
+
+            Section(header: Text("Automatic Visit Merging")) {
+                VStack(alignment: .leading, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Toggle("Automatically merge consecutive visits to the same place", isOn: $autoMergeConsecutiveSamePlaceVisits)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        Text("When two consecutive visits share the same Place ID and both lie inside the place's polygon or radius (including after editing or deleting a track/visit between them), automatically merge them into one.")
+                            .font(.caption)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .foregroundColor(.gray)
+                    }
+
+                    if autoMergeConsecutiveSamePlaceVisits {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Merged visit position")
+                                .foregroundColor(.primary)
+
+                            Picker("Merged visit position", selection: $autoMergeVisitPositionMode) {
+                                ForEach(AutoMergeVisitPositionMode.allCases) { mode in
+                                    Text(mode.displayName).tag(mode.rawValue)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+
+                            Text("Choose whether the merged visit uses the earlier visit's position, the later visit's position, or the average of all merged positions. The arrival time always keeps the earlier visit.")
+                                .font(.caption)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .foregroundColor(.gray)
+                        }
+                    }
+                }
+                .padding(.vertical)
+            }
+
+            TrackEngineProtectionSection()
             
             Section(header: Text("Filter Small Round Trip Tracks")) {
                 VStack(alignment: .leading, spacing: 16) {

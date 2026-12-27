@@ -137,6 +137,22 @@ enum ShowCurrentPositionMode: String, CaseIterable, Identifiable {
     }
 }
 
+enum AutoMergeVisitPositionMode: String, CaseIterable, Identifiable {
+    case earlier
+    case later
+    case average
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .earlier: return "Earlier"
+        case .later: return "Later"
+        case .average: return "Average"
+        }
+    }
+}
+
 struct GPXExportSettings: Equatable, RawRepresentable {
     var waypoints: GPXExportFields
     var tracks: GPXExportFields
@@ -215,7 +231,11 @@ struct GPXExportFields: Codable, Equatable {
                 let defaultExport = ext.rawValue.hasSuffix("CategoryId") ? false : true
                 extensions[ext.rawValue] = GPXFieldState(export: defaultExport)
             }
-        } else if !isTrack {
+        } else if isTrack {
+            for ext in GPXExtensionKey.trackCases {
+                extensions[ext.rawValue] = GPXFieldState(export: true)
+            }
+        } else {
             for ext in GPXExtensionKey.trackpointCases {
                 extensions[ext.rawValue] = GPXFieldState(export: true)
             }
@@ -240,6 +260,12 @@ class SettingsManager {
     private let automaticallyMergeUnknownToKnownTypeTracksKey = "automaticallyMergeUnknownToKnownTypeTracks"
     private let automaticMergeUnknownTrackMaxPointsKey = "automaticMergeUnknownTrackMaxPoints"
     private let automaticMergeKnownTrackMinimumPointsKey = "automaticMergeKnownTrackMinimumPoints"
+    private let autoMergeContiguousTracksOnTypeChangeKey = "autoMergeContiguousTracksOnTypeChange"
+    private let recheckAutoMergeAfterUnknownAssignmentKey = "recheckAutoMergeAfterUnknownAssignment"
+    private let autoMergeConsecutiveSamePlaceVisitsKey = "autoMergeConsecutiveSamePlaceVisits"
+    private let autoMergeVisitPositionModeKey = "autoMergeVisitPositionMode"
+    private let ignoreActivityEngineForUserConfirmedTracksKey = "ignoreActivityEngineForUserConfirmedTracks"
+    private let preventActivityEngineChangingCurrentTrackKey = "preventActivityEngineChangingCurrentTrack"
     private let askToOrganizeGpxFilesKey = "askToOrganizeGpxFiles"
     private let gpxOverwriteExistingKey = "gpxOverwriteExisting"
     private let gpxConflictResolutionKey = "gpxConflictResolution"
@@ -291,6 +317,7 @@ class SettingsManager {
     private let logSizeLimitMBKey = "logSizeLimitMB"
     private let gpxExportSettingsKey = "gpxExportSettings"
     private let useLastStationaryAsFirstTrackPointKey = "useLastStationaryAsFirstTrackPoint"
+    private let useActivityToEstimateStationaryStartKey = "useActivityToEstimateStationaryStart"
     private let lastStationaryTimeThresholdKey = "lastStationaryTimeThreshold"
     private let lastStationaryDistanceThresholdKey = "lastStationaryDistanceThreshold"
     private let logAllReceivedPositionsKey = "logAllReceivedPositions"
@@ -323,6 +350,12 @@ class SettingsManager {
             automaticallyMergeUnknownToKnownTypeTracksKey: true,
             automaticMergeUnknownTrackMaxPointsKey: 2,
             automaticMergeKnownTrackMinimumPointsKey: 3,
+            autoMergeContiguousTracksOnTypeChangeKey: true,
+            recheckAutoMergeAfterUnknownAssignmentKey: true,
+            autoMergeConsecutiveSamePlaceVisitsKey: true,
+            autoMergeVisitPositionModeKey: AutoMergeVisitPositionMode.earlier.rawValue,
+            ignoreActivityEngineForUserConfirmedTracksKey: true,
+            preventActivityEngineChangingCurrentTrackKey: false,
             askToOrganizeGpxFilesKey: true,
             gpxOverwriteExistingKey: false,
             gpxConflictResolutionKey: "keepExisting",
@@ -368,6 +401,7 @@ class SettingsManager {
             logSizeLimitMBKey: 10,
             gpxExportSettingsKey: GPXExportSettings().rawValue,
             useLastStationaryAsFirstTrackPointKey: true,
+            useActivityToEstimateStationaryStartKey: true,
             lastStationaryTimeThresholdKey: 1,
             lastStationaryDistanceThresholdKey: 20,
             logAllReceivedPositionsKey: false,
@@ -555,6 +589,41 @@ class SettingsManager {
     var automaticMergeKnownTrackMinimumPoints: Int {
         get { max(1, min(defaults.integer(forKey: automaticMergeKnownTrackMinimumPointsKey), 10)) }
         set { defaults.set(max(1, min(newValue, 10)), forKey: automaticMergeKnownTrackMinimumPointsKey) }
+    }
+
+    var autoMergeContiguousTracksOnTypeChange: Bool {
+        get { defaults.bool(forKey: autoMergeContiguousTracksOnTypeChangeKey) }
+        set { defaults.set(newValue, forKey: autoMergeContiguousTracksOnTypeChangeKey) }
+    }
+
+    var recheckAutoMergeAfterUnknownAssignment: Bool {
+        get { defaults.bool(forKey: recheckAutoMergeAfterUnknownAssignmentKey) }
+        set { defaults.set(newValue, forKey: recheckAutoMergeAfterUnknownAssignmentKey) }
+    }
+
+    var autoMergeConsecutiveSamePlaceVisits: Bool {
+        get { defaults.bool(forKey: autoMergeConsecutiveSamePlaceVisitsKey) }
+        set { defaults.set(newValue, forKey: autoMergeConsecutiveSamePlaceVisitsKey) }
+    }
+
+    var autoMergeVisitPositionMode: AutoMergeVisitPositionMode {
+        get {
+            let raw = defaults.string(forKey: autoMergeVisitPositionModeKey) ?? AutoMergeVisitPositionMode.earlier.rawValue
+            return AutoMergeVisitPositionMode(rawValue: raw) ?? .earlier
+        }
+        set {
+            defaults.set(newValue.rawValue, forKey: autoMergeVisitPositionModeKey)
+        }
+    }
+
+    var ignoreActivityEngineForUserConfirmedTracks: Bool {
+        get { defaults.bool(forKey: ignoreActivityEngineForUserConfirmedTracksKey) }
+        set { defaults.set(newValue, forKey: ignoreActivityEngineForUserConfirmedTracksKey) }
+    }
+
+    var preventActivityEngineChangingCurrentTrack: Bool {
+        get { defaults.bool(forKey: preventActivityEngineChangingCurrentTrackKey) }
+        set { defaults.set(newValue, forKey: preventActivityEngineChangingCurrentTrackKey) }
     }
 
     var placeProviderOrder: [PlaceProvider] {
@@ -952,6 +1021,11 @@ class SettingsManager {
     var useLastStationaryAsFirstTrackPoint: Bool {
         get { return defaults.bool(forKey: useLastStationaryAsFirstTrackPointKey) }
         set { defaults.set(newValue, forKey: useLastStationaryAsFirstTrackPointKey) }
+    }
+
+    var useActivityToEstimateStationaryStart: Bool {
+        get { return defaults.bool(forKey: useActivityToEstimateStationaryStartKey) }
+        set { defaults.set(newValue, forKey: useActivityToEstimateStationaryStartKey) }
     }
 
     var lastStationaryTimeThreshold: Int {

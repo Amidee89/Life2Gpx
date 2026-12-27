@@ -385,7 +385,9 @@ struct MergeHelpers {
             segment.add(trackpoint: trackPoint)
         }
 
-        track.add(trackSegment: segment)
+        if !segment.points.isEmpty {
+            track.add(trackSegment: segment)
+        }
 
         // Use the track type of the track with the most points (preserving nil/unknown if unknown)
         let trackItems = items.filter { $0.type == .track }

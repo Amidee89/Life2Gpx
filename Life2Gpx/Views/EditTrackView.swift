@@ -36,6 +36,7 @@ struct EditTrackView: View {
     @State private var showLocalSaveError = false
     @State private var localSaveErrorMessage = ""
     @State private var isSaving = false
+    @State private var isUserConfirmed: Bool
     @FocusState private var focusedField: String?
     @State private var scrollTarget: String? = nil
     
@@ -74,6 +75,9 @@ struct EditTrackView: View {
         )
         
         _workingCopy = StateObject(wrappedValue: copy)
+        let initiallyConfirmed = (timelineObject.track.map { GPXUtils.isUserConfirmedTrack($0) } ?? false)
+            || (customSaveAction != nil && !(timelineObject.track.map { NotificationManager.isUnknownTrack($0) } ?? true))
+        _isUserConfirmed = State(initialValue: initiallyConfirmed)
     }
     
     var body: some View {
@@ -137,6 +141,21 @@ struct EditTrackView: View {
                             }
                             .onChange(of: workingCopy.trackType) { oldValue, newValue in
                                 print("[EditTrackView] Picker selection changed: workingCopy.trackType is now \(newValue ?? "nil") (was \(oldValue ?? "nil"))")
+                                let newIsKnown = AutomaticTrackMerger.normalizedKnownType(newValue) != nil
+                                isUserConfirmed = newIsKnown
+                            }
+
+                            if workingCopy.track != nil {
+                                Toggle(isOn: $isUserConfirmed) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("Lock Type from Activity Rules")
+                                        Text(isUserConfirmed
+                                             ? "Protected from automatic Activity Rules and Workout overwrites."
+                                             : "Automatically enabled when you change the track type.")
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                    }
+                                }
                             }
                             
                             if workingCopy.track != nil {
@@ -605,18 +624,34 @@ struct EditTrackView: View {
             return
         }
 
+        let oldNormalizedType = AutomaticTrackMerger.normalizedKnownType(originalTrack.type)
         if workingCopy.trackType == "unknown" {
             updatedTrack.type = nil
         } else {
             updatedTrack.type = workingCopy.trackType
         }
+        let newNormalizedType = AutomaticTrackMerger.normalizedKnownType(updatedTrack.type)
+        let typeChanged = oldNormalizedType != newNormalizedType
+        let wasUnknown = oldNormalizedType == nil
+        let nowKnown = newNormalizedType != nil
+
+        GPXUtils.setUserConfirmed(isUserConfirmed, for: updatedTrack)
 
         if let customSave = customSaveAction {
             customSave(updatedTrack)
             dismiss()
         } else {
+            let settings = SettingsManager.shared
+            let shouldAutoMergeContiguous = typeChanged && nowKnown && settings.autoMergeContiguousTracksOnTypeChange
+            let shouldRecheckUnknownMerge = wasUnknown && nowKnown && settings.recheckAutoMergeAfterUnknownAssignment
             isSaving = true
-            GPXManager.shared.updateTrack(originalTrack: originalTrack, updatedTrack: updatedTrack, forDate: fileDate) { success, errorMsg in
+            GPXManager.shared.updateTrack(
+                originalTrack: originalTrack,
+                updatedTrack: updatedTrack,
+                forDate: fileDate,
+                autoMergeContiguousSameType: shouldAutoMergeContiguous,
+                recheckAdjacentUnknownMerge: shouldRecheckUnknownMerge
+            ) { success, errorMsg in
                 self.isSaving = false
                 if success {
                     self.onSaveChanges()

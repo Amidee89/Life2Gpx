@@ -63,6 +63,82 @@ class GPXUtils {
             waypoint.extensions = newExtensions
         }
     }
+
+    static func updateExtension(for track: GPXTrack, with newValues: [String: String]) {
+        var combinedData = [String: String]()
+        if let existing = track.extensions {
+            for child in existing.children {
+                let k = child.name
+                if let v = child.text, !k.isEmpty {
+                    combinedData[k] = v
+                }
+            }
+        }
+        for (k, v) in newValues {
+            if v.isEmpty {
+                combinedData.removeValue(forKey: k)
+            } else {
+                combinedData[k] = v
+            }
+        }
+
+        if !combinedData.isEmpty {
+            let newExtensions = GPXExtensions()
+            newExtensions.append(at: nil, contents: combinedData)
+            track.extensions = newExtensions
+        } else {
+            track.extensions = nil
+        }
+    }
+
+    static func isUserConfirmedTrack(_ track: GPXTrack) -> Bool {
+        guard let value = track.extensions?[GPXExtensionKey.userConfirmed.rawValue].text else {
+            return false
+        }
+        return value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "true"
+    }
+
+    static func setUserConfirmed(_ confirmed: Bool, for track: GPXTrack) {
+        updateExtension(
+            for: track,
+            with: [GPXExtensionKey.userConfirmed.rawValue: confirmed ? "True" : ""]
+        )
+    }
+
+    static func trackPointCount(_ track: GPXTrack) -> Int {
+        track.segments.reduce(0) { $0 + $1.points.count }
+    }
+
+    static func isZeroPointTrack(_ track: GPXTrack) -> Bool {
+        trackPointCount(track) == 0
+    }
+
+    static func trackTimeRange(_ track: GPXTrack) -> (start: Date, end: Date)? {
+        var earliest: Date?
+        var latest: Date?
+        for segment in track.segments {
+            for point in segment.points {
+                guard let t = point.time else { continue }
+                if earliest == nil || t < earliest! { earliest = t }
+                if latest == nil || t > latest! { latest = t }
+            }
+        }
+        guard let start = earliest, let end = latest else { return nil }
+        return (start, end)
+    }
+
+    /// Removes empty segments from each track and drops tracks with 0 remaining points.
+    static func pruneEmptySegmentsAndTracks(_ tracks: [GPXTrack]) -> [GPXTrack] {
+        var cleaned: [GPXTrack] = []
+        cleaned.reserveCapacity(tracks.count)
+        for track in tracks {
+            track.segments.removeAll { $0.points.isEmpty }
+            if !track.segments.isEmpty {
+                cleaned.append(track)
+            }
+        }
+        return cleaned
+    }
     
     static func deepCopyPoint(_ point: GPXWaypoint) -> GPXWaypoint {
         LogManager.shared.logData(context: "GPXUtils", content: "deepCopyPoint called for point at time \(point.time?.description ?? "N/A").", verbosity: 5)
@@ -602,8 +678,11 @@ class GPXUtils {
             return copy
         }
         
-        let filteredTracks = tracks.map { trk -> GPXTrack in
+        let filteredTracks = tracks.compactMap { trk -> GPXTrack? in
             let copy = deepCopyTrack(trk)
+            copy.segments.removeAll { $0.points.isEmpty }
+            guard !copy.segments.isEmpty else { return nil }
+
             if !settings.tracks.name.export { copy.name = nil }
             if !settings.tracks.comment.export { copy.comment = nil }
             if !settings.tracks.desc.export { copy.desc = nil }
@@ -709,11 +788,13 @@ class GPXUtils {
         track1.desc = track.desc
         track1.type = track.type
         track1.source = track.source
+        track1.extensions = copyExtensions(track.extensions)
         
         track2.name = track.name
         track2.desc = track.desc
         track2.type = track.type
         track2.source = track.source
+        track2.extensions = copyExtensions(track.extensions)
         
         for segment in track.segments {
             let seg1 = GPXTrackSegment()
