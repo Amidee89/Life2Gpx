@@ -2682,6 +2682,447 @@ final class Life2GpxTests: XCTestCase {
         }
     }
 
+    // MARK: - Places Duplicates, Collisions, Merge & Create Place from Visit
+
+    func testPlaceConflictDetectorExactGeometryCollisions() {
+        // 1. Circle vs Circle: ~30m apart
+        let c1 = Place(placeId: "C1", name: "Coffee Shop", center: Center(latitude: 45.46420, longitude: 9.19000), radius: 20)
+        let c2 = Place(placeId: "C2", name: "Bookstore", center: Center(latitude: 45.46447, longitude: 9.19000), radius: 20) // ~30m north
+        let cFar = Place(placeId: "C3", name: "Cinema", center: Center(latitude: 45.46520, longitude: 9.19000), radius: 20) // ~111m north
+
+        XCTAssertEqual(PlaceConflictDetector.detectAreaCollision(c1, c2), .circleOverlap)
+        XCTAssertNil(PlaceConflictDetector.detectAreaCollision(c1, cFar))
+
+        // 2. Polygon vs Polygon: intersecting, contained, and disjoint squares
+        let polyA = [
+            Center(latitude: 45.5000, longitude: 9.2000),
+            Center(latitude: 45.5000, longitude: 9.2020),
+            Center(latitude: 45.5020, longitude: 9.2020),
+            Center(latitude: 45.5020, longitude: 9.2000)
+        ]
+        let polyOverlap = [
+            Center(latitude: 45.5010, longitude: 9.2010),
+            Center(latitude: 45.5010, longitude: 9.2030),
+            Center(latitude: 45.5030, longitude: 9.2030),
+            Center(latitude: 45.5030, longitude: 9.2010)
+        ]
+        let polyInside = [
+            Center(latitude: 45.5005, longitude: 9.2005),
+            Center(latitude: 45.5005, longitude: 9.2015),
+            Center(latitude: 45.5015, longitude: 9.2015),
+            Center(latitude: 45.5015, longitude: 9.2005)
+        ]
+        let polyDisjoint = [
+            Center(latitude: 45.5050, longitude: 9.2050),
+            Center(latitude: 45.5050, longitude: 9.2070),
+            Center(latitude: 45.5070, longitude: 9.2070),
+            Center(latitude: 45.5070, longitude: 9.2050)
+        ]
+
+        let pA = Place(placeId: "PA", name: "Park West", center: Center(latitude: 45.5010, longitude: 9.2010), radius: 50, perimeterPolygonPoints: polyA)
+        let pOver = Place(placeId: "PO", name: "Park East", center: Center(latitude: 45.5020, longitude: 9.2020), radius: 50, perimeterPolygonPoints: polyOverlap)
+        let pIn = Place(placeId: "PI", name: "Pavilion", center: Center(latitude: 45.5010, longitude: 9.2010), radius: 20, perimeterPolygonPoints: polyInside)
+        let pOut = Place(placeId: "PD", name: "Other Park", center: Center(latitude: 45.5060, longitude: 9.2060), radius: 50, perimeterPolygonPoints: polyDisjoint)
+
+        XCTAssertEqual(PlaceConflictDetector.detectAreaCollision(pA, pOver), .polygonOverlap)
+        XCTAssertEqual(PlaceConflictDetector.detectAreaCollision(pA, pIn), .polygonOverlap)
+        XCTAssertNil(PlaceConflictDetector.detectAreaCollision(pA, pOut))
+
+        // 3. Polygon vs Circle: center inside, edge touch, disjoint
+        let circleInside = Place(placeId: "CI", name: "Kiosk", center: Center(latitude: 45.5010, longitude: 9.2010), radius: 10)
+        let circleEdge = Place(placeId: "CE", name: "Gate", center: Center(latitude: 45.5022, longitude: 9.2010), radius: 35) // ~22m north of top edge
+        let circleFar = Place(placeId: "CF", name: "Station", center: Center(latitude: 45.5035, longitude: 9.2010), radius: 30) // ~167m north of top edge
+
+        XCTAssertEqual(PlaceConflictDetector.detectAreaCollision(pA, circleInside), .polygonCircleOverlap)
+        XCTAssertEqual(PlaceConflictDetector.detectAreaCollision(circleEdge, pA), .polygonCircleOverlap)
+        XCTAssertNil(PlaceConflictDetector.detectAreaCollision(pA, circleFar))
+
+        // 4. Inactive overlap is skipped unless includeInactiveOverlaps == true
+        let inactive = Place(placeId: "INACT", name: "Old Shop", center: Center(latitude: 45.46420, longitude: 9.19000), radius: 20, isActive: false)
+        let defaultConflicts = PlaceConflictDetector.detectConflicts(in: [c1, inactive], includeInactiveOverlaps: false)
+        XCTAssertTrue(defaultConflicts.isEmpty)
+        let withInactive = PlaceConflictDetector.detectConflicts(in: [c1, inactive], includeInactiveOverlaps: true)
+        XCTAssertEqual(withInactive.count, 1)
+        XCTAssertTrue(withInactive[0].isOverlap)
+    }
+
+    func testPlaceConflictDetectorDuplicatesSharedProvidersAndIgnoredPairs() {
+        // 1. Duplicate placeId & previousIds cross-reference (even far apart)
+        let idA = Place(placeId: "SAME-ID", name: "Milan Office", center: Center(latitude: 45.4642, longitude: 9.1900), radius: 30)
+        let idB = Place(placeId: "SAME-ID", name: "Rome Office", center: Center(latitude: 41.9028, longitude: 12.4964), radius: 30)
+        let prevRef = Place(placeId: "NEW-ID", name: "Merged Place", center: Center(latitude: 60.1699, longitude: 24.9384), radius: 30, previousIds: ["OTHER-ID"])
+        let oldOwner = Place(placeId: "OTHER-ID", name: "Legacy Place", center: Center(latitude: 60.1750, longitude: 24.9400), radius: 30)
+
+        let idConflicts = PlaceConflictDetector.detectConflicts(in: [idA, idB, prevRef, oldOwner])
+        XCTAssertEqual(idConflicts.count, 2)
+        XCTAssertTrue(idConflicts.allSatisfy { $0.reasons.contains(.duplicatePlaceId) })
+        // Unique SwiftUI IDs even when both entries share the exact same placeId!
+        XCTAssertEqual(Set(idConflicts.map(\.id)).count, idConflicts.count)
+
+        // 2. Shared provider + same diacritic-folded name + circle overlap -> deduplicated into ONE conflict with all 3 reasons
+        let cafe1 = Place(
+            placeId: "CAFE-1",
+            name: "Café Milano",
+            center: Center(latitude: 45.46420, longitude: 9.19000),
+            radius: 25,
+            foursquareVenueId: "fsq-999"
+        )
+        let cafe2 = Place(
+            placeId: "CAFE-2",
+            name: "Cafe Milano",
+            center: Center(latitude: 45.46430, longitude: 9.19000), // ~11m apart
+            radius: 25,
+            foursquareVenueId: "fsq-999"
+        )
+        let multi = PlaceConflictDetector.detectConflicts(in: [cafe1, cafe2])
+        XCTAssertEqual(multi.count, 1)
+        XCTAssertTrue(multi[0].reasons.contains(.sharedProviderId(provider: "Foursquare", id: "fsq-999")))
+        XCTAssertTrue(multi[0].reasons.contains { if case .duplicateNameNearby = $0 { return true }; return false })
+        XCTAssertTrue(multi[0].reasons.contains { if case .areaCollision(_, .circleOverlap) = $0 { return true }; return false })
+        XCTAssertTrue(multi[0].isDuplicate)
+        XCTAssertTrue(multi[0].isOverlap)
+
+        // 3. Similar word-boundary name nearby ("Spontini" vs "Pizzeria Spontini")
+        let s1 = Place(placeId: "S1", name: "Spontini", center: Center(latitude: 45.4700, longitude: 9.2000), radius: 10)
+        let s2 = Place(placeId: "S2", name: "Pizzeria Spontini", center: Center(latitude: 45.47015, longitude: 9.2000), radius: 10) // ~17m apart (outside r1+r2=20? inside 20m actually, test 25m!)
+        let s3 = Place(placeId: "S3", name: "Pizzeria Spontini", center: Center(latitude: 45.47022, longitude: 9.2000), radius: 8) // ~24m apart (> 10+8=18m, <= 30m similar threshold!)
+        let simConflicts = PlaceConflictDetector.detectConflicts(in: [s1, s3])
+        XCTAssertEqual(simConflicts.count, 1)
+        XCTAssertTrue(simConflicts[0].reasons.contains { if case .similarNameNearby = $0 { return true }; return false })
+        XCTAssertFalse(simConflicts[0].isOverlap)
+        _ = s2
+
+        // 4. Ignored pair key marks conflict as ignored
+        let key = PlaceConflict.canonicalPairKey("CAFE-1", "CAFE-2")
+        let withIgnored = PlaceConflictDetector.detectConflicts(in: [cafe1, cafe2], ignoredPairKeys: [key])
+        XCTAssertEqual(withIgnored.count, 1)
+        XCTAssertTrue(withIgnored[0].isIgnored)
+    }
+
+    func testPlaceMergePreservesPreviousIdsMetadataAndGeometryStrategies() {
+        let older = Date(timeIntervalSince1970: 1_700_000_000)
+        let newer = Date(timeIntervalSince1970: 1_710_000_000)
+
+        let primary = Place(
+            placeId: "PRIMARY-1",
+            name: "Parco Civico Ciani",
+            center: Center(latitude: 46.00370, longitude: 8.95700),
+            radius: 30,
+            streetAddress: nil,
+            secondsFromGMT: nil,
+            foursquareVenueId: "fsq-1",
+            previousIds: ["OLD-P1"],
+            lastVisited: older,
+            isFavorite: nil,
+            customIcon: nil,
+            elevation: nil
+        )
+        let secondary = Place(
+            placeId: "SECONDARY-2",
+            name: "Parco Civico",
+            center: Center(latitude: 46.00415, longitude: 8.95700), // ~50m north
+            radius: 25,
+            streetAddress: "Viale Carlo Cattaneo, Lugano",
+            secondsFromGMT: 3600,
+            foursquareVenueId: "fsq-other",
+            googlePlacesId: "g-123",
+            googlePlacesCategoryId: "park",
+            applePlaceId: "apple-456",
+            appleCategoryId: "MKPOICategoryPark",
+            previousIds: ["OLD-P1", "OLD-S2", "-1"],
+            lastVisited: newer,
+            isFavorite: true,
+            customIcon: "tree.fill",
+            elevation: 274.5
+        )
+
+        let mergedKeep = PlaceConflictDetector.mergedPlace(primary: primary, secondary: secondary, geometryStrategy: .keepPrimary)
+        XCTAssertEqual(mergedKeep.placeId, "PRIMARY-1")
+        XCTAssertEqual(mergedKeep.name, "Parco Civico Ciani")
+        XCTAssertEqual(mergedKeep.radius, 30)
+        XCTAssertEqual(mergedKeep.streetAddress, "Viale Carlo Cattaneo, Lugano")
+        XCTAssertEqual(mergedKeep.secondsFromGMT, 3600)
+        XCTAssertEqual(mergedKeep.foursquareVenueId, "fsq-1", "Primary provider ID must not be overwritten")
+        XCTAssertEqual(mergedKeep.googlePlacesId, "g-123")
+        XCTAssertEqual(mergedKeep.googlePlacesCategoryId, "park")
+        XCTAssertEqual(mergedKeep.applePlaceId, "apple-456")
+        XCTAssertEqual(mergedKeep.appleCategoryId, "MKPOICategoryPark")
+        XCTAssertEqual(mergedKeep.previousIds?.compactMap { $0 }, ["OLD-P1", "SECONDARY-2", "OLD-S2"])
+        XCTAssertEqual(mergedKeep.lastVisited, newer)
+        XCTAssertEqual(mergedKeep.isFavorite, true)
+        XCTAssertEqual(mergedKeep.customIcon, "tree.fill")
+        XCTAssertEqual(mergedKeep.elevation, 274.5)
+
+        let mergedExpand = PlaceConflictDetector.mergedPlace(primary: primary, secondary: secondary, geometryStrategy: .expandToCoverBoth)
+        // ~50m center distance + 25m secondary radius ~= 75m
+        XCTAssertGreaterThanOrEqual(mergedExpand.radius, 74)
+        XCTAssertLessThanOrEqual(mergedExpand.radius, 78)
+    }
+
+    func testPlaceDraftBuilderFromVisitPreservesAllMetadataAndHandlesPlaceIds() {
+        let coord = CLLocationCoordinate2D(latitude: 61.450911, longitude: 23.850891)
+        let richExtensions: [String: String] = [
+            GPXExtensionKey.placeId.rawValue: "-1",
+            GPXExtensionKey.address.rawValue: "Pietilänkatu 2, Tampere",
+            GPXExtensionKey.timezoneOffset.rawValue: "7200",
+            GPXExtensionKey.facebookPlaceId.rawValue: "fb-1",
+            GPXExtensionKey.mapboxPlaceId.rawValue: "mb-1",
+            GPXExtensionKey.mapboxCategoryId.rawValue: "mb-cat",
+            GPXExtensionKey.foursquareVenueId.rawValue: "fsq-1",
+            GPXExtensionKey.foursquareCategoryId.rawValue: "fsq-cat",
+            GPXExtensionKey.googlePlacesId.rawValue: "gg-1",
+            GPXExtensionKey.googlePlacesCategoryId.rawValue: "gg-cat",
+            GPXExtensionKey.yelpId.rawValue: "ylp-1",
+            GPXExtensionKey.yelpCategoryId.rawValue: "ylp-cat",
+            GPXExtensionKey.applePlaceId.rawValue: "apl-1",
+            GPXExtensionKey.appleCategoryId.rawValue: "apl-cat",
+            GPXExtensionKey.osmNodeId.rawValue: "way/40403101",
+            GPXExtensionKey.osmCategoryId.rawValue: "shop=mall",
+            GPXExtensionKey.herePlaceId.rawValue: "hr-1",
+            GPXExtensionKey.hereCategoryId.rawValue: "hr-cat",
+            GPXExtensionKey.gaodePlaceId.rawValue: "gd-1",
+            GPXExtensionKey.gaodeCategoryId.rawValue: "gd-cat"
+        ]
+
+        // 1. One-time visit ("-1") -> fresh UUID, all fields & 8 provider/category IDs preserved
+        let fromOneTime = PlaceDraftBuilder.makePlaceFromVisit(
+            name: "Kauppakeskus DUO",
+            coordinate: coord,
+            elevation: 142.3,
+            symbol: "bag.fill",
+            extensions: richExtensions,
+            defaultRadius: 50,
+            existingPlaceIds: ["EXISTING-1"]
+        )
+        XCTAssertNotEqual(fromOneTime.placeId, "-1")
+        XCTAssertFalse(fromOneTime.placeId.isEmpty)
+        XCTAssertEqual(fromOneTime.name, "Kauppakeskus DUO")
+        XCTAssertEqual(fromOneTime.streetAddress, "Pietilänkatu 2, Tampere")
+        XCTAssertEqual(fromOneTime.secondsFromGMT, 7200)
+        XCTAssertEqual(fromOneTime.elevation, 142.3)
+        XCTAssertEqual(fromOneTime.customIcon, "bag.fill")
+        XCTAssertEqual(fromOneTime.facebookPlaceId, "fb-1")
+        XCTAssertEqual(fromOneTime.mapboxPlaceId, "mb-1")
+        XCTAssertEqual(fromOneTime.mapboxCategoryId, "mb-cat")
+        XCTAssertEqual(fromOneTime.foursquareVenueId, "fsq-1")
+        XCTAssertEqual(fromOneTime.foursquareCategoryId, "fsq-cat")
+        XCTAssertEqual(fromOneTime.googlePlacesId, "gg-1")
+        XCTAssertEqual(fromOneTime.googlePlacesCategoryId, "gg-cat")
+        XCTAssertEqual(fromOneTime.yelpId, "ylp-1")
+        XCTAssertEqual(fromOneTime.yelpCategoryId, "ylp-cat")
+        XCTAssertEqual(fromOneTime.applePlaceId, "apl-1")
+        XCTAssertEqual(fromOneTime.appleCategoryId, "apl-cat")
+        XCTAssertEqual(fromOneTime.osmNodeId, "way/40403101")
+        XCTAssertEqual(fromOneTime.osmCategoryId, "shop=mall")
+        XCTAssertEqual(fromOneTime.herePlaceId, "hr-1")
+        XCTAssertEqual(fromOneTime.hereCategoryId, "hr-cat")
+        XCTAssertEqual(fromOneTime.gaodePlaceId, "gd-1")
+        XCTAssertEqual(fromOneTime.gaodeCategoryId, "gd-cat")
+
+        // 2. Missing PlaceId in GPX -> preserved verbatim so other historical visits reconnect
+        var missingExt = richExtensions
+        missingExt[GPXExtensionKey.placeId.rawValue] = "MISSING-ARC-UUID"
+        let fromMissing = PlaceDraftBuilder.makePlaceFromVisit(
+            name: "Legacy Place",
+            coordinate: coord,
+            elevation: nil,
+            symbol: nil,
+            extensions: missingExt,
+            defaultRadius: 50,
+            existingPlaceIds: ["EXISTING-1"]
+        )
+        XCTAssertEqual(fromMissing.placeId, "MISSING-ARC-UUID")
+
+        // 3. Unknown visit -> blank editable name
+        let fromUnknown = PlaceDraftBuilder.makePlaceFromVisit(
+            name: "Unknown Place",
+            coordinate: coord,
+            elevation: nil,
+            symbol: nil,
+            extensions: [GPXExtensionKey.address.rawValue: "Via Roma 1"],
+            defaultRadius: 40,
+            existingPlaceIds: []
+        )
+        XCTAssertEqual(fromUnknown.name, "")
+        XCTAssertEqual(fromUnknown.streetAddress, "Via Roma 1")
+        XCTAssertEqual(fromUnknown.radius, 40)
+    }
+
+    func testPlaceConflictDetectorRealPlacesJsonPerformanceAndAccuracy() throws {
+        let placesURL = URL(fileURLWithPath: "/Users/marco/Documents/GitHub/Life2Gpx/Docs/places 4.json")
+        guard FileManager.default.fileExists(atPath: placesURL.path) else { return }
+
+        let data = try Data(contentsOf: placesURL)
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let places = try decoder.decode([Place].self, from: data)
+        XCTAssertGreaterThan(places.count, 1000)
+
+        let start = Date()
+        let conflicts = PlaceConflictDetector.detectConflicts(in: places)
+        let elapsed = Date().timeIntervalSince(start)
+
+        let dupCount = conflicts.filter(\.isDuplicate).count
+        let overlapCount = conflicts.filter(\.isOverlap).count
+        print("[PlaceConflictRealAudit] Scanned \(places.count) places in \(String(format: "%.3f", elapsed))s -> total=\(conflicts.count) (duplicates=\(dupCount), overlaps=\(overlapCount))")
+
+        XCTAssertLessThan(elapsed, 1.5, "Sweep-line conflict scan on 1,000+ places should finish rapidly")
+        XCTAssertEqual(Set(conflicts.map(\.id)).count, conflicts.count, "Every conflict must have a unique SwiftUI ID")
+        XCTAssertGreaterThan(dupCount, 15, "Should detect shared-provider & nearby same-name duplicates in places 4.json")
+        XCTAssertGreaterThan(overlapCount, 100, "Should detect overlapping radii in places 4.json")
+    }
+
+    // MARK: - Keyless OSM Polygon Outline Service
+
+    func testOSMPolygonStitchingParsingFilteringAndTapCycling() throws {
+        // 1. Multipolygon outer ring stitching with out-of-order + reversed way segments
+        let seg1 = [
+            CLLocationCoordinate2D(latitude: 45.4700, longitude: 9.1750),
+            CLLocationCoordinate2D(latitude: 45.4700, longitude: 9.1800)
+        ]
+        // Intentionally reversed second segment
+        let seg2Reversed = [
+            CLLocationCoordinate2D(latitude: 45.4740, longitude: 9.1800),
+            CLLocationCoordinate2D(latitude: 45.4700, longitude: 9.1800)
+        ]
+        let seg3 = [
+            CLLocationCoordinate2D(latitude: 45.4740, longitude: 9.1800),
+            CLLocationCoordinate2D(latitude: 45.4740, longitude: 9.1750),
+            CLLocationCoordinate2D(latitude: 45.4700, longitude: 9.1750)
+        ]
+        let stitched = OSMPolygonService.stitchOuterRings([seg1, seg3, seg2Reversed])
+        XCTAssertEqual(stitched.count, 1)
+        XCTAssertEqual(stitched[0].count, 4, "Closed square ring should strip redundant closing vertex")
+
+        // 2. Full Overpass JSON parsing:
+        //    - closed building inside a larger multipolygon park
+        //    - open polyline (natural=tree_row) -> must be ignored!
+        //    - tiny degenerate <15m² shape -> must be ignored!
+        let sampleJSON = """
+        {
+          "elements": [
+            {
+              "type": "way",
+              "id": 1001,
+              "tags": {"natural": "tree_row"},
+              "geometry": [
+                {"lat": 45.4710, "lon": 9.1760},
+                {"lat": 45.4720, "lon": 9.1760}
+              ]
+            },
+            {
+              "type": "way",
+              "id": 1002,
+              "tags": {"building": "office", "name": "Pavilion Cafe"},
+              "geometry": [
+                {"lat": 45.4715, "lon": 9.1770},
+                {"lat": 45.4715, "lon": 9.1776},
+                {"lat": 45.4720, "lon": 9.1776},
+                {"lat": 45.4720, "lon": 9.1770},
+                {"lat": 45.4715, "lon": 9.1770}
+              ]
+            },
+            {
+              "type": "relation",
+              "id": 2001,
+              "tags": {"type": "multipolygon", "leisure": "park", "name": "Parco Sempione"},
+              "members": [
+                {
+                  "type": "way", "role": "outer",
+                  "geometry": [
+                    {"lat": 45.4700, "lon": 9.1750},
+                    {"lat": 45.4700, "lon": 9.1800}
+                  ]
+                },
+                {
+                  "type": "way", "role": "outer",
+                  "geometry": [
+                    {"lat": 45.4740, "lon": 9.1800},
+                    {"lat": 45.4700, "lon": 9.1800}
+                  ]
+                },
+                {
+                  "type": "way", "role": "outer",
+                  "geometry": [
+                    {"lat": 45.4740, "lon": 9.1800},
+                    {"lat": 45.4740, "lon": 9.1750},
+                    {"lat": 45.4700, "lon": 9.1750}
+                  ]
+                },
+                {
+                  "type": "way", "role": "inner",
+                  "geometry": [
+                    {"lat": 45.4725, "lon": 9.1780},
+                    {"lat": 45.4725, "lon": 9.1785},
+                    {"lat": 45.4730, "lon": 9.1785},
+                    {"lat": 45.4730, "lon": 9.1780},
+                    {"lat": 45.4725, "lon": 9.1780}
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "way",
+              "id": 1003,
+              "tags": {"building": "yes"},
+              "geometry": [
+                {"lat": 45.471000, "lon": 9.176000},
+                {"lat": 45.471000, "lon": 9.176005},
+                {"lat": 45.471005, "lon": 9.176005},
+                {"lat": 45.471005, "lon": 9.176000},
+                {"lat": 45.471000, "lon": 9.176000}
+              ]
+            }
+          ]
+        }
+        """
+        let queryCenter = CLLocationCoordinate2D(latitude: 45.47175, longitude: 9.1773) // inside BOTH building & park
+        let candidates = try OSMPolygonService.parseOverpassResponse(
+            data: Data(sampleJSON.utf8),
+            queryCenter: queryCenter
+        )
+
+        XCTAssertEqual(candidates.count, 2, "Open tree_row and tiny <15m² box should be filtered out")
+        // Smallest enclosing polygon (building) should rank before enclosing larger park
+        XCTAssertEqual(candidates[0].id, "way/1002")
+        XCTAssertEqual(candidates[0].displayTitle, "Pavilion Cafe")
+        XCTAssertTrue(candidates[0].containsQueryCenter)
+        XCTAssertEqual(candidates[1].id, "relation/2001")
+        XCTAssertEqual(candidates[1].displayTitle, "Parco Sempione")
+        XCTAssertEqual(candidates[1].coordinates.count, 4, "Inner hole must be ignored and outer ring stitched cleanly")
+
+        // 3. Tap selection prefers smallest containing polygon, then cycles to enclosing park on second tap!
+        let firstTap = OSMPolygonService.selectCandidate(
+            at: queryCenter,
+            candidates: candidates,
+            currentlySelectedId: nil
+        )
+        XCTAssertEqual(firstTap?.id, "way/1002")
+
+        let secondTap = OSMPolygonService.selectCandidate(
+            at: queryCenter,
+            candidates: candidates,
+            currentlySelectedId: firstTap?.id
+        )
+        XCTAssertEqual(secondTap?.id, "relation/2001")
+
+        let thirdTap = OSMPolygonService.selectCandidate(
+            at: queryCenter,
+            candidates: candidates,
+            currentlySelectedId: secondTap?.id
+        )
+        XCTAssertEqual(thirdTap?.id, "way/1002")
+
+        // 4. Query builder clamps giant zoomed-out spans and includes is_in
+        let query = OSMPolygonService.buildOverpassQuery(
+            centerWGS84: queryCenter,
+            latSpanDegrees: 20.0,
+            lonSpanDegrees: 20.0
+        )
+        XCTAssertTrue(query.contains("is_in(45.471750,9.177300)"))
+        XCTAssertTrue(query.contains("out geom qt 60;"))
+    }
+
     private func makeTrack(type: String?, pointCount: Int, startingAt start: Date) -> GPXTrack {
         let track = GPXTrack()
         track.type = type

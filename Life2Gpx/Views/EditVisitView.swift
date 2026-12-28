@@ -14,6 +14,7 @@ struct EditVisitView: View {
     @State private var nearbyPlaces: [Place] = []
     @State private var searchText: String = ""
     @State private var showingNewPlaceSheet = false
+    @State private var draftPlaceFromVisit: Place?
     @State private var showingEditPlaceSheet = false
     @State private var region: MKCoordinateRegion = MKCoordinateRegion()
     @State private var mapCameraPosition: MapCameraPosition = .automatic
@@ -421,6 +422,20 @@ struct EditVisitView: View {
                         }
                     )
                 }
+            }
+            .sheet(item: $draftPlaceFromVisit) { draftPlace in
+                EditPlaceView(
+                    place: draftPlace,
+                    isNewPlace: true,
+                    isFromEditVisit: true,
+                    onSave: { newPlace in
+                        self.selectedPlace = newPlace
+                        if let coordinate = self.currentCoordinate {
+                            self.nearbyPlaces = PlaceManager.shared.findClosePlaces(to: coordinate)
+                        }
+                        self.draftPlaceFromVisit = nil
+                    }
+                )
             }
             .sheet(isPresented: $showingEditPlaceSheet) {
                 if let place = selectedPlace {
@@ -917,8 +932,84 @@ struct EditVisitView: View {
 
             if let place = selectedPlace {
                 selectedPlaceRow(place: place)
+            } else if currentCoordinate != nil {
+                createPlaceFromVisitRow
             }
         }
+    }
+
+    private var unlinkedVisitPlaceId: String? {
+        guard selectedPlace == nil else { return nil }
+        guard let pid = editedExtensions[GPXExtensionKey.placeId.rawValue]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !pid.isEmpty,
+              pid != "-1" else {
+            return nil
+        }
+        return pid
+    }
+
+    private var createPlaceFromVisitRow: some View {
+        let rawName = (workingWaypoint?.name ?? timelineObject.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasDisplayName = !rawName.isEmpty &&
+            rawName.caseInsensitiveCompare("Unknown Place") != .orderedSame &&
+            rawName.caseInsensitiveCompare("Unknown") != .orderedSame
+        let address = editedExtensions[GPXExtensionKey.address.rawValue]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 10) {
+                PlaceIconView(icon: workingWaypoint?.symbol, font: .title2, fallbackColor: .orange)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(hasDisplayName ? rawName : "Not in Places")
+                        .font(.headline)
+                    if !address.isEmpty {
+                        Text(address)
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                    }
+                    Text(unlinkedVisitPlaceId != nil
+                         ? "This visit's Place ID is not in your Places library."
+                         : "This visit is not linked to a saved Place.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+
+                Spacer(minLength: 4)
+            }
+
+            Button(action: {
+                draftPlaceFromVisit = buildDraftPlaceFromCurrentVisit()
+            }) {
+                Label("Create Place from Visit", systemImage: "plus.circle.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func buildDraftPlaceFromCurrentVisit() -> Place? {
+        guard let fallbackCoord = currentCoordinate else { return nil }
+        let lat = latitudeString.parsedDecimalDouble() ?? fallbackCoord.latitude
+        let lon = longitudeString.parsedDecimalDouble() ?? fallbackCoord.longitude
+        let coord = CLLocationCoordinate2D(latitude: lat, longitude: lon)
+        let elevation = elevationString.trim().parsedDecimalDouble()
+            ?? workingWaypoint?.elevation
+            ?? timelineObject.points.first?.elevation
+        let existingIds = Set(PlaceManager.shared.getAllPlaces().map(\.placeId))
+
+        return PlaceDraftBuilder.makePlaceFromVisit(
+            name: workingWaypoint?.name ?? selectedPlace?.name ?? timelineObject.name,
+            coordinate: coord,
+            elevation: elevation,
+            symbol: workingWaypoint?.symbol ?? selectedPlace?.customIcon,
+            extensions: editedExtensions,
+            defaultRadius: Double(SettingsManager.shared.defaultNewPlaceRadius),
+            existingPlaceIds: existingIds
+        )
     }
     
     @ViewBuilder
@@ -961,7 +1052,7 @@ struct EditVisitView: View {
                         workingWaypoint?.name = newValue.isEmpty ? nil : newValue
                     }
                 )
-                let nameDiffers = selectedPlace != nil && (point.name ?? "") != selectedPlace!.name
+                let nameDiffers = selectedPlace != nil && selectedPlace?.placeId != "-1" && (point.name ?? "") != selectedPlace!.name
                 LabeledContent("Name:") {
                     HStack {
                         if nameDiffers, let place = selectedPlace {
@@ -1025,7 +1116,7 @@ struct EditVisitView: View {
                         workingWaypoint?.symbol = newValue.isEmpty ? nil : newValue
                     }
                 )
-                let symbolDiffers = selectedPlace != nil && (point.symbol ?? "") != (selectedPlace!.customIcon ?? "")
+                let symbolDiffers = selectedPlace != nil && selectedPlace?.placeId != "-1" && (point.symbol ?? "") != (selectedPlace!.customIcon ?? "")
                 LabeledContent("Symbol:") {
                     HStack {
                         if symbolDiffers, let place = selectedPlace {
@@ -1171,7 +1262,7 @@ struct EditVisitView: View {
         ForEach(GPXExtensionKey.waypointCases, id: \.self) { (key: GPXExtensionKey) in
             let hasValue = editedExtensions.keys.contains(key.rawValue)
             let isVisible = SettingsManager.shared.gpxExportSettings.waypoints.extensions[key.rawValue]?.visible == true
-            let extensionDiffers = selectedPlace != nil && isPlaceExtensionDiffers(key: key.rawValue, place: selectedPlace!)
+            let extensionDiffers = selectedPlace != nil && selectedPlace?.placeId != "-1" && isPlaceExtensionDiffers(key: key.rawValue, place: selectedPlace!)
 
             if isVisible || showingAllExtensions {
                 let binding = Binding<String>(
@@ -1287,19 +1378,31 @@ struct EditVisitView: View {
     }
 
     private func selectedPlaceRow(place: Place) -> some View {
-        VStack(spacing: 0) {
+        let isOneTime = place.placeId == "-1"
+        return VStack(spacing: 0) {
             HStack {
-                PlaceIconView(icon: place.customIcon, font: .title2, fallbackColor: .blue)
+                PlaceIconView(icon: place.customIcon, font: .title2, fallbackColor: isOneTime ? .orange : .blue)
 
-                VStack(alignment: .leading) {
-                    Text(place.name)
-                        .font(.headline)
-                    if let address = place.streetAddress {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(place.name.isEmpty ? "One-time Visit" : place.name)
+                            .font(.headline)
+                        if isOneTime {
+                            Text("One-time")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.orange.opacity(0.18))
+                                .foregroundColor(.orange)
+                                .clipShape(Capsule())
+                        }
+                    }
+                    if let address = place.streetAddress, !address.isEmpty {
                         Text(address)
                             .font(.subheadline)
                             .foregroundColor(.secondary)
                     }
-                    Text("Radius: \(Int(place.radius))m")
+                    Text(isOneTime ? "Not saved in Places" : "Radius: \(Int(place.radius))m")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
@@ -1315,31 +1418,46 @@ struct EditVisitView: View {
                 .buttonStyle(.borderless)
             }
 
-            HStack {
+            if isOneTime {
                 Button(action: {
-                    // Update coordinates with place's coordinates
-                    latitudeString = String(format: "%.6f", place.centerCoordinate.latitude)
-                    longitudeString = String(format: "%.6f", place.centerCoordinate.longitude)
-                    
-                    // Update the waypoint coordinates
-                    if let waypoint = workingWaypoint {
-                        waypoint.latitude = place.centerCoordinate.latitude
-                        waypoint.longitude = place.centerCoordinate.longitude
-                    }
-                    
-                    // Update the map region to center on the place
-                    withAnimation {
-                        region = MKCoordinateRegion(
-                            center: CoordinateConverter.forMapDisplay(place.centerCoordinate),
-                            span: MKCoordinateSpan(latitudeDelta: 0.005, longitudeDelta: 0.005)
-                        )
-                    }
+                    draftPlaceFromVisit = buildDraftPlaceFromCurrentVisit()
                 }) {
-                    Text("Set to place center")
-                        .font(.subheadline)
-                        .foregroundColor(.blue)
+                    Label("Create Place from Visit", systemImage: "plus.circle.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .padding(.top, 10)
+            }
+
+            HStack {
+                if !isOneTime {
+                    Button(action: {
+                        // Update coordinates with place's coordinates
+                        latitudeString = String(format: "%.6f", place.centerCoordinate.latitude)
+                        longitudeString = String(format: "%.6f", place.centerCoordinate.longitude)
+                        
+                        // Update the waypoint coordinates
+                        if let waypoint = workingWaypoint {
+                            waypoint.latitude = place.centerCoordinate.latitude
+                            waypoint.longitude = place.centerCoordinate.longitude
+                        }
+                        
+                        // Update the map region to center on the place
+                        withAnimation {
+                            region = MKCoordinateRegion(
+                                center: CoordinateConverter.forMapDisplay(place.centerCoordinate),
+                                span: MKCoordinateSpan(latitudeDelta: 0.005, longitudeDelta: 0.005)
+                            )
+                        }
+                    }) {
+                        Text("Set to place center")
+                            .font(.subheadline)
+                            .foregroundColor(.blue)
+                    }
+                    .buttonStyle(.borderless)
+                }
 
                 Spacer()
 
@@ -1442,8 +1560,30 @@ struct EditVisitView: View {
 
     // MARK: - Place Update Helpers
 
+    private static let placeSyncExtensionKeys: [String] = [
+        GPXExtensionKey.placeId.rawValue,
+        GPXExtensionKey.address.rawValue,
+        GPXExtensionKey.facebookPlaceId.rawValue,
+        GPXExtensionKey.mapboxPlaceId.rawValue,
+        GPXExtensionKey.mapboxCategoryId.rawValue,
+        GPXExtensionKey.foursquareVenueId.rawValue,
+        GPXExtensionKey.foursquareCategoryId.rawValue,
+        GPXExtensionKey.googlePlacesId.rawValue,
+        GPXExtensionKey.googlePlacesCategoryId.rawValue,
+        GPXExtensionKey.yelpId.rawValue,
+        GPXExtensionKey.yelpCategoryId.rawValue,
+        GPXExtensionKey.applePlaceId.rawValue,
+        GPXExtensionKey.appleCategoryId.rawValue,
+        GPXExtensionKey.osmNodeId.rawValue,
+        GPXExtensionKey.osmCategoryId.rawValue,
+        GPXExtensionKey.herePlaceId.rawValue,
+        GPXExtensionKey.hereCategoryId.rawValue,
+        GPXExtensionKey.gaodePlaceId.rawValue,
+        GPXExtensionKey.gaodeCategoryId.rawValue
+    ]
+
     private var hasOutdatedPlaceInfo: Bool {
-        guard let place = selectedPlace else { return false }
+        guard let place = selectedPlace, place.placeId != "-1" else { return false }
         let currentName = workingWaypoint?.name ?? ""
         if currentName != place.name { return true }
 
@@ -1451,22 +1591,7 @@ struct EditVisitView: View {
         let placeSymbol = place.customIcon ?? ""
         if currentSymbol != placeSymbol { return true }
 
-        let placeRelatedKeys = [
-            GPXExtensionKey.placeId.rawValue,
-            GPXExtensionKey.address.rawValue,
-            GPXExtensionKey.facebookPlaceId.rawValue,
-            GPXExtensionKey.mapboxPlaceId.rawValue,
-            GPXExtensionKey.foursquareVenueId.rawValue,
-            GPXExtensionKey.foursquareCategoryId.rawValue,
-            GPXExtensionKey.googlePlacesId.rawValue,
-            GPXExtensionKey.yelpId.rawValue,
-            GPXExtensionKey.applePlaceId.rawValue,
-            GPXExtensionKey.osmNodeId.rawValue,
-            GPXExtensionKey.herePlaceId.rawValue,
-            GPXExtensionKey.gaodePlaceId.rawValue
-        ]
-
-        for key in placeRelatedKeys {
+        for key in Self.placeSyncExtensionKeys {
             if isPlaceExtensionDiffers(key: key, place: place) {
                 return true
             }
@@ -1479,21 +1604,7 @@ struct EditVisitView: View {
         workingWaypoint?.name = place.name
         workingWaypoint?.symbol = place.customIcon
 
-        let placeRelatedKeys = [
-            GPXExtensionKey.placeId.rawValue,
-            GPXExtensionKey.address.rawValue,
-            GPXExtensionKey.facebookPlaceId.rawValue,
-            GPXExtensionKey.mapboxPlaceId.rawValue,
-            GPXExtensionKey.foursquareVenueId.rawValue,
-            GPXExtensionKey.foursquareCategoryId.rawValue,
-            GPXExtensionKey.googlePlacesId.rawValue,
-            GPXExtensionKey.yelpId.rawValue,
-            GPXExtensionKey.applePlaceId.rawValue,
-            GPXExtensionKey.osmNodeId.rawValue,
-            GPXExtensionKey.herePlaceId.rawValue,
-            GPXExtensionKey.gaodePlaceId.rawValue
-        ]
-        for key in placeRelatedKeys {
+        for key in Self.placeSyncExtensionKeys {
             editedExtensions.removeValue(forKey: key)
         }
 
@@ -1501,14 +1612,21 @@ struct EditVisitView: View {
         if let address = place.streetAddress, !address.isEmpty { editedExtensions[GPXExtensionKey.address.rawValue] = address }
         if let fbId = place.facebookPlaceId, !fbId.isEmpty { editedExtensions[GPXExtensionKey.facebookPlaceId.rawValue] = fbId }
         if let mapboxId = place.mapboxPlaceId, !mapboxId.isEmpty { editedExtensions[GPXExtensionKey.mapboxPlaceId.rawValue] = mapboxId }
+        if let mapboxCat = place.mapboxCategoryId, !mapboxCat.isEmpty { editedExtensions[GPXExtensionKey.mapboxCategoryId.rawValue] = mapboxCat }
         if let foursquareId = place.foursquareVenueId, !foursquareId.isEmpty { editedExtensions[GPXExtensionKey.foursquareVenueId.rawValue] = foursquareId }
         if let categoryId = place.foursquareCategoryId, !categoryId.isEmpty { editedExtensions[GPXExtensionKey.foursquareCategoryId.rawValue] = categoryId }
         if let googleId = place.googlePlacesId, !googleId.isEmpty { editedExtensions[GPXExtensionKey.googlePlacesId.rawValue] = googleId }
+        if let googleCat = place.googlePlacesCategoryId, !googleCat.isEmpty { editedExtensions[GPXExtensionKey.googlePlacesCategoryId.rawValue] = googleCat }
         if let yelpId = place.yelpId, !yelpId.isEmpty { editedExtensions[GPXExtensionKey.yelpId.rawValue] = yelpId }
+        if let yelpCat = place.yelpCategoryId, !yelpCat.isEmpty { editedExtensions[GPXExtensionKey.yelpCategoryId.rawValue] = yelpCat }
         if let appleId = place.applePlaceId, !appleId.isEmpty { editedExtensions[GPXExtensionKey.applePlaceId.rawValue] = appleId }
+        if let appleCat = place.appleCategoryId, !appleCat.isEmpty { editedExtensions[GPXExtensionKey.appleCategoryId.rawValue] = appleCat }
         if let osmId = place.osmNodeId, !osmId.isEmpty { editedExtensions[GPXExtensionKey.osmNodeId.rawValue] = osmId }
+        if let osmCat = place.osmCategoryId, !osmCat.isEmpty { editedExtensions[GPXExtensionKey.osmCategoryId.rawValue] = osmCat }
         if let hereId = place.herePlaceId, !hereId.isEmpty { editedExtensions[GPXExtensionKey.herePlaceId.rawValue] = hereId }
+        if let hereCat = place.hereCategoryId, !hereCat.isEmpty { editedExtensions[GPXExtensionKey.hereCategoryId.rawValue] = hereCat }
         if let gaodeId = place.gaodePlaceId, !gaodeId.isEmpty { editedExtensions[GPXExtensionKey.gaodePlaceId.rawValue] = gaodeId }
+        if let gaodeCat = place.gaodeCategoryId, !gaodeCat.isEmpty { editedExtensions[GPXExtensionKey.gaodeCategoryId.rawValue] = gaodeCat }
     }
 
     private func isPlaceExtensionDiffers(key: String, place: Place) -> Bool {
@@ -1519,14 +1637,21 @@ struct EditVisitView: View {
         case GPXExtensionKey.address.rawValue: placeVal = place.streetAddress ?? ""
         case GPXExtensionKey.facebookPlaceId.rawValue: placeVal = place.facebookPlaceId ?? ""
         case GPXExtensionKey.mapboxPlaceId.rawValue: placeVal = place.mapboxPlaceId ?? ""
+        case GPXExtensionKey.mapboxCategoryId.rawValue: placeVal = place.mapboxCategoryId ?? ""
         case GPXExtensionKey.foursquareVenueId.rawValue: placeVal = place.foursquareVenueId ?? ""
         case GPXExtensionKey.foursquareCategoryId.rawValue: placeVal = place.foursquareCategoryId ?? ""
         case GPXExtensionKey.googlePlacesId.rawValue: placeVal = place.googlePlacesId ?? ""
+        case GPXExtensionKey.googlePlacesCategoryId.rawValue: placeVal = place.googlePlacesCategoryId ?? ""
         case GPXExtensionKey.yelpId.rawValue: placeVal = place.yelpId ?? ""
+        case GPXExtensionKey.yelpCategoryId.rawValue: placeVal = place.yelpCategoryId ?? ""
         case GPXExtensionKey.applePlaceId.rawValue: placeVal = place.applePlaceId ?? ""
+        case GPXExtensionKey.appleCategoryId.rawValue: placeVal = place.appleCategoryId ?? ""
         case GPXExtensionKey.osmNodeId.rawValue: placeVal = place.osmNodeId ?? ""
+        case GPXExtensionKey.osmCategoryId.rawValue: placeVal = place.osmCategoryId ?? ""
         case GPXExtensionKey.herePlaceId.rawValue: placeVal = place.herePlaceId ?? ""
+        case GPXExtensionKey.hereCategoryId.rawValue: placeVal = place.hereCategoryId ?? ""
         case GPXExtensionKey.gaodePlaceId.rawValue: placeVal = place.gaodePlaceId ?? ""
+        case GPXExtensionKey.gaodeCategoryId.rawValue: placeVal = place.gaodeCategoryId ?? ""
         default: return false
         }
         return currentVal != placeVal
@@ -1539,14 +1664,21 @@ struct EditVisitView: View {
         case GPXExtensionKey.address.rawValue: placeVal = place.streetAddress
         case GPXExtensionKey.facebookPlaceId.rawValue: placeVal = place.facebookPlaceId
         case GPXExtensionKey.mapboxPlaceId.rawValue: placeVal = place.mapboxPlaceId
+        case GPXExtensionKey.mapboxCategoryId.rawValue: placeVal = place.mapboxCategoryId
         case GPXExtensionKey.foursquareVenueId.rawValue: placeVal = place.foursquareVenueId
         case GPXExtensionKey.foursquareCategoryId.rawValue: placeVal = place.foursquareCategoryId
         case GPXExtensionKey.googlePlacesId.rawValue: placeVal = place.googlePlacesId
+        case GPXExtensionKey.googlePlacesCategoryId.rawValue: placeVal = place.googlePlacesCategoryId
         case GPXExtensionKey.yelpId.rawValue: placeVal = place.yelpId
+        case GPXExtensionKey.yelpCategoryId.rawValue: placeVal = place.yelpCategoryId
         case GPXExtensionKey.applePlaceId.rawValue: placeVal = place.applePlaceId
+        case GPXExtensionKey.appleCategoryId.rawValue: placeVal = place.appleCategoryId
         case GPXExtensionKey.osmNodeId.rawValue: placeVal = place.osmNodeId
+        case GPXExtensionKey.osmCategoryId.rawValue: placeVal = place.osmCategoryId
         case GPXExtensionKey.herePlaceId.rawValue: placeVal = place.herePlaceId
+        case GPXExtensionKey.hereCategoryId.rawValue: placeVal = place.hereCategoryId
         case GPXExtensionKey.gaodePlaceId.rawValue: placeVal = place.gaodePlaceId
+        case GPXExtensionKey.gaodeCategoryId.rawValue: placeVal = place.gaodeCategoryId
         default: placeVal = nil
         }
         if let val = placeVal, !val.isEmpty {

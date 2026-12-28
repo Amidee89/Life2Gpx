@@ -44,6 +44,12 @@ struct EditPlaceView: View {
     @State private var drawingPoints: [CLLocationCoordinate2D] = []
     @State private var isDraggingPoint: Bool = false
     @State private var polygonHistory = UndoHistory<[CLLocationCoordinate2D]>()
+    @State private var osmCandidates: [OSMPolygonCandidate] = []
+    @State private var selectedOSMCandidateId: String?
+    @State private var isLoadingOSMOutlines: Bool = false
+    @State private var osmErrorMessage: String?
+    @State private var osmMaxVertices: Int = 20
+    @State private var osmFetchTask: Task<Void, Never>?
     @State private var newPreviousId: String = ""
     @State private var showingError = false
     @State private var errorMessage = ""
@@ -187,6 +193,94 @@ struct EditPlaceView: View {
         radius = Int(ceil(maxDist))
     }
 
+    private var selectedOSMCandidate: OSMPolygonCandidate? {
+        guard let id = selectedOSMCandidateId else { return nil }
+        return osmCandidates.first(where: { $0.id == id })
+    }
+
+    private func fetchOSMOutlinesInCurrentView() {
+        osmFetchTask?.cancel()
+        isLoadingOSMOutlines = true
+        osmErrorMessage = nil
+
+        let displayCenter = currentRegion.center.latitude == 0 && currentRegion.center.longitude == 0
+            ? CoordinateConverter.forMapDisplay(center)
+            : currentRegion.center
+        let centerWGS84 = CoordinateConverter.fromMapDisplay(displayCenter)
+        let latSpan = max(currentRegion.span.latitudeDelta, 0.001)
+        let lonSpan = max(currentRegion.span.longitudeDelta, 0.001)
+
+        osmFetchTask = Task {
+            do {
+                let results = try await OSMPolygonService.fetchOutlines(
+                    centerWGS84: centerWGS84,
+                    latSpanDegrees: latSpan,
+                    lonSpanDegrees: lonSpan
+                )
+                await MainActor.run {
+                    self.osmCandidates = results
+                    if let currentId = self.selectedOSMCandidateId,
+                       !results.contains(where: { $0.id == currentId }) {
+                        self.selectedOSMCandidateId = results.first(where: \.containsQueryCenter)?.id ?? results.first?.id
+                    } else if self.selectedOSMCandidateId == nil {
+                        self.selectedOSMCandidateId = results.first(where: \.containsQueryCenter)?.id ?? results.first?.id
+                    }
+                    self.isLoadingOSMOutlines = false
+                }
+            } catch is CancellationError {
+                await MainActor.run {
+                    self.isLoadingOSMOutlines = false
+                }
+            } catch {
+                await MainActor.run {
+                    self.osmCandidates = []
+                    self.selectedOSMCandidateId = nil
+                    self.osmErrorMessage = error.localizedDescription
+                    self.isLoadingOSMOutlines = false
+                }
+            }
+        }
+    }
+
+    private func applySelectedOSMOutline(_ candidate: OSMPolygonCandidate) {
+        let simplified = candidate.simplifiedCoordinates(maxPoints: osmMaxVertices)
+        guard simplified.count >= 3 else { return }
+
+        polygonHistory.push(currentState: polygonPoints)
+        polygonPoints = simplified
+        selectedPointIndex = nil
+        updatePolygonCenter()
+        framePolygonOnMap(simplified)
+
+        // Switch back to Move Points so the user can fine-tune vertices or save immediately
+        polygonActionMode = 0
+    }
+
+    private func framePolygonOnMap(_ coords: [CLLocationCoordinate2D]) {
+        guard !coords.isEmpty else { return }
+        let displayCoords = coords.map { CoordinateConverter.forMapDisplay($0) }
+        var minLat = Double.greatestFiniteMagnitude
+        var maxLat = -Double.greatestFiniteMagnitude
+        var minLon = Double.greatestFiniteMagnitude
+        var maxLon = -Double.greatestFiniteMagnitude
+        for pt in displayCoords {
+            minLat = min(minLat, pt.latitude)
+            maxLat = max(maxLat, pt.latitude)
+            minLon = min(minLon, pt.longitude)
+            maxLon = max(maxLon, pt.longitude)
+        }
+        let spanLat = min(180.0, max((maxLat - minLat) * 1.4, 0.0008))
+        let spanLon = min(360.0, max((maxLon - minLon) * 1.4, 0.0008))
+        let region = MKCoordinateRegion(
+            center: CLLocationCoordinate2D(latitude: (minLat + maxLat) * 0.5, longitude: (minLon + maxLon) * 0.5),
+            span: MKCoordinateSpan(latitudeDelta: spanLat, longitudeDelta: spanLon)
+        )
+        withAnimation(.easeInOut(duration: 0.25)) {
+            currentRegion = region
+            cameraPosition = .region(region)
+        }
+    }
+
     var body: some View {
         NavigationView {
             Form {
@@ -210,6 +304,10 @@ struct EditPlaceView: View {
                     }
                     .pickerStyle(SegmentedPickerStyle())
                     .onChange(of: isPolygonMode) { _, newValue in
+                        if !newValue {
+                            osmFetchTask?.cancel()
+                            isLoadingOSMOutlines = false
+                        }
                         if newValue && polygonPoints.isEmpty {
                             let radiusDegreesLat = Double(max(radius, 5)) / 111320.0
                             let cosLat = max(1e-6, abs(cos(center.latitude * .pi / 180.0)))
@@ -226,7 +324,7 @@ struct EditPlaceView: View {
                     ZStack(alignment: .top) {
                         MapReader { reader in
                             ZStack {
-                                MapGestureConfigurator(isEnabled: isPolygonMode) { touchLoc, state in
+                                MapGestureConfigurator(isEnabled: isPolygonMode && polygonActionMode != 2) { touchLoc, state in
                                     guard isPolygonMode else { return }
                                     
                                     if polygonActionMode == 0 { // Move Points
@@ -303,18 +401,41 @@ struct EditPlaceView: View {
                                             .frame(width: 10, height: 10)
                                     }
                                     if isPolygonMode {
+                                        if polygonActionMode == 2 {
+                                            // Candidate OSM outlines
+                                            ForEach(osmCandidates) { candidate in
+                                                let isSelected = candidate.id == selectedOSMCandidateId
+                                                if !isSelected {
+                                                    let displayCoords = candidate.coordinates.map { CoordinateConverter.forMapDisplay($0) }
+                                                    MapPolygon(coordinates: displayCoords)
+                                                        .stroke(Color.teal.opacity(0.7), lineWidth: 1.5)
+                                                        .foregroundStyle(Color.teal.opacity(0.14))
+                                                }
+                                            }
+                                            if let selected = selectedOSMCandidate {
+                                                let previewCoords = selected
+                                                    .simplifiedCoordinates(maxPoints: osmMaxVertices)
+                                                    .map { CoordinateConverter.forMapDisplay($0) }
+                                                MapPolygon(coordinates: previewCoords)
+                                                    .stroke(Color.green, lineWidth: 2.5)
+                                                    .foregroundStyle(Color.green.opacity(0.32))
+                                            }
+                                        }
+
                                         if !polygonPoints.isEmpty {
                                             let displayPoints = polygonPoints.map { CoordinateConverter.forMapDisplay($0) }
                                             MapPolygon(coordinates: displayPoints)
-                                                .stroke(Color.blue.opacity(0.8), lineWidth: 2)
-                                                .foregroundStyle(Color.orange.opacity(0.3))
+                                                .stroke(Color.blue.opacity(polygonActionMode == 2 ? 0.5 : 0.8), lineWidth: 2)
+                                                .foregroundStyle(Color.orange.opacity(polygonActionMode == 2 ? 0.14 : 0.3))
                                             
-                                            ForEach(Array(displayPoints.enumerated()), id: \.offset) { index, point in
-                                                Annotation("", coordinate: point) {
-                                                    Circle()
-                                                        .fill(selectedPointIndex == index ? Color.green : Color.white)
-                                                        .stroke(Color.black, lineWidth: 2)
-                                                        .frame(width: 16, height: 16)
+                                            if polygonActionMode != 2 {
+                                                ForEach(Array(displayPoints.enumerated()), id: \.offset) { index, point in
+                                                    Annotation("", coordinate: point) {
+                                                        Circle()
+                                                            .fill(selectedPointIndex == index ? Color.green : Color.white)
+                                                            .stroke(Color.black, lineWidth: 2)
+                                                            .frame(width: 16, height: 16)
+                                                    }
                                                 }
                                             }
                                         }
@@ -330,6 +451,9 @@ struct EditPlaceView: View {
                                             .foregroundStyle(Color.orange.opacity(0.5))
                                     }
                                 }
+                                .onMapCameraChange(frequency: .onEnd) { context in
+                                    currentRegion = context.region
+                                }
                                 .onTapGesture { screenCoord in
                                     if !isPolygonMode {
                                         if let mapCoordinate = reader.convert(screenCoord, from: .local) {
@@ -337,6 +461,19 @@ struct EditPlaceView: View {
                                             center = coordinate
                                             latitudeString = String(format: "%.6f", coordinate.latitude)
                                             longitudeString = String(format: "%.6f", coordinate.longitude)
+                                        }
+                                    } else if polygonActionMode == 2, !osmCandidates.isEmpty {
+                                        if let mapCoordinate = reader.convert(screenCoord, from: .local) {
+                                            let tappedWGS84 = CoordinateConverter.fromMapDisplay(mapCoordinate)
+                                            if let picked = OSMPolygonService.selectCandidate(
+                                                at: tappedWGS84,
+                                                candidates: osmCandidates,
+                                                currentlySelectedId: selectedOSMCandidateId
+                                            ) {
+                                                withAnimation(.easeInOut(duration: 0.15)) {
+                                                    selectedOSMCandidateId = picked.id
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -400,89 +537,96 @@ struct EditPlaceView: View {
                             Picker("Polygon Action", selection: $polygonActionMode) {
                                 Text("Move Points").tag(0)
                                 Text("Draw Shape").tag(1)
+                                Text("OSM Outlines").tag(2)
                             }
                             .pickerStyle(SegmentedPickerStyle())
                             
                             HStack(spacing: 4) {
-                                Image(systemName: "exclamationmark.circle")
-                                Text("To move the map, use two finger gestures")
+                                Image(systemName: polygonActionMode == 2 ? "hand.tap" : "exclamationmark.circle")
+                                Text(polygonActionMode == 2
+                                     ? "Pan or zoom freely, load outlines, then tap a shape"
+                                     : "To move the map, use two finger gestures")
                             }
                             .font(.caption)
                             .foregroundColor(.secondary)
                             .padding(.bottom, 4)
                         }
                         
-                        HStack(spacing: 16) {
-                            Button(action: {
-                                if let idx = selectedPointIndex {
+                        if polygonActionMode == 2 {
+                            osmOutlinesControls
+                        } else {
+                            HStack(spacing: 16) {
+                                Button(action: {
+                                    if let idx = selectedPointIndex {
+                                        polygonHistory.push(currentState: polygonPoints)
+                                        polygonPoints.remove(at: idx)
+                                        selectedPointIndex = nil
+                                        updatePolygonCenter()
+                                    }
+                                }) {
+                                    HStack {
+                                        Image(systemName: "minus.circle.fill")
+                                        Text("Remove")
+                                    }
+                                    .foregroundColor(selectedPointIndex != nil && polygonPoints.count > 3 && polygonActionMode == 0 ? .red : .gray)
+                                }
+                                .buttonStyle(BorderlessButtonStyle())
+                                .disabled(selectedPointIndex == nil || polygonPoints.count <= 3 || polygonActionMode != 0)
+                                
+                                Button(action: {
+                                    guard !polygonPoints.isEmpty else { return }
                                     polygonHistory.push(currentState: polygonPoints)
-                                    polygonPoints.remove(at: idx)
-                                    selectedPointIndex = nil
+                                    let idx1 = min(selectedPointIndex ?? 0, polygonPoints.count - 1)
+                                    let idx2 = (idx1 + 1) % polygonPoints.count
+                                    let p1 = polygonPoints[idx1]
+                                    let p2 = polygonPoints[idx2]
+                                    let newPoint = CLLocationCoordinate2D(
+                                        latitude: (p1.latitude + p2.latitude) / 2.0,
+                                        longitude: (p1.longitude + p2.longitude) / 2.0
+                                    )
+                                    polygonPoints.insert(newPoint, at: idx1 + 1)
+                                    selectedPointIndex = idx1 + 1
                                     updatePolygonCenter()
+                                }) {
+                                    HStack {
+                                        Image(systemName: "plus.circle.fill")
+                                        Text("Add")
+                                    }
+                                    .foregroundColor(!polygonPoints.isEmpty && polygonPoints.count < 40 && polygonActionMode == 0 ? .blue : .gray)
                                 }
-                            }) {
-                                HStack {
-                                    Image(systemName: "minus.circle.fill")
-                                    Text("Remove")
+                                .buttonStyle(BorderlessButtonStyle())
+                                .disabled(polygonPoints.isEmpty || polygonPoints.count >= 40 || polygonActionMode != 0)
+                                
+                                Spacer()
+                                
+                                Button(action: {
+                                    if let previous = polygonHistory.undo(currentState: polygonPoints) {
+                                        polygonPoints = previous
+                                        selectedPointIndex = nil
+                                        updatePolygonCenter()
+                                    }
+                                }) {
+                                    Image(systemName: "arrow.uturn.backward.circle.fill")
+                                        .font(.title2)
                                 }
-                                .foregroundColor(selectedPointIndex != nil && polygonPoints.count > 3 && polygonActionMode == 0 ? .red : .gray)
+                                .buttonStyle(BorderlessButtonStyle())
+                                .disabled(!polygonHistory.canUndo)
+                                .foregroundColor(polygonHistory.canUndo ? .blue : .gray)
+                                
+                                Button(action: {
+                                    if let next = polygonHistory.redo(currentState: polygonPoints) {
+                                        polygonPoints = next
+                                        selectedPointIndex = nil
+                                        updatePolygonCenter()
+                                    }
+                                }) {
+                                    Image(systemName: "arrow.uturn.forward.circle.fill")
+                                        .font(.title2)
+                                }
+                                .buttonStyle(BorderlessButtonStyle())
+                                .disabled(!polygonHistory.canRedo)
+                                .foregroundColor(polygonHistory.canRedo ? .blue : .gray)
                             }
-                            .buttonStyle(BorderlessButtonStyle())
-                            .disabled(selectedPointIndex == nil || polygonPoints.count <= 3 || polygonActionMode != 0)
-                            
-                            Button(action: {
-                                guard !polygonPoints.isEmpty else { return }
-                                polygonHistory.push(currentState: polygonPoints)
-                                let idx1 = min(selectedPointIndex ?? 0, polygonPoints.count - 1)
-                                let idx2 = (idx1 + 1) % polygonPoints.count
-                                let p1 = polygonPoints[idx1]
-                                let p2 = polygonPoints[idx2]
-                                let newPoint = CLLocationCoordinate2D(
-                                    latitude: (p1.latitude + p2.latitude) / 2.0,
-                                    longitude: (p1.longitude + p2.longitude) / 2.0
-                                )
-                                polygonPoints.insert(newPoint, at: idx1 + 1)
-                                selectedPointIndex = idx1 + 1
-                                updatePolygonCenter()
-                            }) {
-                                HStack {
-                                    Image(systemName: "plus.circle.fill")
-                                    Text("Add")
-                                }
-                                .foregroundColor(!polygonPoints.isEmpty && polygonPoints.count < 20 && polygonActionMode == 0 ? .blue : .gray)
-                            }
-                            .buttonStyle(BorderlessButtonStyle())
-                            .disabled(polygonPoints.isEmpty || polygonPoints.count >= 20 || polygonActionMode != 0)
-                            
-                            Spacer()
-                            
-                            Button(action: {
-                                if let previous = polygonHistory.undo(currentState: polygonPoints) {
-                                    polygonPoints = previous
-                                    selectedPointIndex = nil
-                                    updatePolygonCenter()
-                                }
-                            }) {
-                                Image(systemName: "arrow.uturn.backward.circle.fill")
-                                    .font(.title2)
-                            }
-                            .buttonStyle(BorderlessButtonStyle())
-                            .disabled(!polygonHistory.canUndo)
-                            .foregroundColor(polygonHistory.canUndo ? .blue : .gray)
-                            
-                            Button(action: {
-                                if let next = polygonHistory.redo(currentState: polygonPoints) {
-                                    polygonPoints = next
-                                    selectedPointIndex = nil
-                                    updatePolygonCenter()
-                                }
-                            }) {
-                                Image(systemName: "arrow.uturn.forward.circle.fill")
-                                    .font(.title2)
-                            }
-                            .buttonStyle(BorderlessButtonStyle())
-                            .disabled(!polygonHistory.canRedo)
-                            .foregroundColor(polygonHistory.canRedo ? .blue : .gray)
                         }
                     }
                 }
@@ -846,6 +990,143 @@ struct EditPlaceView: View {
                     .navigationTitle("Find Place IDs")
                     .navigationBarTitleDisplayMode(.inline)
                 }
+            }
+            .onDisappear {
+                osmFetchTask?.cancel()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var osmOutlinesControls: some View {
+        HStack(spacing: 10) {
+            Button(action: {
+                fetchOSMOutlinesInCurrentView()
+            }) {
+                HStack(spacing: 6) {
+                    if isLoadingOSMOutlines {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(.white)
+                    } else {
+                        Image(systemName: "map.fill")
+                    }
+                    Text(osmCandidates.isEmpty ? "Load OSM Outlines" : "Reload in View")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .foregroundColor(.white)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+                .background(isLoadingOSMOutlines ? Color.blue.opacity(0.6) : Color.blue)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+            .buttonStyle(.borderless)
+            .disabled(isLoadingOSMOutlines)
+
+            if !osmCandidates.isEmpty {
+                Button {
+                    osmFetchTask?.cancel()
+                    osmCandidates = []
+                    selectedOSMCandidateId = nil
+                    osmErrorMessage = nil
+                } label: {
+                    Text("Clear")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundColor(.secondary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(Color(.secondarySystemFill))
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+                .buttonStyle(.borderless)
+            }
+        }
+        .padding(.vertical, 2)
+
+        if let osmErrorMessage {
+            Text(osmErrorMessage)
+                .font(.caption)
+                .foregroundColor(.orange)
+        }
+
+        if !osmCandidates.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(osmCandidates) { candidate in
+                        let isSelected = candidate.id == selectedOSMCandidateId
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.15)) {
+                                selectedOSMCandidateId = candidate.id
+                            }
+                            framePolygonOnMap(candidate.coordinates)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: candidate.symbolName)
+                                    .font(.caption)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(candidate.displayTitle)
+                                        .font(.caption.weight(.semibold))
+                                        .lineLimit(1)
+                                    Text(candidate.displaySubtitle)
+                                        .font(.caption2)
+                                        .opacity(0.85)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(isSelected ? Color.green : Color(.secondarySystemFill))
+                            .foregroundColor(isSelected ? .white : .primary)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+
+            if let selected = selectedOSMCandidate {
+                let previewCount = min(selected.coordinates.count, osmMaxVertices)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(selected.displayTitle)
+                                .font(.subheadline.weight(.semibold))
+                                .lineLimit(1)
+                            let ptsNote = selected.coordinates.count > osmMaxVertices
+                                ? "\(selected.coordinates.count) → \(previewCount) pts"
+                                : "\(selected.coordinates.count) pts"
+                            Text("\(selected.displaySubtitle) · \(ptsNote)")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                        Spacer()
+                        if selected.coordinates.count > 20 {
+                            Picker("Detail", selection: $osmMaxVertices) {
+                                Text("20 pts").tag(20)
+                                Text("40 pts").tag(40)
+                            }
+                            .pickerStyle(.segmented)
+                            .frame(width: 124)
+                        }
+                    }
+
+                    Button(action: {
+                        applySelectedOSMOutline(selected)
+                    }) {
+                        Label("Use This Outline", systemImage: "checkmark.circle.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .background(Color.green)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                    }
+                    .buttonStyle(.borderless)
+                }
+                .padding(10)
+                .background(Color.green.opacity(0.10))
+                .clipShape(RoundedRectangle(cornerRadius: 10))
             }
         }
     }

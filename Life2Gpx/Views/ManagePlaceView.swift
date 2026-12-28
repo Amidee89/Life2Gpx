@@ -25,8 +25,14 @@ struct ManagePlacesView: View {
     // Sheet & Action states
     @State private var isEditingPlace = false
     @State private var isCreatingPlace = false
+    @State private var showingDuplicatesSheet = false
     @State private var placeToDelete: Place?
     @State private var showDeleteConfirmation = false
+
+    // Duplicates & radius/polygon collision state
+    @State private var activeConflicts: [PlaceConflict] = []
+    @State private var conflictCountsByPlaceId: [String: Int] = [:]
+    @State private var showOnlyConflictingPlaces = false
     
     // Resizable split view state
     @AppStorage("managePlacesMapHeightProportion") private var mapPanelHeightProportion: Double = 0.45
@@ -46,11 +52,14 @@ struct ManagePlacesView: View {
     // MARK: - Filtered & Visible Places
     
     var searchedPlaces: [Place] {
+        let basePlaces = showOnlyConflictingPlaces
+            ? viewModel.places.filter { (conflictCountsByPlaceId[$0.placeId] ?? 0) > 0 }
+            : viewModel.places
         let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
-            return viewModel.places
+            return basePlaces
         } else {
-            return viewModel.places.filter { place in
+            return basePlaces.filter { place in
                 place.name.matchesLiberalSearch(trimmed) ||
                 (place.streetAddress?.matchesLiberalSearch(trimmed) ?? false)
             }
@@ -152,7 +161,22 @@ struct ManagePlacesView: View {
         .navigationTitle("Places")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .navigationBarTrailing) {
+            ToolbarItemGroup(placement: .navigationBarTrailing) {
+                Button(action: {
+                    showingDuplicatesSheet = true
+                }) {
+                    HStack(spacing: 3) {
+                        Image(systemName: activeConflicts.isEmpty ? "checkmark.circle" : "exclamationmark.triangle.fill")
+                            .foregroundColor(activeConflicts.isEmpty ? .secondary : .orange)
+                        if !activeConflicts.isEmpty {
+                            Text("\(activeConflicts.count)")
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(.orange)
+                        }
+                    }
+                }
+                .accessibilityLabel("Duplicates and Overlaps")
+
                 Button(action: {
                     isCreatingPlace = true
                 }) {
@@ -161,11 +185,21 @@ struct ManagePlacesView: View {
             }
         }
         .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search Places")
+        .sheet(isPresented: $showingDuplicatesSheet) {
+            NavigationStack {
+                FindDuplicatesView(isPresentedAsSheet: true) {
+                    reloadPlacesAndConflicts()
+                }
+            }
+            .onDisappear {
+                reloadPlacesAndConflicts()
+            }
+        }
         .sheet(isPresented: $isEditingPlace) {
             if let selectedPlace {
                 EditPlaceView(place: selectedPlace)
                     .onDisappear {
-                        viewModel.loadPlaces()
+                        reloadPlacesAndConflicts()
                         if let updated = viewModel.places.first(where: { $0.placeId == selectedPlace.placeId }) {
                             self.selectedPlace = updated
                         } else {
@@ -187,14 +221,14 @@ struct ManagePlacesView: View {
                 isNewPlace: true
             )
             .onDisappear {
-                viewModel.loadPlaces()
+                reloadPlacesAndConflicts()
             }
         }
         .alert("Delete Place?", isPresented: $showDeleteConfirmation) {
             Button("Delete", role: .destructive) {
                 if let place = placeToDelete {
                     try? PlaceManager.shared.deletePlace(place)
-                    viewModel.loadPlaces()
+                    reloadPlacesAndConflicts()
                     if selectedPlace?.placeId == place.placeId {
                         selectedPlace = nil
                     }
@@ -210,14 +244,15 @@ struct ManagePlacesView: View {
             }
         }
         .onAppear {
-            viewModel.loadPlaces()
+            reloadPlacesAndConflicts()
             setupInitialCameraPosition()
         }
         .onReceive(NotificationCenter.default.publisher(for: .loadTodayData)) { _ in
             isEditingPlace = false
             isCreatingPlace = false
+            showingDuplicatesSheet = false
             selectedPlace = nil
-            viewModel.loadPlaces()
+            reloadPlacesAndConflicts()
         }
     }
     
@@ -365,9 +400,11 @@ struct ManagePlacesView: View {
     // MARK: - Status Bar
     
     private var placesStatusBar: some View {
-        HStack {
+        HStack(spacing: 8) {
             if !searchText.isEmpty {
                 Text("\(displayedPlaces.count) \(displayedPlaces.count == 1 ? "place" : "places") found")
+            } else if showOnlyConflictingPlaces {
+                Text("\(visiblePlaces.count) colliding \(visiblePlaces.count == 1 ? "place" : "places") in view")
             } else {
                 let total = viewModel.places.count
                 let count = visiblePlaces.count
@@ -379,6 +416,27 @@ struct ManagePlacesView: View {
             }
             
             Spacer()
+
+            if !activeConflicts.isEmpty {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        showOnlyConflictingPlaces.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: showOnlyConflictingPlaces ? "line.3.horizontal.decrease.circle.fill" : "exclamationmark.triangle")
+                            .font(.caption2)
+                        Text(showOnlyConflictingPlaces ? "Conflicts Only" : "\(activeConflicts.count) \(activeConflicts.count == 1 ? "issue" : "issues")")
+                    }
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(showOnlyConflictingPlaces ? Color.orange : Color.orange.opacity(0.15))
+                    .foregroundColor(showOnlyConflictingPlaces ? .white : .orange)
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
             
             if selectedPlace != nil {
                 Button("Deselect") {
@@ -421,6 +479,7 @@ struct ManagePlacesView: View {
                         CompactPlaceRow(
                             place: place,
                             isSelected: isSelected,
+                            conflictCount: conflictCountsByPlaceId[place.placeId] ?? 0,
                             onSelect: {
                                 withAnimation(.easeInOut(duration: 0.35)) {
                                     selectPlace(place, zoom: true)
@@ -450,6 +509,27 @@ struct ManagePlacesView: View {
         }
     }
     
+    // MARK: - Conflict Scanning
+
+    private func reloadPlacesAndConflicts() {
+        viewModel.loadPlaces()
+        let detected = PlaceConflictDetector.detectConflicts(
+            in: viewModel.places,
+            ignoredPairKeys: PlaceManager.shared.ignoredConflictPairKeys(),
+            includeInactiveOverlaps: false
+        ).filter { !$0.isIgnored }
+        activeConflicts = detected
+        var counts: [String: Int] = [:]
+        for conflict in detected {
+            counts[conflict.placeA.placeId, default: 0] += 1
+            counts[conflict.placeB.placeId, default: 0] += 1
+        }
+        conflictCountsByPlaceId = counts
+        if detected.isEmpty {
+            showOnlyConflictingPlaces = false
+        }
+    }
+
     // MARK: - Map Tap & Selection Handling
     
     private func selectPlace(_ place: Place, zoom: Bool) {
@@ -629,6 +709,7 @@ struct ManagePlacesView: View {
 struct CompactPlaceRow: View {
     let place: Place
     let isSelected: Bool
+    var conflictCount: Int = 0
     let onSelect: () -> Void
     let onEdit: () -> Void
     let onDelete: () -> Void
@@ -666,6 +747,22 @@ struct CompactPlaceRow: View {
                             Image(systemName: "star.fill")
                                 .font(.system(size: 10))
                                 .foregroundColor(.orange)
+                        }
+
+                        if conflictCount > 0 {
+                            HStack(spacing: 2) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.system(size: 9))
+                                if conflictCount > 1 {
+                                    Text("\(conflictCount)")
+                                        .font(.system(size: 9, weight: .bold))
+                                }
+                            }
+                            .foregroundColor(.orange)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(Color.orange.opacity(0.14))
+                            .clipShape(Capsule())
                         }
                     }
                     

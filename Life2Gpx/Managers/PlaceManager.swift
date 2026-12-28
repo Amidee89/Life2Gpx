@@ -182,35 +182,97 @@ class PlaceManager {
         return validPlaces.map(\.place)
     }
     
+    private static let ignoredConflictPairKeysKey = "placeConflictIgnoredPairKeys"
+
+    func ignoredConflictPairKeys() -> Set<String> {
+        let array = UserDefaults.standard.stringArray(forKey: Self.ignoredConflictPairKeysKey) ?? []
+        return Set(array)
+    }
+
+    func ignoreConflictPair(placeIdA: String, placeIdB: String) {
+        var keys = ignoredConflictPairKeys()
+        keys.insert(PlaceConflict.canonicalPairKey(placeIdA, placeIdB))
+        UserDefaults.standard.set(Array(keys), forKey: Self.ignoredConflictPairKeysKey)
+    }
+
+    func unignoreConflictPair(placeIdA: String, placeIdB: String) {
+        var keys = ignoredConflictPairKeys()
+        keys.remove(PlaceConflict.canonicalPairKey(placeIdA, placeIdB))
+        UserDefaults.standard.set(Array(keys), forKey: Self.ignoredConflictPairKeysKey)
+    }
+
+    func clearIgnoredConflictPairs() {
+        UserDefaults.standard.removeObject(forKey: Self.ignoredConflictPairKeysKey)
+    }
+
+    func findPlaceConflicts(
+        includeIgnored: Bool = false,
+        includeInactiveOverlaps: Bool = false
+    ) -> [PlaceConflict] {
+        lock.lock()
+        let currentPlaces = places
+        lock.unlock()
+
+        let ignored = ignoredConflictPairKeys()
+        let all = PlaceConflictDetector.detectConflicts(
+            in: currentPlaces,
+            ignoredPairKeys: ignored,
+            includeInactiveOverlaps: includeInactiveOverlaps
+        )
+        return includeIgnored ? all : all.filter { !$0.isIgnored }
+    }
+
     func findDuplicatePlaces() -> [(Place, Place)] {
+        return findPlaceConflicts(includeIgnored: false, includeInactiveOverlaps: false)
+            .filter(\.isDuplicate)
+            .map { ($0.placeA, $0.placeB) }
+    }
+
+    /// Atomically merges `secondary` into `primary`: updates `primary` with merged `previousIds`
+    /// and missing metadata/provider IDs, removes `secondary`, backs up `places.json`, writes once,
+    /// and rebuilds the spatial grid index.
+    @discardableResult
+    func mergePlaces(
+        primary: Place,
+        secondary: Place,
+        geometryStrategy: PlaceMergeGeometryStrategy = .keepPrimary
+    ) throws -> Place {
         lock.lock()
         defer { lock.unlock() }
-        var duplicates: [(Place, Place)] = []
-        var seenPlaces: [String: [Place]] = [:]
-        
-        for place in places {
-            seenPlaces[place.name, default: []].append(place)
+
+        guard let primaryIndex = places.firstIndex(of: primary) ?? places.firstIndex(where: { $0.placeId == primary.placeId }) else {
+            throw PlaceError.placeNotFound
         }
-        
-        for (_, placesWithSameName) in seenPlaces where placesWithSameName.count > 1 {
-            for i in 0..<placesWithSameName.count {
-                for j in (i + 1)..<placesWithSameName.count {
-                    let place1 = placesWithSameName[i]
-                    let place2 = placesWithSameName[j]
-                    
-                    guard place1.placeId != place2.placeId else { continue }
-                    
-                    let distance = place1.centerCoordinate.distance(to: place2.centerCoordinate)
-                    let maxRadius = max(place1.radius, place2.radius)
-                    
-                    if distance <= maxRadius {
-                        duplicates.append((place1, place2))
-                    }
-                }
-            }
+
+        let secondaryIndex: Int?
+        if let exactSecondary = places.indices.first(where: { $0 != primaryIndex && places[$0] == secondary }) {
+            secondaryIndex = exactSecondary
+        } else {
+            secondaryIndex = places.indices.first(where: { $0 != primaryIndex && places[$0].placeId == secondary.placeId })
         }
-        
-        return duplicates
+        guard let resolvedSecondaryIndex = secondaryIndex else {
+            throw PlaceError.placeNotFound
+        }
+
+        let merged = PlaceConflictDetector.mergedPlace(
+            primary: places[primaryIndex],
+            secondary: places[resolvedSecondaryIndex],
+            geometryStrategy: geometryStrategy
+        )
+        try checkPlaceValidity(merged)
+
+        let snapshot = places
+        places[primaryIndex] = merged
+        places.remove(at: resolvedSecondaryIndex)
+
+        do {
+            try savePlacesLocked()
+            buildGridIndexLocked()
+            return merged
+        } catch {
+            places = snapshot
+            throw error
+        }
     }
 
     
@@ -300,7 +362,11 @@ class PlaceManager {
         lock.lock()
         defer { lock.unlock() }
         let snapshot = places
-        places.removeAll { $0.placeId == place.placeId }
+        if let exactIndex = places.firstIndex(of: place) {
+            places.remove(at: exactIndex)
+        } else {
+            places.removeAll { $0.placeId == place.placeId }
+        }
         do {
             try savePlacesLocked()
             buildGridIndexLocked()

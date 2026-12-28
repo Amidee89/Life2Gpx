@@ -24,7 +24,7 @@ struct ManagementView: View {
                         Text("Manage places")
                     }
                     NavigationLink(destination: FindDuplicatesView()) {
-                        Text("Find duplicate places")
+                        Text("Duplicates & overlaps")
                     }
                     NavigationLink(destination: APIKeysView()) {
                         Text("Place data providers API keys")
