@@ -11,7 +11,7 @@ func loadTimelineForDate(_ selectedDate: Date, completion: @escaping ([TimelineO
         content: "loadTimelineForDate started for \(selectedDate). \(ResourceDiagnostics.memorySnapshot()), network={\(NetworkDiagnostics.shared.snapshot())}",
         verbosity: 5
     )
-    GPXManager.shared.loadFileOffMain(forDate: selectedDate) { loadedWaypoints, gpxTracks in
+    GPXManager.shared.loadFileWithGroupsOffMain(forDate: selectedDate) { loadedWaypoints, gpxTracks, rootGroups in
         var gpxWaypoints = loadedWaypoints
         var timelineObjects = [TimelineObject]()
         LogManager.shared.logData(
@@ -94,6 +94,11 @@ func loadTimelineForDate(_ selectedDate: Date, completion: @escaping ([TimelineO
                 }
             }
             
+            let groupInfo = GPXUtils.groupInfo(for: waypoint)
+            let rootGroup = groupInfo.flatMap { rootGroups[$0.id] }
+            let resolvedGroupName = rootGroup?.name ?? groupInfo?.name
+            let resolvedGroupIcon = rootGroup?.icon
+
             return TimelineObject(
                 type: .waypoint,
                 startDate: waypoint.time,
@@ -102,7 +107,10 @@ func loadTimelineForDate(_ selectedDate: Date, completion: @escaping ([TimelineO
                 steps: Int(waypoint.extensions?["Steps"].text ?? "0") ?? 0,
                 coordinates: [IdentifiableCoordinates(coordinates: [coordinate])],
                 points: [waypoint as GPXWaypoint],
-                customIcon: icon
+                customIcon: icon,
+                groupId: groupInfo?.id,
+                groupName: resolvedGroupName,
+                groupIcon: resolvedGroupIcon
             )
         }
         timelineObjects.append(contentsOf: waypointObjects)
@@ -174,6 +182,10 @@ func loadTimelineForDate(_ selectedDate: Date, completion: @escaping ([TimelineO
             }
             let rawSpeed = durationHours > 0 ? (totalDistanceMeters / 1000.0) / durationHours : 0
             let averageSpeed = rawSpeed.isFinite ? rawSpeed : 0
+            let groupInfo = GPXUtils.groupInfo(for: track)
+            let rootGroup = groupInfo.flatMap { rootGroups[$0.id] }
+            let resolvedGroupName = rootGroup?.name ?? groupInfo?.name
+            let resolvedGroupIcon = rootGroup?.icon
             let trackObject = TimelineObject(
                 type: .track,
                 startDate: trackStartDate,
@@ -187,7 +199,10 @@ func loadTimelineForDate(_ selectedDate: Date, completion: @escaping ([TimelineO
                 extensionToPrevious: extensionToPrevious,
                 extensionToNext: extensionToNext,
                 points: waypoints,
-                track: track
+                track: track,
+                groupId: groupInfo?.id,
+                groupName: resolvedGroupName,
+                groupIcon: resolvedGroupIcon
             )
             timelineObjects.append(trackObject)
         }

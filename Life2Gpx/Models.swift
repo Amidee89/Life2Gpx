@@ -112,13 +112,15 @@ enum GPXExtensionKey: String, CaseIterable, Identifiable {
     case courseAccuracy = "CourseAccuracy"
     case workoutType = "WorkoutType"
     case userConfirmed = "UserConfirmed"
+    case groupId = "GroupId"
+    case groupName = "GroupName"
 
     static var waypointCases: [GPXExtensionKey] {
-        return [.address, .facebookPlaceId, .mapboxPlaceId, .mapboxCategoryId, .foursquareVenueId, .foursquareCategoryId, .googlePlacesId, .googlePlacesCategoryId, .yelpId, .yelpCategoryId, .applePlaceId, .appleCategoryId, .osmNodeId, .osmCategoryId, .herePlaceId, .hereCategoryId, .gaodePlaceId, .gaodeCategoryId, .placeId, .steps, .horizontalPrecision, .verticalPrecision, .debug]
+        return [.address, .facebookPlaceId, .mapboxPlaceId, .mapboxCategoryId, .foursquareVenueId, .foursquareCategoryId, .googlePlacesId, .googlePlacesCategoryId, .yelpId, .yelpCategoryId, .applePlaceId, .appleCategoryId, .osmNodeId, .osmCategoryId, .herePlaceId, .hereCategoryId, .gaodePlaceId, .gaodeCategoryId, .placeId, .steps, .horizontalPrecision, .verticalPrecision, .groupId, .groupName, .debug]
     }
     
     static var trackCases: [GPXExtensionKey] {
-        return [.userConfirmed]
+        return [.userConfirmed, .groupId, .groupName]
     }
 
     static var trackpointCases: [GPXExtensionKey] {
@@ -131,7 +133,8 @@ enum GPXExtensionKey: String, CaseIterable, Identifiable {
         switch self {
         case .debug, .address, .facebookPlaceId, .mapboxPlaceId, .mapboxCategoryId, .foursquareVenueId,
              .foursquareCategoryId, .googlePlacesId, .googlePlacesCategoryId, .yelpId, .yelpCategoryId, .applePlaceId, .appleCategoryId,
-             .osmNodeId, .osmCategoryId, .herePlaceId, .hereCategoryId, .gaodePlaceId, .gaodeCategoryId, .placeId, .workoutType:
+             .osmNodeId, .osmCategoryId, .herePlaceId, .hereCategoryId, .gaodePlaceId, .gaodeCategoryId, .placeId, .workoutType,
+             .groupId, .groupName:
             return .string
         case .horizontalPrecision, .verticalPrecision, .speed, .speedAccuracy, .course, .courseAccuracy:
             return .double
@@ -173,6 +176,9 @@ class TimelineObject: Identifiable, ObservableObject {
     var selected: Bool
     var customIcon: String?
     var track: GPXTrack?
+    var groupId: String?
+    var groupName: String?
+    var groupIcon: String?
     
     var durationInMinutes: Double {
         guard let start = startDate, let end = endDate else { return 0 }
@@ -200,7 +206,10 @@ class TimelineObject: Identifiable, ObservableObject {
          extensionToNext: [CLLocationCoordinate2D]? = nil,
          points: [GPXWaypoint] = [], 
          customIcon: String? = nil,
-         track: GPXTrack? = nil) { 
+         track: GPXTrack? = nil,
+         groupId: String? = nil,
+         groupName: String? = nil,
+         groupIcon: String? = nil) { 
         self.type = type
         self.startDate = startDate
         self.endDate = endDate
@@ -218,6 +227,9 @@ class TimelineObject: Identifiable, ObservableObject {
         self.selected = false
         self.customIcon = customIcon
         self.track = track
+        self.groupId = groupId
+        self.groupName = groupName
+        self.groupIcon = groupIcon
         var resolvedTZ: TimeZone? = nil
         
         var foundOffset: Int? = nil
@@ -742,15 +754,46 @@ extension TimelineObject {
     }
 }
 
+struct GPXGroupDefinition: Codable, Equatable, Hashable, Identifiable {
+    let id: String
+    var name: String?
+    var icon: String?
+}
+
+enum TimelineGroupSource: Equatable, Hashable {
+    case saved(groupId: String, name: String?, icon: String?)
+    case automatic
+
+    var isSaved: Bool {
+        if case .saved = self { return true }
+        return false
+    }
+
+    var savedGroupId: String? {
+        if case .saved(let groupId, _, _) = self { return groupId }
+        return nil
+    }
+
+    var savedGroupName: String? {
+        if case .saved(_, let name, _) = self { return name }
+        return nil
+    }
+
+    var savedGroupIcon: String? {
+        if case .saved(_, _, let icon) = self { return icon }
+        return nil
+    }
+}
+
 enum TimelineDisplayItem: Identifiable {
     case single(TimelineObject)
-    case groupHeader(id: String, uuid: UUID, items: [TimelineObject], isExpanded: Bool)
+    case groupHeader(id: String, uuid: UUID, source: TimelineGroupSource, items: [TimelineObject], isExpanded: Bool)
     case groupChild(TimelineObject)
 
     var id: String {
         switch self {
         case .single(let obj): return "s-\(obj.stableId)"
-        case .groupHeader(let id, _, _, _): return "g-\(id)"
+        case .groupHeader(let id, _, _, _, _): return "g-\(id)"
         case .groupChild(let obj): return "c-\(obj.stableId)"
         }
     }

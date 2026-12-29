@@ -20,6 +20,8 @@ struct ContentView: View {
     @State private var cameraPosition: MapCameraPosition = MapCameraPosition.region(MKCoordinateRegion(center: CLLocationCoordinate2D(latitude: 0, longitude: 0), span: MKCoordinateSpan(latitudeDelta: 180, longitudeDelta: 360)))
     @State private var minDate: Date = Calendar.autoupdatingCurrent.startOfDay(for: Date())
     @State private var maxDate: Date = Calendar.autoupdatingCurrent.startOfDay(for: Date())
+    @State private var availableDayKeys: Set<String> = []
+    @State private var showCalendarPicker = false
     @State private var lastBackgroundTime: Date? = nil
     @State private var timelineObjects: [TimelineObject] = []
     @State private var selectedTimelineObjectID: UUID?
@@ -40,7 +42,6 @@ struct ContentView: View {
     // Edit mode state
     @State private var isEditMode: Bool = false
     @State private var selectedEditItems: Set<UUID> = []
-    @State private var savedGroupingMinutes: Double = 0
     @State private var showDeleteConfirmation = false
     @State private var showMergeError = false
     @State private var mergeErrorMessage = ""
@@ -57,6 +58,7 @@ struct ContentView: View {
     @State private var editingTrackFromNotification: TimelineObject? = nil
     @State private var notificationEditFileDate: Date = Date()
     @State private var mergeItemsContiguous: Bool = true
+    @State private var groupEditorContext: GroupEditorContext? = nil
 
     let defaults = UserDefaults.standard
     let calendar = Calendar.current
@@ -153,8 +155,6 @@ struct ContentView: View {
                                     .contentShape(Rectangle())
                                     .foregroundColor(groupingMinutes > 0 ? .orange : .blue)
                             }
-                            .disabled(isEditMode)
-                            .opacity(isEditMode ? 0.4 : 1)
 
                             Button(action: {
                                 toggleEditMode()
@@ -193,10 +193,19 @@ struct ContentView: View {
                                     .frame(minWidth: 100)
                                     .multilineTextAlignment(.center)
                             } else {
-                                DatePicker("", selection: $selectedDate, in: minDayStart...max(minDayStart, maxDayStart), displayedComponents: .date)
-                                    .fixedSize()
-                                    .labelsHidden()
-                                    .id("\(minDayStart.timeIntervalSince1970)-\(maxDayStart.timeIntervalSince1970)")
+                                Button(action: {
+                                    showCalendarPicker = true
+                                }) {
+                                    Text(selectedDate, format: .dateTime.day().month(.abbreviated).year())
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundColor(.primary)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(Color(.tertiarySystemFill))
+                                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Select date")
                             }
                             
                             Button(action: {
@@ -240,7 +249,7 @@ struct ContentView: View {
                         }
                         .padding(.horizontal, 8)
                         .padding(.vertical, 5)
-                        if showGroupingSlider && !isEditMode {
+                        if showGroupingSlider {
                             HStack(spacing: 8) {
                                 Image(systemName: "line.3.horizontal")
                                     .foregroundColor(.secondary)
@@ -267,7 +276,7 @@ struct ContentView: View {
                             scrollPositions: $scrollPositions,
                             minDate: minDate,
                             maxDate: maxDate,
-                            groupingMinutes: isEditMode ? 0 : groupingMinutes,
+                            groupingMinutes: groupingMinutes,
                             onRefresh: refreshData,
                             onSelectItem: { item in
                                 selectedTimelineObjectID = item.id
@@ -287,10 +296,11 @@ struct ContentView: View {
 
                         // Bottom action bar for edit mode
                         if isEditMode && !selectedEditItems.isEmpty {
-                            HStack(spacing: 16) {
+                            HStack(spacing: 10) {
                                 let isSingleItem = selectedEditItems.count == 1
                                 let selectedItem = isSingleItem ? timelineObjects.first(where: { $0.id == selectedEditItems.first }) : nil
                                 let canConvert = selectedItem?.type == .track
+                                let singleItemInGroup = !(selectedItem?.groupId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
 
                                 if isSingleItem, let selectedItem {
                                     if canConvert {
@@ -327,6 +337,23 @@ struct ContentView: View {
                                         .foregroundColor(.white)
                                         .clipShape(RoundedRectangle(cornerRadius: 10))
                                     }
+
+                                    if singleItemInGroup {
+                                        Button(action: {
+                                            performRemoveFromGroup(items: [selectedItem], forDate: selectedDate)
+                                        }) {
+                                            VStack {
+                                                Image(systemName: "rectangle.stack.badge.minus")
+                                                Text("Ungroup")
+                                                    .font(.caption)
+                                            }
+                                            .frame(maxWidth: .infinity)
+                                            .padding(.vertical, 8)
+                                            .background(Color.indigo)
+                                            .foregroundColor(.white)
+                                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                                        }
+                                    }
                                     
                                     Button(action: {
                                         pendingActionSnapshotItems = [selectedItem]
@@ -338,21 +365,33 @@ struct ContentView: View {
                                             Text("Delete")
                                                 .font(.caption)
                                         }
-                                        .frame(maxWidth: canConvert ? 60 : .infinity)
+                                        .frame(maxWidth: (canConvert || singleItemInGroup) ? 62 : .infinity)
                                         .padding(.vertical, 8)
                                         .background(Color.red)
                                         .foregroundColor(.white)
                                         .clipShape(RoundedRectangle(cornerRadius: 10))
                                     }
                                 } else {
+                                    let selectedItems = timelineObjects.filter { selectedEditItems.contains($0.id) }
+                                    let isContiguousSelection = MergeHelpers.areItemsContiguous(
+                                        selectedIDs: selectedEditItems,
+                                        allItems: timelineObjects
+                                    )
+                                    let selectedGroupIds = Set(
+                                        selectedItems
+                                            .compactMap { $0.groupId?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                                            .filter { !$0.isEmpty }
+                                    )
+                                    let allInSameSavedGroup = selectedGroupIds.count == 1 && selectedItems.allSatisfy {
+                                        !($0.groupId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                                    }
+                                    let sharedSavedGroupId = allInSameSavedGroup ? selectedGroupIds.first : nil
+                                    let anyInSavedGroup = !selectedGroupIds.isEmpty
+
                                     Button(action: {
-                                        let snapshot = timelineObjects.filter { selectedEditItems.contains($0.id) }
-                                        pendingActionSnapshotItems = snapshot
+                                        pendingActionSnapshotItems = selectedItems
                                         pendingActionFileDate = selectedDate
-                                        mergeItemsContiguous = MergeHelpers.areItemsContiguous(
-                                            selectedIDs: selectedEditItems,
-                                            allItems: timelineObjects
-                                        )
+                                        mergeItemsContiguous = isContiguousSelection
                                         showMergeTypePicker = true
                                     }) {
                                         VStack {
@@ -368,8 +407,93 @@ struct ContentView: View {
                                     }
                                     .disabled(selectedEditItems.count < 2)
 
+                                    if let groupId = sharedSavedGroupId {
+                                        let currentName = selectedItems.compactMap(\.groupName).first(where: { !$0.isEmpty }) ?? ""
+                                        let currentIcon = selectedItems.compactMap(\.groupIcon).first(where: { !$0.isEmpty }) ?? ""
+
+                                        Button(action: {
+                                            groupEditorContext = GroupEditorContext(
+                                                existingGroupId: groupId,
+                                                items: selectedItems,
+                                                fileDate: selectedDate,
+                                                initialName: currentName,
+                                                initialIcon: currentIcon
+                                            )
+                                        }) {
+                                            VStack {
+                                                Image(systemName: "folder.badge.gearshape")
+                                                Text("Edit Group")
+                                                    .font(.caption)
+                                                    .lineLimit(1)
+                                                    .minimumScaleFactor(0.85)
+                                            }
+                                            .frame(maxWidth: .infinity)
+                                            .padding(.vertical, 8)
+                                            .background(Color.teal)
+                                            .foregroundColor(.white)
+                                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                                        }
+
+                                        Button(action: {
+                                            performRemoveFromGroup(items: selectedItems, forDate: selectedDate)
+                                        }) {
+                                            VStack {
+                                                Image(systemName: "rectangle.stack.badge.minus")
+                                                Text("Ungroup")
+                                                    .font(.caption)
+                                            }
+                                            .frame(maxWidth: .infinity)
+                                            .padding(.vertical, 8)
+                                            .background(Color.indigo)
+                                            .foregroundColor(.white)
+                                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                                        }
+                                    } else if anyInSavedGroup {
+                                        Button(action: {
+                                            performRemoveFromGroup(items: selectedItems, forDate: selectedDate)
+                                        }) {
+                                            VStack {
+                                                Image(systemName: "rectangle.stack.badge.minus")
+                                                Text("Ungroup")
+                                                    .font(.caption)
+                                            }
+                                            .frame(maxWidth: .infinity)
+                                            .padding(.vertical, 8)
+                                            .background(Color.indigo)
+                                            .foregroundColor(.white)
+                                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                                        }
+                                    } else {
+                                        Button(action: {
+                                            if !isContiguousSelection {
+                                                mergeErrorMessage = "Select contiguous items to save them as a group."
+                                                showMergeError = true
+                                            } else {
+                                                groupEditorContext = GroupEditorContext(
+                                                    existingGroupId: nil,
+                                                    items: selectedItems,
+                                                    fileDate: selectedDate,
+                                                    initialName: TimelineGroupBuilder.suggestedGroupName(for: selectedItems),
+                                                    initialIcon: ""
+                                                )
+                                            }
+                                        }) {
+                                            VStack {
+                                                Image(systemName: "rectangle.stack.badge.plus")
+                                                Text("Group")
+                                                    .font(.caption)
+                                            }
+                                            .frame(maxWidth: .infinity)
+                                            .padding(.vertical, 8)
+                                            .background(isContiguousSelection ? Color.indigo : Color.gray.opacity(0.6))
+                                            .foregroundColor(.white)
+                                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                                        }
+                                        .disabled(selectedEditItems.count < 2)
+                                    }
+
                                     Button(action: {
-                                        pendingActionSnapshotItems = timelineObjects.filter { selectedEditItems.contains($0.id) }
+                                        pendingActionSnapshotItems = selectedItems
                                         pendingActionFileDate = selectedDate
                                         showDeleteConfirmation = true
                                     }) {
@@ -378,7 +502,7 @@ struct ContentView: View {
                                             Text("Delete")
                                                 .font(.caption)
                                         }
-                                        .frame(maxWidth: .infinity)
+                                        .frame(maxWidth: 62)
                                         .padding(.vertical, 8)
                                         .background(Color.red)
                                         .foregroundColor(.white)
@@ -433,12 +557,15 @@ struct ContentView: View {
                 scrollPositions.removeAll()
                 showSettings = false
                 showOrganizePrompt = false
+                showCalendarPicker = false
+                groupEditorContext = nil
                 pendingSplitItem = nil
                 showMergeTypePicker = false
                 showMergeVisitLocationPicker = false
                 exitEditMode()
                 refreshData()
                 centerAllData()
+                WidgetSnapshotManager.shared.refreshTodayFromDiskIfNeeded()
                 logContentSnapshot("After handling loadTodayData notification")
                 LogManager.shared.logData(context: "ContentView", content: "✅ Completed loading today's data.", verbosity: 1)
             }
@@ -446,6 +573,7 @@ struct ContentView: View {
         .onAppear {
             _ = FileManagerUtil.shared
             logContentSnapshot("ContentView appeared")
+            WidgetSnapshotManager.shared.refreshTodayFromDiskIfNeeded()
             let handledNotification = checkPendingNotification()
             if !handledNotification {
                 refreshData()
@@ -545,6 +673,22 @@ struct ContentView: View {
             Button("Cancel", role: .cancel) { }
         } message: {
             Text("This will permanently delete the selected items. A backup will be created first.")
+        }
+        .sheet(isPresented: $showCalendarPicker) {
+            AvailableDaysCalendarSheet(
+                selectedDate: $selectedDate,
+                minDate: minDate,
+                maxDate: maxDate,
+                availableDayKeys: availableDayKeys
+            )
+            .presentationDetents([.fraction(0.66), .large])
+            .presentationDragIndicator(.visible)
+        }
+        .sheet(item: $groupEditorContext) { context in
+            EditGroupSheet(context: context) { newName, newIcon in
+                commitGroupEdit(context: context, name: newName, icon: newIcon)
+            }
+            .presentationDetents([.medium])
         }
         .errorBanner(isPresented: $showMergeError, message: mergeErrorMessage)
         .errorBanner(isPresented: $showSaveError, message: saveErrorMessage)
@@ -797,7 +941,8 @@ struct ContentView: View {
     
     private func refreshDateRangeOnly() {
         let cal = Calendar.autoupdatingCurrent
-        GPXManager.shared.getDateRange { earliest, latest in
+        GPXManager.shared.getAvailableDates { availableKeys, earliest, latest in
+            self.availableDayKeys = availableKeys
             if let earliestDate = earliest, let latestDate = latest {
                 let normEarliest = cal.startOfDay(for: earliestDate)
                 let normLatest = max(cal.startOfDay(for: latestDate), cal.startOfDay(for: self.selectedDate))
@@ -814,7 +959,8 @@ struct ContentView: View {
         let startedAt = Date()
         logContentSnapshot("refreshData started for \(requestedDate)")
         updateCurrentGpxShareURL()
-        GPXManager.shared.getDateRange { earliest, latest in
+        GPXManager.shared.getAvailableDates { availableKeys, earliest, latest in
+            self.availableDayKeys = availableKeys
             if let earliestDate = earliest, let latestDate = latest {
                 let normEarliest = cal.startOfDay(for: earliestDate)
                 let normLatest = cal.startOfDay(for: latestDate)
@@ -823,7 +969,7 @@ struct ContentView: View {
                 TimelineDataStore.shared.maintainThreeDayBuffer(for: cal.startOfDay(for: self.selectedDate), minDate: self.minDate, maxDate: self.maxDate)
                 LogManager.shared.logData(
                     context: "ContentView",
-                    content: "Date range refreshed for \(requestedDate). minDate=\(earliestDate), maxDate=\(latestDate)",
+                    content: "Date range refreshed for \(requestedDate). availableDays=\(availableKeys.count), minDate=\(earliestDate), maxDate=\(latestDate)",
                     verbosity: 5
                 )
             } else {
@@ -965,6 +1111,70 @@ struct ContentView: View {
         currentGpxShareURL = FileManager.default.fileExists(atPath: resolvedURL.path) ? resolvedURL : nil
     }
 
+    // MARK: - Group Actions (Edit Mode: Save, Edit Metadata, Ungroup)
+
+    private func commitGroupEdit(context: GroupEditorContext, name: String?, icon: String?) {
+        let targetDate = context.fileDate
+
+        if let groupId = context.existingGroupId {
+            GPXManager.shared.updateSavedGroupMetadata(
+                groupId: groupId,
+                newName: name,
+                newIcon: icon,
+                forDate: targetDate
+            ) { success in
+                DispatchQueue.main.async {
+                    self.exitEditMode()
+                    if !success {
+                        self.mergeErrorMessage = "Failed to update group details in GPX file."
+                        self.showMergeError = true
+                    }
+                    TimelineDataStore.shared.invalidate(for: targetDate)
+                    self.refreshData()
+                }
+            }
+        } else {
+            guard context.items.count >= 2 else { return }
+            let (waypoints, tracks) = MergeHelpers.collectItemsForDeletion(from: context.items)
+            let newGroupId = String(UUID().uuidString.prefix(8))
+            GPXManager.shared.updateGroupMembership(
+                groupId: newGroupId,
+                groupName: name,
+                groupIcon: icon,
+                waypoints: waypoints,
+                tracks: tracks,
+                forDate: targetDate
+            ) { success in
+                DispatchQueue.main.async {
+                    self.exitEditMode()
+                    if !success {
+                        self.mergeErrorMessage = "Failed to save group into GPX file."
+                        self.showMergeError = true
+                    }
+                    TimelineDataStore.shared.invalidate(for: targetDate)
+                    self.refreshData()
+                }
+            }
+        }
+    }
+
+    private func performRemoveFromGroup(items: [TimelineObject], forDate date: Date) {
+        let groupedItems = items.filter { !($0.groupId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) }
+        guard !groupedItems.isEmpty else { return }
+        let (waypoints, tracks) = MergeHelpers.collectItemsForDeletion(from: groupedItems)
+        GPXManager.shared.removeItemsFromGroup(waypoints: waypoints, tracks: tracks, forDate: date) { success in
+            DispatchQueue.main.async {
+                self.exitEditMode()
+                if !success {
+                    self.mergeErrorMessage = "Failed to ungroup selected item(s) in GPX file."
+                    self.showMergeError = true
+                }
+                TimelineDataStore.shared.invalidate(for: date)
+                self.refreshData()
+            }
+        }
+    }
+
     // MARK: - Edit Mode
 
     private func toggleEditMode() {
@@ -1100,6 +1310,8 @@ struct ContentView: View {
         let targetDay = cal.startOfDay(for: targetDate)
         showSettings = false
         showOrganizePrompt = false
+        showCalendarPicker = false
+        groupEditorContext = nil
         showMergeTypePicker = false
         showMergeVisitLocationPicker = false
         pendingSplitItem = nil

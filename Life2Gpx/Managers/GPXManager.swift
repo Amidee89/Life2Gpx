@@ -14,6 +14,9 @@ class GPXManager {
     private let comparisonConfidenceLevel = 4
     private let ioQueue = DispatchQueue(label: "com.DeltaCygniLabs.Life2Gpx.gpxmanager", qos: .userInitiated)
     private let ioQueueKey = DispatchSpecificKey<Bool>()
+    /// Serialized on `ioQueue`: caches `<gpx><extensions>` per day (`yyyy-MM-dd`) so root-level
+    /// metadata like `<TimelineGroups>` is preserved across all saves (GPS appends, edits, merges).
+    private var rootExtensionsCache: [String: GPXExtensions] = [:]
 
     private static let fileDateFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -150,7 +153,13 @@ class GPXManager {
         }
     }
 
-    private func _saveLocationDataSync(_ waypoints: [GPXWaypoint], tracks: [GPXTrack], forDate date: Date, createBackup: Bool) -> Bool {
+    private func _saveLocationDataSync(
+        _ waypoints: [GPXWaypoint],
+        tracks: [GPXTrack],
+        forDate date: Date,
+        createBackup: Bool,
+        rootGroupsOverride: [GPXGroupDefinition]? = nil
+    ) -> Bool {
         let dateStr = dateString(for: date)
         let fileName = "\(dateStr).gpx"
         let fileURL = self.fileURL(forDate: date)
@@ -163,6 +172,32 @@ class GPXManager {
         let gpx = GPXRoot(creator: "Life2Gpx App")
         filteredWaypoints.forEach { gpx.add(waypoint: $0) }
         filteredTracks.forEach { gpx.add(track: $0) }
+
+        let referencedIds = GPXUtils.referencedGroupIds(in: filteredWaypoints, tracks: filteredTracks)
+        let existingRootExt = rootExtensionsCache[dateStr]
+        let finalRootExt: GPXExtensions?
+        if let rootGroupsOverride {
+            finalRootExt = GPXUtils.updatingRootExtensions(
+                existingRootExt,
+                groups: rootGroupsOverride,
+                referencedGroupIds: referencedIds
+            )
+        } else if let existingRootExt {
+            let existingGroups = Array(GPXUtils.parseRootGroups(from: existingRootExt).values)
+            finalRootExt = GPXUtils.updatingRootExtensions(
+                existingRootExt,
+                groups: existingGroups,
+                referencedGroupIds: referencedIds
+            )
+        } else {
+            finalRootExt = nil
+        }
+        gpx.extensions = finalRootExt
+        if let finalRootExt {
+            rootExtensionsCache[dateStr] = GPXUtils.deepCopyRootExtensions(finalRootExt)
+        } else {
+            rootExtensionsCache.removeValue(forKey: dateStr)
+        }
 
         do {
             let fileManager = FileManager.default
@@ -179,6 +214,14 @@ class GPXManager {
             let gpxString = gpx.gpx()
             try gpxString.write(to: fileURL, atomically: true, encoding: .utf8)
             LogManager.shared.logData(context: "GPXManager", content: "GPX data saved successfully to \(fileName).", verbosity: 3)
+            if Calendar.autoupdatingCurrent.isDateInToday(date) {
+                WidgetSnapshotManager.shared.publishFromGPX(
+                    waypoints: filteredWaypoints,
+                    tracks: filteredTracks,
+                    forDate: date,
+                    forceReload: createBackup
+                )
+            }
             return true
         } catch {
             print("Error writing GPX file: \(error)")
@@ -212,7 +255,27 @@ class GPXManager {
         }
     }
 
+    /// Loads waypoints, tracks, and root-level `<TimelineGroups>` definitions off the main thread.
+    func loadFileWithGroupsOffMain(
+        forDate date: Date,
+        completion: @escaping ([GPXWaypoint], [GPXTrack], [String: GPXGroupDefinition]) -> Void
+    ) {
+        ioQueue.async { [weak self] in
+            guard let self = self else {
+                completion([], [], [:])
+                return
+            }
+            let (waypoints, tracks, rootGroups) = self._loadFileWithGroupsSync(forDate: date)
+            completion(waypoints, tracks, rootGroups)
+        }
+    }
+
     private func _loadFileSync(forDate date: Date) -> ([GPXWaypoint], [GPXTrack]) {
+        let (waypoints, tracks, _) = _loadFileWithGroupsSync(forDate: date)
+        return (waypoints, tracks)
+    }
+
+    private func _loadFileWithGroupsSync(forDate date: Date) -> ([GPXWaypoint], [GPXTrack], [String: GPXGroupDefinition]) {
         let dateStr = dateString(for: date)
         let fileName = "\(dateStr).gpx"
         let fileURL = self.resolvedFileURL(forDate: date)
@@ -226,19 +289,28 @@ class GPXManager {
             diagnosticsSignposter.endInterval("GPX parse", state)
             let executionTime = Date().timeIntervalSince(startTime)
             ResourceTracker.shared.logResourceEvent(context: "GPXLoad", executionTime: executionTime)
+            rootExtensionsCache.removeValue(forKey: dateStr)
             LogManager.shared.logData(context: "GPXManager", content: "Failed to load or parse GPX file: \(fileName). Returning empty data.", verbosity: 2)
-            return ([], [])
+            return ([], [], [:])
         }
         diagnosticsSignposter.endInterval("GPX parse", state)
         let executionTime = Date().timeIntervalSince(startTime)
         ResourceTracker.shared.logResourceEvent(context: "GPXLoad", executionTime: executionTime)
+
+        if let rootExt = gpx.extensions, !rootExt.children.isEmpty {
+            rootExtensionsCache[dateStr] = GPXUtils.deepCopyRootExtensions(rootExt)
+        } else {
+            rootExtensionsCache.removeValue(forKey: dateStr)
+        }
+        let rootGroups = GPXUtils.parseRootGroups(from: gpx.extensions)
+
         let cleanedTracks = GPXUtils.pruneEmptySegmentsAndTracks(gpx.tracks)
         let droppedEmptyTracks = gpx.tracks.count - cleanedTracks.count
         if droppedEmptyTracks > 0 {
             LogManager.shared.logData(context: "GPXManager", content: "Skipped \(droppedEmptyTracks) empty 0-point track(s) while loading \(fileName).", verbosity: 3)
         }
-        LogManager.shared.logData(context: "GPXManager", content: "Successfully loaded and parsed GPX file: \(fileName). Waypoints: \(gpx.waypoints.count), Tracks: \(cleanedTracks.count)", verbosity: 3)
-        return (gpx.waypoints, cleanedTracks)
+        LogManager.shared.logData(context: "GPXManager", content: "Successfully loaded and parsed GPX file: \(fileName). Waypoints: \(gpx.waypoints.count), Tracks: \(cleanedTracks.count), RootGroups: \(rootGroups.count)", verbosity: 3)
+        return (gpx.waypoints, cleanedTracks, rootGroups)
     }
 
     /// Canonical path for new writes: Gpx/year/yyyy-MM-dd.gpx
@@ -274,52 +346,67 @@ class GPXManager {
         return exists
     }
     func getDateRange(completion: @escaping (Date?, Date?) -> Void) {
+        getAvailableDates { _, earliest, latest in
+            completion(earliest, latest)
+        }
+    }
+
+    /// Scans `Gpx/<YYYY>/*.gpx` and root legacy `*.gpx` off the main thread, returning the set of
+    /// available `"yyyy-MM-dd"` day keys plus earliest and latest recorded dates.
+    func getAvailableDates(completion: @escaping (Set<String>, Date?, Date?) -> Void) {
         ioQueue.async { [weak self] in
             guard let self = self else {
-                DispatchQueue.main.async { completion(nil, nil) }
+                DispatchQueue.main.async { completion([], nil, nil) }
                 return
             }
-            LogManager.shared.logData(context: "GPXManager", content: "Getting date range from Gpx directory.", verbosity: 4)
+            LogManager.shared.logData(context: "GPXManager", content: "Scanning available GPX dates.", verbosity: 4)
             let fileManager = FileManager.default
             let documentsURL = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first!
             let gpxBaseURL = documentsURL.appendingPathComponent("Gpx")
-            
+
             var allDates: [Date] = []
-            
+            var availableKeys = Set<String>()
+
+            func recordFile(_ file: URL) {
+                guard file.pathExtension.lowercased() == "gpx" else { return }
+                let key = file.deletingPathExtension().lastPathComponent
+                if let date = self.dateFromFileName(key) {
+                    availableKeys.insert(key)
+                    allDates.append(date)
+                }
+            }
+
             if let yearFolders = try? fileManager.contentsOfDirectory(at: gpxBaseURL, includingPropertiesForKeys: nil, options: .skipsHiddenFiles) {
                 for yearFolder in yearFolders {
                     var isDir: ObjCBool = false
                     fileManager.fileExists(atPath: yearFolder.path, isDirectory: &isDir)
                     guard isDir.boolValue else { continue }
-                    
+                    // Skip non-year folders like "Duplicates"
+                    let folderName = yearFolder.lastPathComponent
+                    guard folderName.count == 4, Int(folderName) != nil else { continue }
+
                     if let files = try? fileManager.contentsOfDirectory(at: yearFolder, includingPropertiesForKeys: nil, options: .skipsHiddenFiles) {
-                        for file in files where file.pathExtension.lowercased() == "gpx" {
-                            let dateString = file.deletingPathExtension().lastPathComponent
-                            if let date = self.dateFromFileName(dateString) {
-                                allDates.append(date)
-                            }
+                        for file in files {
+                            recordFile(file)
                         }
                     }
                 }
             }
-            
+
             // Also check root for legacy files that haven't been organized yet
             if let rootFiles = try? fileManager.contentsOfDirectory(at: documentsURL, includingPropertiesForKeys: nil, options: .skipsHiddenFiles) {
-                for file in rootFiles where file.pathExtension.lowercased() == "gpx" {
-                    let dateString = file.deletingPathExtension().lastPathComponent
-                    if let date = self.dateFromFileName(dateString) {
-                        allDates.append(date)
-                    }
+                for file in rootFiles {
+                    recordFile(file)
                 }
             }
 
-            LogManager.shared.logData(context: "GPXManager", content: "Found \(allDates.count) potential date files.", verbosity: 4)
+            LogManager.shared.logData(context: "GPXManager", content: "Found \(availableKeys.count) available GPX days.", verbosity: 4)
             let sortedDates = allDates.sorted()
             let earliestDate = sortedDates.first
             let latestDate = sortedDates.last
 
             DispatchQueue.main.async {
-                completion(earliestDate, latestDate)
+                completion(availableKeys, earliestDate, latestDate)
             }
         }
     }
@@ -735,6 +822,254 @@ class GPXManager {
             let success = self._saveLocationDataSync(fileWaypoints, tracks: fileTracks, forDate: date, createBackup: createBackup)
             LogManager.shared.logData(context: "GPXManager", content: "Replace items with multiple completed. Waypoints: \(fileWaypoints.count), Tracks: \(fileTracks.count)", verbosity: 3)
             DispatchQueue.main.async { completion?(success) }
+        }
+    }
+
+    // MARK: - Persistent GPX Groups
+
+    /// Assigns `<GroupId>` on the specified waypoints and tracks and stores group metadata (`Name`, `Icon`)
+    /// at the GPX root level (`<gpx><extensions><TimelineGroups>`).
+    func updateGroupMembership(
+        groupId: String?,
+        groupName: String?,
+        groupIcon: String? = nil,
+        waypoints targetWaypoints: [GPXWaypoint],
+        tracks targetTracks: [GPXTrack],
+        forDate date: Date,
+        completion: ((Bool) -> Void)? = nil
+    ) {
+        ioQueue.async { [weak self] in
+            guard let self = self else {
+                DispatchQueue.main.async { completion?(false) }
+                return
+            }
+            let (fileWaypoints, fileTracks, existingGroups) = self._loadFileWithGroupsSync(forDate: date)
+            var matchedCount = 0
+
+            let trimmedId = groupId?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectiveId = (trimmedId?.isEmpty == false) ? trimmedId : nil
+
+            for targetWp in targetWaypoints {
+                if let idx = fileWaypoints.firstIndex(where: { GPXUtils.arePointsTheSame($0, targetWp, confidenceLevel: self.comparisonConfidenceLevel) }) {
+                    // Store only GroupId on the item; Name & Icon live in root <TimelineGroups>
+                    GPXUtils.setGroup(id: effectiveId, name: nil, for: fileWaypoints[idx])
+                    matchedCount += 1
+                }
+            }
+
+            for targetTrack in targetTracks {
+                if let idx = fileTracks.firstIndex(where: { GPXUtils.areTracksTheSame($0, targetTrack, confidenceLevel: self.comparisonConfidenceLevel) }) {
+                    GPXUtils.setGroup(id: effectiveId, name: nil, for: fileTracks[idx])
+                    matchedCount += 1
+                }
+            }
+
+            guard matchedCount > 0 else {
+                LogManager.shared.logData(context: "GPXManager", content: "updateGroupMembership matched 0 items; skipping write.", verbosity: 2)
+                DispatchQueue.main.async { completion?(false) }
+                return
+            }
+
+            var updatedGroups = existingGroups
+            self.cleanupOrphanGroups(in: fileWaypoints, tracks: fileTracks, groups: &updatedGroups)
+
+            if let effectiveId {
+                let trimmedName = groupName?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let trimmedIcon = groupIcon?.trimmingCharacters(in: .whitespacesAndNewlines)
+                updatedGroups[effectiveId] = GPXGroupDefinition(
+                    id: effectiveId,
+                    name: (trimmedName?.isEmpty == false) ? trimmedName : nil,
+                    icon: (trimmedIcon?.isEmpty == false) ? trimmedIcon : nil
+                )
+            }
+
+            let success = self._saveLocationDataSync(
+                fileWaypoints,
+                tracks: fileTracks,
+                forDate: date,
+                createBackup: true,
+                rootGroupsOverride: Array(updatedGroups.values)
+            )
+            DispatchQueue.main.async { completion?(success) }
+        }
+    }
+
+    /// Removes ONLY the specified waypoints and tracks from whatever saved group(s) they belong to.
+    /// If any affected group drops to fewer than 2 remaining members, automatically ungroups the lone survivor
+    /// and removes the group definition from `<gpx><extensions><TimelineGroups>`.
+    func removeItemsFromGroup(
+        waypoints targetWaypoints: [GPXWaypoint],
+        tracks targetTracks: [GPXTrack],
+        forDate date: Date,
+        completion: ((Bool) -> Void)? = nil
+    ) {
+        updateGroupMembership(
+            groupId: nil,
+            groupName: nil,
+            groupIcon: nil,
+            waypoints: targetWaypoints,
+            tracks: targetTracks,
+            forDate: date,
+            completion: completion
+        )
+    }
+
+    /// Updates the name and icon of a saved group in `<gpx><extensions><TimelineGroups>`
+    /// (and strips any legacy per-item `<GroupName>` tags so root metadata is the single source of truth).
+    func updateSavedGroupMetadata(
+        groupId: String,
+        newName: String?,
+        newIcon: String?,
+        forDate date: Date,
+        completion: ((Bool) -> Void)? = nil
+    ) {
+        let trimmedTarget = groupId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTarget.isEmpty else {
+            DispatchQueue.main.async { completion?(false) }
+            return
+        }
+        ioQueue.async { [weak self] in
+            guard let self = self else {
+                DispatchQueue.main.async { completion?(false) }
+                return
+            }
+            let (fileWaypoints, fileTracks, existingGroups) = self._loadFileWithGroupsSync(forDate: date)
+            var foundAny = false
+
+            for wp in fileWaypoints where GPXUtils.groupInfo(for: wp)?.id == trimmedTarget {
+                GPXUtils.setGroup(id: trimmedTarget, name: nil, for: wp)
+                foundAny = true
+            }
+            for track in fileTracks where GPXUtils.groupInfo(for: track)?.id == trimmedTarget {
+                GPXUtils.setGroup(id: trimmedTarget, name: nil, for: track)
+                foundAny = true
+            }
+
+            guard foundAny else {
+                DispatchQueue.main.async { completion?(false) }
+                return
+            }
+
+            var updatedGroups = existingGroups
+            let trimmedName = newName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedIcon = newIcon?.trimmingCharacters(in: .whitespacesAndNewlines)
+            updatedGroups[trimmedTarget] = GPXGroupDefinition(
+                id: trimmedTarget,
+                name: (trimmedName?.isEmpty == false) ? trimmedName : nil,
+                icon: (trimmedIcon?.isEmpty == false) ? trimmedIcon : nil
+            )
+
+            let success = self._saveLocationDataSync(
+                fileWaypoints,
+                tracks: fileTracks,
+                forDate: date,
+                createBackup: true,
+                rootGroupsOverride: Array(updatedGroups.values)
+            )
+            DispatchQueue.main.async { completion?(success) }
+        }
+    }
+
+    /// Backwards-compatible convenience wrapper to rename a saved group while preserving its icon.
+    func renameSavedGroup(
+        groupId: String,
+        newName: String?,
+        forDate date: Date,
+        completion: ((Bool) -> Void)? = nil
+    ) {
+        ioQueue.async { [weak self] in
+            guard let self = self else {
+                DispatchQueue.main.async { completion?(false) }
+                return
+            }
+            let (_, _, existingGroups) = self._loadFileWithGroupsSync(forDate: date)
+            let currentIcon = existingGroups[groupId.trimmingCharacters(in: .whitespacesAndNewlines)]?.icon
+            self.updateSavedGroupMetadata(
+                groupId: groupId,
+                newName: newName,
+                newIcon: currentIcon,
+                forDate: date,
+                completion: completion
+            )
+        }
+    }
+
+    /// Clears `<GroupId>` and `<GroupName>` from every item in `groupId` and removes its root `<Group>` definition.
+    func ungroupSavedGroup(
+        groupId: String,
+        forDate date: Date,
+        completion: ((Bool) -> Void)? = nil
+    ) {
+        let trimmedTarget = groupId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTarget.isEmpty else {
+            DispatchQueue.main.async { completion?(false) }
+            return
+        }
+        ioQueue.async { [weak self] in
+            guard let self = self else {
+                DispatchQueue.main.async { completion?(false) }
+                return
+            }
+            let (fileWaypoints, fileTracks, existingGroups) = self._loadFileWithGroupsSync(forDate: date)
+            var changed = false
+            for wp in fileWaypoints where GPXUtils.groupInfo(for: wp)?.id == trimmedTarget {
+                GPXUtils.setGroup(id: nil, name: nil, for: wp)
+                changed = true
+            }
+            for track in fileTracks where GPXUtils.groupInfo(for: track)?.id == trimmedTarget {
+                GPXUtils.setGroup(id: nil, name: nil, for: track)
+                changed = true
+            }
+            guard changed else {
+                DispatchQueue.main.async { completion?(false) }
+                return
+            }
+
+            var updatedGroups = existingGroups
+            updatedGroups.removeValue(forKey: trimmedTarget)
+
+            let success = self._saveLocationDataSync(
+                fileWaypoints,
+                tracks: fileTracks,
+                forDate: date,
+                createBackup: true,
+                rootGroupsOverride: Array(updatedGroups.values)
+            )
+            DispatchQueue.main.async { completion?(success) }
+        }
+    }
+
+    private func cleanupOrphanGroups(
+        in waypoints: [GPXWaypoint],
+        tracks: [GPXTrack],
+        groups: inout [String: GPXGroupDefinition]
+    ) {
+        var counts: [String: Int] = [:]
+        for wp in waypoints {
+            if let id = GPXUtils.groupInfo(for: wp)?.id {
+                counts[id, default: 0] += 1
+            }
+        }
+        for track in tracks {
+            if let id = GPXUtils.groupInfo(for: track)?.id {
+                counts[id, default: 0] += 1
+            }
+        }
+        let orphanIds = Set(counts.filter { $0.value < 2 }.keys)
+        guard !orphanIds.isEmpty else { return }
+
+        for wp in waypoints {
+            if let id = GPXUtils.groupInfo(for: wp)?.id, orphanIds.contains(id) {
+                GPXUtils.setGroup(id: nil, name: nil, for: wp)
+            }
+        }
+        for track in tracks {
+            if let id = GPXUtils.groupInfo(for: track)?.id, orphanIds.contains(id) {
+                GPXUtils.setGroup(id: nil, name: nil, for: track)
+            }
+        }
+        for id in orphanIds {
+            groups.removeValue(forKey: id)
         }
     }
 }

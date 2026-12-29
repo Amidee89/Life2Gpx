@@ -902,7 +902,7 @@ struct TimelineView: View {
     var isEditMode: Bool = false
     @Binding var selectedEditItems: Set<UUID>
 
-    @State private var expandedGroupIDs: Set<UUID> = []
+    @State private var expandedGroupKeys: Set<String> = []
     @State private var photoSheet: TimelinePhotoSheet?
     @State private var editingTimelineObject: TimelineObject?
     @State private var showingEditSheet = false
@@ -924,10 +924,10 @@ struct TimelineView: View {
                     isSelectedDay: isSelected,
                     selectedTimelineObjectID: $selectedTimelineObjectID,
                     scrollPositions: $scrollPositions,
-                    groupingMinutes: isEditMode ? 0 : groupingMinutes,
+                    groupingMinutes: groupingMinutes,
                     isEditMode: isEditMode,
                     selectedEditItems: $selectedEditItems,
-                    expandedGroupIDs: $expandedGroupIDs,
+                    expandedGroupKeys: $expandedGroupKeys,
                     photoStore: photoStore,
                     scenePhase: scenePhase,
                     onRefreshDay: {
@@ -1053,7 +1053,7 @@ struct TimelineDayView: View {
     let groupingMinutes: Double
     let isEditMode: Bool
     @Binding var selectedEditItems: Set<UUID>
-    @Binding var expandedGroupIDs: Set<UUID>
+    @Binding var expandedGroupKeys: Set<String>
     let photoStore: TimelinePhotoStore
     let scenePhase: ScenePhase
     let onRefreshDay: () -> Void
@@ -1130,42 +1130,11 @@ struct TimelineDayView: View {
     }
 
     private var displayItems: [TimelineDisplayItem] {
-        guard groupingMinutes > 0 else {
-            return timelineObjects.map { .single($0) }
-        }
-
-        var result: [TimelineDisplayItem] = []
-        var pendingGroup: [TimelineObject] = []
-
-        func flushGroup() {
-            guard !pendingGroup.isEmpty else { return }
-            if pendingGroup.count == 1 {
-                result.append(.single(pendingGroup[0]))
-            } else {
-                let groupUUID = pendingGroup[0].id
-                let stableGroupID = pendingGroup[0].stableId
-                let isExpanded = expandedGroupIDs.contains(groupUUID)
-                result.append(.groupHeader(id: stableGroupID, uuid: groupUUID, items: pendingGroup, isExpanded: isExpanded))
-                if isExpanded {
-                    for item in pendingGroup {
-                        result.append(.groupChild(item))
-                    }
-                }
-            }
-            pendingGroup = []
-        }
-
-        for item in timelineObjects {
-            if item.durationInMinutes >= groupingMinutes {
-                flushGroup()
-                result.append(.single(item))
-            } else {
-                pendingGroup.append(item)
-            }
-        }
-        flushGroup()
-
-        return result
+        TimelineGroupBuilder.buildDisplayItems(
+            from: timelineObjects,
+            groupingMinutes: groupingMinutes,
+            expandedGroupKeys: expandedGroupKeys
+        )
     }
 
     struct ActivitySummary {
@@ -1422,7 +1391,7 @@ struct TimelineDayView: View {
                     switch item {
                     case .single(let obj):
                         return obj.id == newId
-                    case .groupHeader(_, _, let items, _):
+                    case .groupHeader(_, _, _, let items, _):
                         return items.contains(where: { $0.id == newId })
                     case .groupChild(let obj):
                         return obj.id == newId
@@ -1483,12 +1452,12 @@ struct TimelineDayView: View {
                 updateActiveScrollID()
             }
 
-        case .groupHeader(_, let groupUUID, let items, let isExpanded):
+        case .groupHeader(let stableKey, _, let source, let items, let isExpanded):
             HStack(spacing: 0) {
                 if isEditMode {
                     editModeGroupSelectionCircle(for: items)
                 }
-                groupHeaderRow(groupID: groupUUID, items: items, isExpanded: isExpanded)
+                groupHeaderRow(groupKey: stableKey, source: source, items: items, isExpanded: isExpanded)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             .contentShape(Rectangle())
@@ -1797,7 +1766,27 @@ struct TimelineDayView: View {
     // MARK: - Group Header Row
 
     @ViewBuilder
-    private func groupHeaderRow(groupID: UUID, items: [TimelineObject], isExpanded: Bool) -> some View {
+    private func groupHeaderRow(
+        groupKey: String,
+        source: TimelineGroupSource,
+        items: [TimelineObject],
+        isExpanded: Bool
+    ) -> some View {
+        let totalMeters = items.reduce(0) { $0 + $1.meters }
+        let totalSteps = items.reduce(0) { $0 + $1.steps }
+        let titleText: String = {
+            if case .saved(_, let name, _) = source, let name, !name.isEmpty {
+                return name
+            }
+            return TimelineGroupBuilder.summaryDescription(for: items)
+        }()
+        let customGroupIcon: String? = {
+            if case .saved(_, _, let icon) = source, let icon, !icon.isEmpty {
+                return icon
+            }
+            return nil
+        }()
+
         HStack {
             VStack(alignment: .trailing) {
                 if let startDate = items.first?.startDate {
@@ -1811,35 +1800,58 @@ struct TimelineDayView: View {
             .frame(minWidth: 80, alignment: .trailing)
 
             HStack {
-                Image(systemName: "rectangle.stack")
-                    .foregroundColor(.secondary)
+                if let customGroupIcon {
+                    PlaceIconView(icon: customGroupIcon, fallbackColor: .indigo)
+                } else {
+                    Image(systemName: source.isSaved ? "rectangle.stack.fill" : "rectangle.stack")
+                        .foregroundColor(source.isSaved ? .indigo : .secondary)
+                }
             }
             .frame(width: 35, alignment: .center)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(groupSummary(items))
+                Text(titleText)
+                    .fontWeight(source.isSaved ? .semibold : .regular)
+
+                if totalMeters > 0 || totalSteps > 0 {
+                    HStack(spacing: 8) {
+                        if totalMeters > 0 {
+                            if totalMeters < 1000 {
+                                Text("\(totalMeters) m").font(.footnote)
+                            } else {
+                                Text(String(format: "%.1f km", Double(totalMeters) / 1000.0)).font(.footnote)
+                            }
+                        }
+                        if totalSteps > 0 {
+                            Text("\(totalSteps) steps").font(.footnote)
+                        }
+                    }
+                    .foregroundColor(.secondary)
+                }
+
                 Text("\(items.count) items")
                     .font(.footnote)
                     .foregroundColor(.secondary)
             }
 
-            Spacer()
+            Spacer(minLength: 4)
 
             Button(action: {
                 withAnimation {
-                    if expandedGroupIDs.contains(groupID) {
-                        expandedGroupIDs.remove(groupID)
+                    if expandedGroupKeys.contains(groupKey) {
+                        expandedGroupKeys.remove(groupKey)
                     } else {
-                        expandedGroupIDs.insert(groupID)
+                        expandedGroupKeys.insert(groupKey)
                     }
                 }
             }) {
                 Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
                     .foregroundColor(.blue)
-                    .padding(.trailing, 4)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 6)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(BorderlessButtonStyle())
-            .contentShape(Rectangle())
         }
     }
 
@@ -1902,19 +1914,6 @@ struct TimelineDayView: View {
         components.minute = 59
         components.second = 59
         return Calendar.current.date(from: components) ?? date
-    }
-
-    private func groupSummary(_ items: [TimelineObject]) -> String {
-        let tracks = items.filter { $0.type == .track }.count
-        let stops = items.filter { $0.type == .waypoint }.count
-        var parts: [String] = []
-        if tracks > 0 {
-            parts.append("\(tracks) track\(tracks == 1 ? "" : "s")")
-        }
-        if stops > 0 {
-            parts.append("\(stops) stop\(stops == 1 ? "" : "s")")
-        }
-        return parts.joined(separator: " and ")
     }
 
     // MARK: - Edit Mode Helpers

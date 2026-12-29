@@ -105,6 +105,195 @@ class GPXUtils {
         )
     }
 
+    static func groupInfo(for extensions: GPXExtensions?) -> (id: String, name: String?)? {
+        guard let rawId = extensions?[GPXExtensionKey.groupId.rawValue].text?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawId.isEmpty else {
+            return nil
+        }
+        let rawName = extensions?[GPXExtensionKey.groupName.rawValue].text?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (rawId, (rawName?.isEmpty == false) ? rawName : nil)
+    }
+
+    static func groupInfo(for waypoint: GPXWaypoint) -> (id: String, name: String?)? {
+        groupInfo(for: waypoint.extensions)
+    }
+
+    static func groupInfo(for track: GPXTrack) -> (id: String, name: String?)? {
+        groupInfo(for: track.extensions)
+    }
+
+    static func setGroup(id: String?, name: String?, for waypoint: GPXWaypoint) {
+        var combinedData = [String: String]()
+        if let existing = waypoint.extensions {
+            for child in existing.children {
+                let k = child.name
+                if let v = child.text, !k.isEmpty {
+                    combinedData[k] = v
+                }
+            }
+        }
+        let trimmedId = id?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedName = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if trimmedId.isEmpty {
+            combinedData.removeValue(forKey: GPXExtensionKey.groupId.rawValue)
+            combinedData.removeValue(forKey: GPXExtensionKey.groupName.rawValue)
+        } else {
+            combinedData[GPXExtensionKey.groupId.rawValue] = trimmedId
+            if trimmedName.isEmpty {
+                combinedData.removeValue(forKey: GPXExtensionKey.groupName.rawValue)
+            } else {
+                combinedData[GPXExtensionKey.groupName.rawValue] = trimmedName
+            }
+        }
+
+        if combinedData.isEmpty {
+            waypoint.extensions = nil
+        } else {
+            let newExtensions = GPXExtensions()
+            newExtensions.append(at: nil, contents: combinedData)
+            waypoint.extensions = newExtensions
+        }
+    }
+
+    static func setGroup(id: String?, name: String?, for track: GPXTrack) {
+        let trimmedId = id?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedName = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if trimmedId.isEmpty {
+            updateExtension(for: track, with: [
+                GPXExtensionKey.groupId.rawValue: "",
+                GPXExtensionKey.groupName.rawValue: ""
+            ])
+        } else {
+            updateExtension(for: track, with: [
+                GPXExtensionKey.groupId.rawValue: trimmedId,
+                GPXExtensionKey.groupName.rawValue: trimmedName
+            ])
+        }
+    }
+
+    // MARK: - Root-Level GPX Group Metadata (<gpx><extensions><TimelineGroups>)
+
+    static let rootTimelineGroupsTag = "TimelineGroups"
+    static let rootGroupItemTag = "Group"
+
+    /// Parses `<gpx><extensions><TimelineGroups><Group><Id>...</Id><Name>...</Name><Icon>...</Icon></Group></TimelineGroups></extensions></gpx>`.
+    static func parseRootGroups(from rootExtensions: GPXExtensions?) -> [String: GPXGroupDefinition] {
+        guard let rootExtensions else { return [:] }
+        var result: [String: GPXGroupDefinition] = [:]
+
+        for child in rootExtensions.children where child.name == rootTimelineGroupsTag {
+            for groupElem in child.children where groupElem.name == rootGroupItemTag {
+                var idVal: String?
+                var nameVal: String?
+                var iconVal: String?
+                for field in groupElem.children {
+                    let text = field.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    guard !text.isEmpty else { continue }
+                    switch field.name {
+                    case "Id": idVal = text
+                    case "Name": nameVal = text
+                    case "Icon": iconVal = text
+                    default: break
+                    }
+                }
+                if let idVal, !idVal.isEmpty {
+                    result[idVal] = GPXGroupDefinition(id: idVal, name: nameVal, icon: iconVal)
+                }
+            }
+        }
+        return result
+    }
+
+    /// Collects all non-empty `<GroupId>` strings referenced by any waypoint or track.
+    static func referencedGroupIds(in waypoints: [GPXWaypoint], tracks: [GPXTrack]) -> Set<String> {
+        var ids = Set<String>()
+        for wp in waypoints {
+            if let info = groupInfo(for: wp) {
+                ids.insert(info.id)
+            }
+        }
+        for track in tracks {
+            if let info = groupInfo(for: track) {
+                ids.insert(info.id)
+            }
+        }
+        return ids
+    }
+
+    /// Deep-copies `GPXExtensions` preserving nested element hierarchies (such as `<TimelineGroups>`).
+    static func deepCopyRootExtensions(_ extensions: GPXExtensions?) -> GPXExtensions? {
+        guard let extensions, !extensions.children.isEmpty else { return nil }
+        let copy = GPXExtensions()
+        copy.children = extensions.children.map { deepCopyExtensionElement($0) }
+        return copy
+    }
+
+    private static func deepCopyExtensionElement(_ element: GPXExtensionsElement) -> GPXExtensionsElement {
+        let copy = GPXExtensionsElement(name: element.name)
+        copy.text = element.text
+        copy.attributes = element.attributes
+        copy.children = element.children.map { deepCopyExtensionElement($0) }
+        return copy
+    }
+
+    /// Builds updated `<gpx><extensions>` replacing `<TimelineGroups>` with the provided group definitions
+    /// (filtered to `referencedGroupIds` when supplied) while preserving any unrelated root extension tags.
+    static func updatingRootExtensions(
+        _ existing: GPXExtensions?,
+        groups: [GPXGroupDefinition],
+        referencedGroupIds: Set<String>? = nil
+    ) -> GPXExtensions? {
+        let newExt = GPXExtensions()
+
+        // Preserve any unrelated root-level extension elements
+        if let existing {
+            for child in existing.children where child.name != rootTimelineGroupsTag {
+                newExt.children.append(deepCopyExtensionElement(child))
+            }
+        }
+
+        let filteredGroups = groups
+            .filter { def in
+                let trimmedId = def.id.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmedId.isEmpty else { return false }
+                if let referencedGroupIds {
+                    return referencedGroupIds.contains(trimmedId)
+                }
+                return true
+            }
+            .sorted { $0.id < $1.id }
+
+        if !filteredGroups.isEmpty {
+            let groupsContainer = GPXExtensionsElement(name: rootTimelineGroupsTag)
+            for def in filteredGroups {
+                let groupElem = GPXExtensionsElement(name: rootGroupItemTag)
+
+                let idElem = GPXExtensionsElement(name: "Id")
+                idElem.text = def.id.trimmingCharacters(in: .whitespacesAndNewlines)
+                groupElem.children.append(idElem)
+
+                if let name = def.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+                    let nameElem = GPXExtensionsElement(name: "Name")
+                    nameElem.text = name
+                    groupElem.children.append(nameElem)
+                }
+
+                if let icon = def.icon?.trimmingCharacters(in: .whitespacesAndNewlines), !icon.isEmpty {
+                    let iconElem = GPXExtensionsElement(name: "Icon")
+                    iconElem.text = icon
+                    groupElem.children.append(iconElem)
+                }
+
+                groupsContainer.children.append(groupElem)
+            }
+            newExt.children.append(groupsContainer)
+        }
+
+        return newExt.children.isEmpty ? nil : newExt
+    }
+
     static func trackPointCount(_ track: GPXTrack) -> Int {
         track.segments.reduce(0) { $0 + $1.points.count }
     }

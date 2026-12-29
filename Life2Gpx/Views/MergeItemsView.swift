@@ -332,7 +332,9 @@ struct MergeHelpers {
         GPXExtensionKey.herePlaceId.rawValue,
         GPXExtensionKey.hereCategoryId.rawValue,
         GPXExtensionKey.gaodePlaceId.rawValue,
-        GPXExtensionKey.gaodeCategoryId.rawValue
+        GPXExtensionKey.gaodeCategoryId.rawValue,
+        GPXExtensionKey.groupId.rawValue,
+        GPXExtensionKey.groupName.rawValue
     ]
 
     private static let trackpointOnlyExtensionKeys: Set<String> = [
@@ -346,7 +348,9 @@ struct MergeHelpers {
         GPXExtensionKey.speed.rawValue,
         GPXExtensionKey.speedAccuracy.rawValue,
         GPXExtensionKey.course.rawValue,
-        GPXExtensionKey.courseAccuracy.rawValue
+        GPXExtensionKey.courseAccuracy.rawValue,
+        GPXExtensionKey.groupId.rawValue,
+        GPXExtensionKey.groupName.rawValue
     ]
 
     private static func copyExtensions(_ extensions: GPXExtensions?, excluding excludedKeys: Set<String>) -> GPXExtensions? {

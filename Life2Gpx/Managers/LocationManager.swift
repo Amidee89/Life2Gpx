@@ -136,8 +136,8 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
         if let appGroupDefaults = self.userDefaults {
             appGroupDefaults.set(timestamp, forKey: "lastUpdateTimestamp")
             appGroupDefaults.set(type.rawValue, forKey: "lastUpdateType")
-            WidgetCenter.shared.reloadTimelines(ofKind: "Lockscreen_Widgets")
         }
+        WidgetSnapshotManager.shared.updateLiveStatus(timestamp: timestamp, type: type)
     }
 
     private func persistTrackingAnchor(_ anchor: PersistedTrackingAnchor) {

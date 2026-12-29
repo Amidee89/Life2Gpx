@@ -3123,6 +3123,342 @@ final class Life2GpxTests: XCTestCase {
         XCTAssertTrue(query.contains("out geom qt 60;"))
     }
 
+    // MARK: - Persistent GPX Groups & Widget Snapshot
+
+    func testPersistentGPXGroupsBuildRoundTripRenameAndUngroup() throws {
+        let base = try XCTUnwrap(ArcDateHelper.parseISO8601("2099-04-10T09:00:00Z"))
+
+        func makeObj(type: TimelineObjectType, offsetMin: Double, durMin: Double, groupId: String? = nil, groupName: String? = nil, groupIcon: String? = nil, name: String? = nil) -> TimelineObject {
+            TimelineObject(
+                type: type,
+                startDate: base.addingTimeInterval(offsetMin * 60),
+                endDate: base.addingTimeInterval((offsetMin + durMin) * 60),
+                trackType: type == .track ? "walking" : nil,
+                name: name,
+                groupId: groupId,
+                groupName: groupName,
+                groupIcon: groupIcon
+            )
+        }
+
+        // 1. Saved GPX groups collapse even when groupingMinutes == 0, while ungrouped items stay single;
+        //    when groupingMinutes == 10, ungrouped short items auto-group WITHOUT swallowing saved groups!
+        let objs = [
+            makeObj(type: .waypoint, offsetMin: 0, durMin: 3, groupId: "GRP1", groupName: "Morning Errands", groupIcon: "bag.fill", name: "Bakery"),
+            makeObj(type: .track, offsetMin: 3, durMin: 2, groupId: "GRP1", groupName: "Morning Errands", groupIcon: "bag.fill"),
+            makeObj(type: .waypoint, offsetMin: 5, durMin: 30, name: "Office"),
+            makeObj(type: .track, offsetMin: 35, durMin: 4),
+            makeObj(type: .waypoint, offsetMin: 39, durMin: 3, name: "Cafe"),
+            makeObj(type: .waypoint, offsetMin: 42, durMin: 20, groupId: "ORPHAN", groupName: "Solo")
+        ]
+
+        let displayZero = TimelineGroupBuilder.buildDisplayItems(from: objs, groupingMinutes: 0, expandedGroupKeys: [])
+        XCTAssertEqual(displayZero.count, 5, "GRP1 collapses into 1 saved header, others stay single (including 1-item ORPHAN)")
+        if case .groupHeader(let key, _, let source, let items, let expanded) = displayZero[0] {
+            XCTAssertEqual(key, "saved-GRP1")
+            XCTAssertEqual(source, .saved(groupId: "GRP1", name: "Morning Errands", icon: "bag.fill"))
+            XCTAssertEqual(items.count, 2)
+            XCTAssertFalse(expanded)
+        } else {
+            XCTFail("Expected first item to be saved group header")
+        }
+
+        // Expanded saved group + auto-grouping at 10m
+        let displayTen = TimelineGroupBuilder.buildDisplayItems(from: objs, groupingMinutes: 10, expandedGroupKeys: ["saved-GRP1"])
+        // [saved header, child1, child2, Office single, auto header (2 items), ORPHAN single] = 6 rows
+        XCTAssertEqual(displayTen.count, 6)
+        if case .groupHeader(_, _, let source, let items, let expanded) = displayTen[0] {
+            XCTAssertEqual(source, .saved(groupId: "GRP1", name: "Morning Errands", icon: "bag.fill"))
+            XCTAssertEqual(items.count, 2)
+            XCTAssertTrue(expanded)
+        } else {
+            XCTFail("Expected expanded saved group")
+        }
+        if case .groupHeader(_, _, let autoSource, let autoItems, _) = displayTen[4] {
+            XCTAssertEqual(autoSource, .automatic)
+            XCTAssertEqual(autoItems.count, 2)
+        } else {
+            XCTFail("Expected automatic group header at index 4")
+        }
+
+        // 2. End-to-end GPXManager disk round-trip:
+        //    save root-level <TimelineGroups> with name+icon -> verify XML -> survive unrelated waypoint edit ->
+        //    edit name+emoji icon -> remove 1 item from 3-item group (keeps 2!) -> remove 1 more (auto-cleans orphan!)
+        let docsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let testDate = try XCTUnwrap(ArcDateHelper.deviceLocalNoon(forDateString: "2099-04-10"))
+        let targetDir = docsURL.appendingPathComponent("Gpx/2099", isDirectory: true)
+        try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
+        let targetURL = targetDir.appendingPathComponent("2099-04-10.gpx")
+        defer { try? FileManager.default.removeItem(at: targetURL) }
+
+        let wp1 = GPXWaypoint(latitude: 45.4642, longitude: 9.1900)
+        wp1.time = base
+        wp1.name = "Bakery"
+
+        let tr1 = makeTrack(type: "walking", pointCount: 3, startingAt: base.addingTimeInterval(180))
+
+        let wp2 = GPXWaypoint(latitude: 45.4650, longitude: 9.1910)
+        wp2.time = base.addingTimeInterval(360)
+        wp2.name = "Pharmacy"
+
+        let wpOther = GPXWaypoint(latitude: 45.4700, longitude: 9.1950)
+        wpOther.time = base.addingTimeInterval(1800)
+        wpOther.name = "Office"
+
+        XCTAssertTrue(GPXManager.shared.saveLocationData([wp1, wp2, wpOther], tracks: [tr1], forDate: testDate, createBackup: false))
+
+        let saveGroupExp = expectation(description: "updateGroupMembership")
+        var saveOk = false
+        GPXManager.shared.updateGroupMembership(
+            groupId: "G-TEST-1",
+            groupName: "Errand Run",
+            groupIcon: "bag.fill",
+            waypoints: [wp1, wp2],
+            tracks: [tr1],
+            forDate: testDate
+        ) { ok in
+            saveOk = ok
+            saveGroupExp.fulfill()
+        }
+        wait(for: [saveGroupExp], timeout: 5.0)
+        XCTAssertTrue(saveOk)
+
+        // Verify <TimelineGroups> lives in <gpx><extensions> (not duplicated GroupName on items!)
+        let parsedRoot = try XCTUnwrap(GPXParser(withURL: targetURL)?.parsedData())
+        let rootGroups = GPXUtils.parseRootGroups(from: parsedRoot.extensions)
+        XCTAssertEqual(rootGroups["G-TEST-1"]?.name, "Errand Run")
+        XCTAssertEqual(rootGroups["G-TEST-1"]?.icon, "bag.fill")
+        XCTAssertEqual(GPXUtils.groupInfo(for: parsedRoot.waypoints[0])?.id, "G-TEST-1")
+        XCTAssertNil(GPXUtils.groupInfo(for: parsedRoot.waypoints[0])?.name, "Name lives in root <TimelineGroups>")
+
+        // Verify TimelineManager loads groupId, groupName, AND groupIcon from root extensions
+        let loadExp1 = expectation(description: "loadTimeline grouped")
+        var loaded1: [TimelineObject] = []
+        loadTimelineForDate(testDate) { objs in
+            loaded1 = objs
+            loadExp1.fulfill()
+        }
+        wait(for: [loadExp1], timeout: 5.0)
+        let groupedLoaded = loaded1.filter { $0.groupId == "G-TEST-1" }
+        XCTAssertEqual(groupedLoaded.count, 3)
+        XCTAssertTrue(groupedLoaded.allSatisfy { $0.groupName == "Errand Run" && $0.groupIcon == "bag.fill" })
+
+        // Verify root <TimelineGroups> survives an unrelated waypoint edit!
+        let editedOther = GPXUtils.deepCopyPoint(wpOther)
+        editedOther.name = "Main Office"
+        let editOtherExp = expectation(description: "edit unrelated waypoint")
+        GPXManager.shared.updateWaypoint(originalWaypoint: wpOther, updatedWaypoint: editedOther, forDate: testDate) { ok, _ in
+            XCTAssertTrue(ok)
+            editOtherExp.fulfill()
+        }
+        wait(for: [editOtherExp], timeout: 5.0)
+        let afterOtherEdit = try XCTUnwrap(GPXParser(withURL: targetURL)?.parsedData())
+        let groupsAfterOtherEdit = GPXUtils.parseRootGroups(from: afterOtherEdit.extensions)
+        XCTAssertEqual(groupsAfterOtherEdit["G-TEST-1"]?.name, "Errand Run")
+        XCTAssertEqual(groupsAfterOtherEdit["G-TEST-1"]?.icon, "bag.fill")
+
+        // Update saved group metadata (new name + emoji icon)
+        let updateMetaExp = expectation(description: "updateSavedGroupMetadata")
+        var metaOk = false
+        GPXManager.shared.updateSavedGroupMetadata(groupId: "G-TEST-1", newName: "Quick Shopping", newIcon: "🛍️", forDate: testDate) { ok in
+            metaOk = ok
+            updateMetaExp.fulfill()
+        }
+        wait(for: [updateMetaExp], timeout: 5.0)
+        XCTAssertTrue(metaOk)
+
+        let afterMeta = try XCTUnwrap(GPXParser(withURL: targetURL)?.parsedData())
+        let metaGroups = GPXUtils.parseRootGroups(from: afterMeta.extensions)
+        XCTAssertEqual(metaGroups["G-TEST-1"]?.name, "Quick Shopping")
+        XCTAssertEqual(metaGroups["G-TEST-1"]?.icon, "🛍️")
+
+        // Remove 1 item (wp2) from the 3-item group -> wp1 & tr1 stay grouped with root metadata intact!
+        let removeOneExp = expectation(description: "remove one item from 3-item group")
+        GPXManager.shared.removeItemsFromGroup(waypoints: [wp2], tracks: [], forDate: testDate) { ok in
+            XCTAssertTrue(ok)
+            removeOneExp.fulfill()
+        }
+        wait(for: [removeOneExp], timeout: 5.0)
+
+        let afterRemoveOne = try XCTUnwrap(GPXParser(withURL: targetURL)?.parsedData())
+        XCTAssertEqual(GPXUtils.groupInfo(for: afterRemoveOne.waypoints[0])?.id, "G-TEST-1")
+        XCTAssertNil(GPXUtils.groupInfo(for: afterRemoveOne.waypoints[1]), "wp2 should be ungrouped")
+        XCTAssertEqual(GPXUtils.groupInfo(for: afterRemoveOne.tracks[0])?.id, "G-TEST-1")
+        XCTAssertEqual(GPXUtils.parseRootGroups(from: afterRemoveOne.extensions)["G-TEST-1"]?.icon, "🛍️")
+
+        // Remove 1 more item (wp1) from the 2-item group -> lone survivor tr1 auto-ungroups & root <TimelineGroups> is pruned!
+        let removeSecondExp = expectation(description: "remove second item auto-cleans orphan")
+        GPXManager.shared.removeItemsFromGroup(waypoints: [afterRemoveOne.waypoints[0]], tracks: [], forDate: testDate) { ok in
+            XCTAssertTrue(ok)
+            removeSecondExp.fulfill()
+        }
+        wait(for: [removeSecondExp], timeout: 5.0)
+
+        let afterOrphanClean = try XCTUnwrap(GPXParser(withURL: targetURL)?.parsedData())
+        XCTAssertNil(GPXUtils.groupInfo(for: afterOrphanClean.waypoints[0]))
+        XCTAssertNil(GPXUtils.groupInfo(for: afterOrphanClean.tracks[0]), "Lone remaining item should auto-ungroup")
+        XCTAssertTrue(GPXUtils.parseRootGroups(from: afterOrphanClean.extensions).isEmpty, "Root <TimelineGroups> should be pruned")
+    }
+
+    func testAvailableDaysCalendarPolicyAndGPXScan() throws {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        let today = try XCTUnwrap(cal.date(from: DateComponents(year: 2026, month: 12, day: 29, hour: 12)))
+        let recorded: Set<String> = ["2026-12-20", "2026-12-25"]
+
+        let dec20 = DateComponents(year: 2026, month: 12, day: 20)
+        let dec21 = DateComponents(year: 2026, month: 12, day: 21)
+        let dec29 = DateComponents(year: 2026, month: 12, day: 29)
+
+        // Recorded days have green dots & are selectable
+        XCTAssertTrue(AvailableDaysCalendarPolicy.hasRecordedData(dec20, availableDayKeys: recorded))
+        XCTAssertTrue(AvailableDaysCalendarPolicy.isDateSelectable(dec20, availableDayKeys: recorded, today: today, calendar: cal))
+
+        // Empty past days have no green dot & are disabled/grayed out
+        XCTAssertFalse(AvailableDaysCalendarPolicy.hasRecordedData(dec21, availableDayKeys: recorded))
+        XCTAssertFalse(AvailableDaysCalendarPolicy.isDateSelectable(dec21, availableDayKeys: recorded, today: today, calendar: cal))
+
+        // Today with no file yet has no green dot yet, but remains selectable
+        XCTAssertFalse(AvailableDaysCalendarPolicy.hasRecordedData(dec29, availableDayKeys: recorded))
+        XCTAssertTrue(AvailableDaysCalendarPolicy.isDateSelectable(dec29, availableDayKeys: recorded, today: today, calendar: cal))
+
+        // Verify GPXManager.getAvailableDates discovers valid year folders and ignores Gpx/Duplicates!
+        let docsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let yearDir = docsURL.appendingPathComponent("Gpx/2098", isDirectory: true)
+        let dupDir = docsURL.appendingPathComponent("Gpx/Duplicates", isDirectory: true)
+        try FileManager.default.createDirectory(at: yearDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dupDir, withIntermediateDirectories: true)
+
+        let validFile = yearDir.appendingPathComponent("2098-06-15.gpx")
+        let dupFile = dupDir.appendingPathComponent("2098-06-16.gpx")
+        try "<gpx/>".write(to: validFile, atomically: true, encoding: .utf8)
+        try "<gpx/>".write(to: dupFile, atomically: true, encoding: .utf8)
+        defer {
+            try? FileManager.default.removeItem(at: validFile)
+            try? FileManager.default.removeItem(at: dupFile)
+        }
+
+        let scanExp = expectation(description: "getAvailableDates")
+        var scannedKeys: Set<String> = []
+        GPXManager.shared.getAvailableDates { keys, _, _ in
+            scannedKeys = keys
+            scanExp.fulfill()
+        }
+        wait(for: [scanExp], timeout: 5.0)
+        XCTAssertTrue(scannedKeys.contains("2098-06-15"))
+        XCTAssertFalse(scannedKeys.contains("2098-06-16"), "Files in Gpx/Duplicates must not appear as recorded days")
+    }
+
+    func testWidgetSnapshotBuilderPlaceNameTopActivitiesStepsAndRollover() throws {
+        let base = try XCTUnwrap(ArcDateHelper.parseISO8601("2026-12-28T08:00:00Z"))
+        let home = Place(
+            placeId: "HOME-NEW",
+            name: "Casa",
+            center: Center(latitude: 45.4642, longitude: 9.1900),
+            radius: 50,
+            previousIds: ["HOME-OLD"],
+            customIcon: "house.fill"
+        )
+        let trackTypes = [
+            TrackType(id: "walking", name: "Walking", colorHex: "#34C759", icon: "figure.walk", isDefault: true),
+            TrackType(id: "cycling", name: "Cycling", colorHex: "#FF3B30", icon: "figure.outdoor.cycle", isDefault: true),
+            TrackType(id: "automotive", name: "Automotive", colorHex: "#007AFF", icon: "car.fill", isDefault: true),
+            TrackType(id: "running", name: "Running", colorHex: "#FF9500", icon: "figure.run", isDefault: true)
+        ]
+
+        // Waypoint referencing HOME-OLD (previousId!) with 300 steps
+        let wpHome = GPXWaypoint(latitude: 45.4642, longitude: 9.1900)
+        wpHome.time = base.addingTimeInterval(3600)
+        wpHome.name = "Old Home Name"
+        GPXUtils.updateExtension(for: wpHome, with: [
+            GPXExtensionKey.placeId.rawValue: "HOME-OLD",
+            GPXExtensionKey.steps.rawValue: "300"
+        ])
+
+        func trackWithDist(type: String?, latStart: Double, latEnd: Double, startSec: TimeInterval, durSec: TimeInterval, steps: Int) -> GPXTrack {
+            let tr = GPXTrack()
+            tr.type = type
+            let seg = GPXTrackSegment()
+            let p1 = GPXTrackPoint(latitude: latStart, longitude: 9.1900)
+            p1.time = base.addingTimeInterval(startSec)
+            GPXUtils.updateExtension(for: p1, with: [GPXExtensionKey.steps.rawValue: String(steps)])
+            let p2 = GPXTrackPoint(latitude: latEnd, longitude: 9.1900)
+            p2.time = base.addingTimeInterval(startSec + durSec)
+            seg.add(trackpoints: [p1, p2])
+            tr.add(trackSegment: seg)
+            return tr
+        }
+
+        // Automotive: ~11.1 km, Cycling: ~5.5 km, Walking: ~2.2 km (2500 steps), Running: ~220 m, Unknown: ~3.3 km (excluded)
+        let trAuto = trackWithDist(type: "automotive", latStart: 45.40, latEnd: 45.50, startSec: 0, durSec: 900, steps: 0)
+        let trCycle = trackWithDist(type: "cycling", latStart: 45.40, latEnd: 45.45, startSec: 1000, durSec: 1200, steps: 0)
+        let trWalk = trackWithDist(type: "walking", latStart: 45.40, latEnd: 45.42, startSec: 2200, durSec: 1100, steps: 2500)
+        let trRun = trackWithDist(type: "running", latStart: 45.40, latEnd: 45.402, startSec: 3300, durSec: 120, steps: 400)
+        let trUnk = trackWithDist(type: "unknown", latStart: 45.40, latEnd: 45.43, startSec: 3450, durSec: 100, steps: 50)
+
+        let snap = WidgetSnapshotManager.buildSnapshot(
+            waypoints: [wpHome],
+            tracks: [trAuto, trCycle, trWalk, trRun, trUnk],
+            places: [home],
+            trackTypes: trackTypes,
+            forDate: base,
+            distanceThresholdMeters: 100
+        )
+
+        XCTAssertTrue(snap.isStationary, "Latest item is wpHome at +3600s")
+        XCTAssertEqual(snap.currentPlaceName, "Casa", "Must resolve updated Place name via previousIds")
+        XCTAssertEqual(snap.currentPlaceIcon, "house.fill")
+        XCTAssertEqual(snap.totalStepsToday, 3250, "Must sum waypoint + all trackpoint steps")
+        XCTAssertEqual(snap.topActivities.count, 3, "Must cap to top 3 non-unknown activities")
+        XCTAssertEqual(snap.topActivities.map(\.id), ["automotive", "cycling", "walking"])
+        XCTAssertEqual(snap.topActivities[0].icon, "car.fill")
+        XCTAssertEqual(snap.topActivities[0].colorHex, "#007AFF")
+
+        // Moving state: latest track ends AFTER wpHome -> isStationary == false, currentActivityName populated, last Place preserved!
+        let trMoving = trackWithDist(type: "cycling", latStart: 45.4642, latEnd: 45.4742, startSec: 4000, durSec: 300, steps: 0)
+        let movingSnap = WidgetSnapshotManager.buildSnapshot(
+            waypoints: [wpHome],
+            tracks: [trMoving],
+            places: [home],
+            trackTypes: trackTypes,
+            forDate: base
+        )
+        XCTAssertFalse(movingSnap.isStationary)
+        XCTAssertEqual(movingSnap.currentActivityName, "Cycling")
+        XCTAssertEqual(movingSnap.currentActivityIcon, "figure.outdoor.cycle")
+        XCTAssertEqual(movingSnap.currentPlaceName, "Casa", "Last visited place should stay available while moving")
+
+        // Midnight rollover with empty day preserves previousSnapshot's place name while resetting today's stats to 0
+        let nextDay = base.addingTimeInterval(86_400)
+        let midnightSnap = WidgetSnapshotManager.buildSnapshot(
+            waypoints: [],
+            tracks: [],
+            places: [home],
+            trackTypes: trackTypes,
+            forDate: nextDay,
+            previousSnapshot: snap
+        )
+        XCTAssertEqual(midnightSnap.currentPlaceName, "Casa")
+        XCTAssertEqual(midnightSnap.totalStepsToday, 0)
+        XCTAssertTrue(midnightSnap.topActivities.isEmpty)
+
+        // JSON round-trip using secondsSince1970 (matching widget decoder)
+        let enc = JSONEncoder()
+        enc.dateEncodingStrategy = .secondsSince1970
+        let dec = JSONDecoder()
+        dec.dateDecodingStrategy = .secondsSince1970
+        let decoded = try dec.decode(WidgetDailySnapshot.self, from: try enc.encode(snap))
+        XCTAssertEqual(decoded.dayKey, snap.dayKey)
+        XCTAssertEqual(decoded.statusType, snap.statusType)
+        XCTAssertEqual(decoded.isStationary, snap.isStationary)
+        XCTAssertEqual(decoded.currentPlaceName, snap.currentPlaceName)
+        XCTAssertEqual(decoded.currentPlaceIcon, snap.currentPlaceIcon)
+        XCTAssertEqual(decoded.totalStepsToday, snap.totalStepsToday)
+        XCTAssertEqual(decoded.totalDistanceMetersToday, snap.totalDistanceMetersToday)
+        XCTAssertEqual(decoded.topActivities, snap.topActivities)
+        XCTAssertEqual(decoded.generatedAt.timeIntervalSince1970, snap.generatedAt.timeIntervalSince1970, accuracy: 0.001)
+    }
+
     private func makeTrack(type: String?, pointCount: Int, startingAt start: Date) -> GPXTrack {
         let track = GPXTrack()
         track.type = type
