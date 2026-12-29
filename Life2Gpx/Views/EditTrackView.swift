@@ -8,6 +8,7 @@ struct EditTrackView: View {
     @Environment(\.dismiss) private var dismiss
     let timelineObject: TimelineObject
     let fileDate: Date
+    var navigationTitleText: String = "Edit Track"
     var onSaveChanges: () -> Void
     var customSaveAction: ((_ updatedTrack: GPXTrack) -> Void)? = nil
     
@@ -16,6 +17,7 @@ struct EditTrackView: View {
     @State private var selectedPointIndex: Int? = nil
     @State private var selectedSegmentIndex: Int? = nil
     @State private var isEditing: Bool = false
+    @State private var isAddingPointMode: Bool = false
     @State private var selectedPointLatitude: Double = 0.0
     @State private var selectedPointLongitude: Double = 0.0
     @State private var selectedPointElevation: Double = 0.0
@@ -51,9 +53,10 @@ struct EditTrackView: View {
         return false
     }
     
-    init(timelineObject: TimelineObject, fileDate: Date, onSaveChanges: @escaping () -> Void, customSaveAction: ((_ updatedTrack: GPXTrack) -> Void)? = nil) {
+    init(timelineObject: TimelineObject, fileDate: Date, navigationTitleText: String = "Edit Track", onSaveChanges: @escaping () -> Void, customSaveAction: ((_ updatedTrack: GPXTrack) -> Void)? = nil) {
         self.timelineObject = timelineObject
         self.fileDate = fileDate
+        self.navigationTitleText = navigationTitleText
         self.onSaveChanges = onSaveChanges
         self.customSaveAction = customSaveAction
         
@@ -116,6 +119,23 @@ struct EditTrackView: View {
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
                     .background(Color(.secondarySystemBackground))
+                    Divider()
+                } else if isAddingPointMode {
+                    HStack {
+                        Image(systemName: "hand.tap.fill")
+                            .foregroundColor(.blue)
+                        Text("Tap map to append trackpoints")
+                            .font(.subheadline.weight(.medium))
+                        Spacer()
+                        Button("Done") {
+                            isAddingPointMode = false
+                        }
+                        .fontWeight(.semibold)
+                        .foregroundColor(.blue)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(Color.blue.opacity(0.12))
                     Divider()
                 }
                 
@@ -389,6 +409,18 @@ struct EditTrackView: View {
                                             )
                                             .id("segment_\(segmentIndex)_point_\(pointIndex)")
                                         }
+
+                                        Button(action: {
+                                            isAddingPointMode.toggle()
+                                        }) {
+                                            HStack(spacing: 6) {
+                                                Image(systemName: isAddingPointMode ? "checkmark.circle.fill" : "plus.circle.fill")
+                                                Text(isAddingPointMode ? "Finish Adding Points on Map" : "Add Points by Tapping Map")
+                                            }
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundColor(isAddingPointMode ? .green : .blue)
+                                        }
+                                        .buttonStyle(BorderlessButtonStyle())
                                     }
                                 }
                             }
@@ -412,7 +444,7 @@ struct EditTrackView: View {
                 }
             } // closes VStack
             } // closes ScrollViewReader
-            .navigationTitle("Edit Track")
+            .navigationTitle(navigationTitleText)
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button("Cancel") {
@@ -812,7 +844,11 @@ struct EditTrackView: View {
                 }
             }
             .onTapGesture { screenCoord in
-                if isEditing, 
+                if isAddingPointMode,
+                   let mapCoordinate = reader.convert(screenCoord, from: .local) {
+                    let coordinate = CoordinateConverter.fromMapDisplay(mapCoordinate)
+                    appendTrackPoint(at: coordinate)
+                } else if isEditing, 
                    let selectedSegmentIndex = selectedSegmentIndex, 
                    let selectedPointIndex = selectedPointIndex,
                    let track = workingCopy.track,
@@ -882,6 +918,33 @@ struct EditTrackView: View {
         )
     }
     
+    private func appendTrackPoint(at coordinate: CLLocationCoordinate2D) {
+        guard let track = workingCopy.track else { return }
+        workingCopy.objectWillChange.send()
+        if track.segments.isEmpty {
+            track.add(trackSegment: GPXTrackSegment())
+        }
+        let targetSegIndex = (selectedSegmentIndex != nil && track.segments.indices.contains(selectedSegmentIndex!))
+            ? selectedSegmentIndex!
+            : (track.segments.count - 1)
+        let segment = track.segments[targetSegIndex]
+        let lastTime = segment.points.compactMap(\.time).max()
+            ?? track.segments.flatMap(\.points).compactMap(\.time).max()
+            ?? fileDate
+        let newTime = lastTime.addingTimeInterval(60)
+        let tz = TimeZoneResolver.shared.resolve(latitude: coordinate.latitude, longitude: coordinate.longitude)
+            ?? Calendar.autoupdatingCurrent.timeZone
+
+        let newPoint = GPXTrackPoint(latitude: coordinate.latitude, longitude: coordinate.longitude)
+        newPoint.time = newTime
+        GPXUtils.updateExtension(for: newPoint, with: [
+            GPXExtensionKey.timezoneOffset.rawValue: String(tz.secondsFromGMT(for: newTime))
+        ])
+        segment.add(trackpoint: newPoint)
+        updateDisplayCoordinates()
+        scrollTarget = "segment_\(targetSegIndex)_point_\(segment.points.count - 1)"
+    }
+
     private func updateDisplayCoordinates() {
         if let track = workingCopy.track {
             let trackCoordinates = track.segments.flatMap { segment in

@@ -41,14 +41,15 @@ class LocalBackupManager {
     
     /// Call this before applying edits to a file (GPX or Places).
     /// Runs synchronously on the serial backup queue so the snapshot is guaranteed to be captured before the caller overwrites the original file.
-    func backupFileBeforeEdit(originalFileURL: URL, date: Date, backupType: String = "Gpx") {
+    /// Pass `force: true` for pre-recovery safety snapshots so recovery is always reversible even if automatic edit backups are off.
+    func backupFileBeforeEdit(originalFileURL: URL, date: Date, backupType: String = "Gpx", force: Bool = false) {
         backupQueue.sync {
-            _backupFileBeforeEditSync(originalFileURL: originalFileURL, date: date, backupType: backupType)
+            _backupFileBeforeEditSync(originalFileURL: originalFileURL, date: date, backupType: backupType, force: force)
         }
     }
 
-    private func _backupFileBeforeEditSync(originalFileURL: URL, date: Date, backupType: String) {
-        guard SettingsManager.shared.localBackupSaveCopyOnEdits else { return }
+    private func _backupFileBeforeEditSync(originalFileURL: URL, date: Date, backupType: String, force: Bool) {
+        guard force || SettingsManager.shared.localBackupSaveCopyOnEdits else { return }
         guard fileManager.fileExists(atPath: originalFileURL.path) else { return }
         
         let documentsURL = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first!

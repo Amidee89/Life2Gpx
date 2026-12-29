@@ -3318,9 +3318,11 @@ final class Life2GpxTests: XCTestCase {
         XCTAssertFalse(AvailableDaysCalendarPolicy.hasRecordedData(dec21, availableDayKeys: recorded))
         XCTAssertFalse(AvailableDaysCalendarPolicy.isDateSelectable(dec21, availableDayKeys: recorded, today: today, calendar: cal))
 
-        // Today with no file yet has no green dot yet, but remains selectable
+        // Today with no file yet has no green dot yet, but remains selectable by default;
+        // when allowTodayWithoutData == false (Backup Browser), Today without a backup is NOT selectable.
         XCTAssertFalse(AvailableDaysCalendarPolicy.hasRecordedData(dec29, availableDayKeys: recorded))
-        XCTAssertTrue(AvailableDaysCalendarPolicy.isDateSelectable(dec29, availableDayKeys: recorded, today: today, calendar: cal))
+        XCTAssertTrue(AvailableDaysCalendarPolicy.isDateSelectable(dec29, availableDayKeys: recorded, today: today, allowTodayWithoutData: true, calendar: cal))
+        XCTAssertFalse(AvailableDaysCalendarPolicy.isDateSelectable(dec29, availableDayKeys: recorded, today: today, allowTodayWithoutData: false, calendar: cal))
 
         // Verify GPXManager.getAvailableDates discovers valid year folders and ignores Gpx/Duplicates!
         let docsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -3347,6 +3349,257 @@ final class Life2GpxTests: XCTestCase {
         wait(for: [scanExp], timeout: 5.0)
         XCTAssertTrue(scannedKeys.contains("2098-06-15"))
         XCTAssertFalse(scannedKeys.contains("2098-06-16"), "Files in Gpx/Duplicates must not appear as recorded days")
+    }
+
+    // MARK: - Edit Mode Add Visit/Track & Backup Browser
+
+    func testEditModeAddVisitAndAddTrackDraftsAndGPXPersistence() throws {
+        let testDate = try XCTUnwrap(ArcDateHelper.deviceLocalNoon(forDateString: "2099-05-05"))
+        let docsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let targetDir = docsURL.appendingPathComponent("Gpx/2099", isDirectory: true)
+        try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
+        let targetURL = targetDir.appendingPathComponent("2099-05-05.gpx")
+        defer { try? FileManager.default.removeItem(at: targetURL) }
+
+        let fallback = CLLocationCoordinate2D(latitude: 45.4642, longitude: 9.1900)
+        let draftVisit = TimelineDraftBuilder.makeDraftVisit(
+            forDate: testDate,
+            timelineObjects: [],
+            fallbackLocation: fallback
+        )
+        let wp = try XCTUnwrap(draftVisit.points.first)
+        wp.name = "Added Cafe"
+        XCTAssertNotNil(wp.extensions?[GPXExtensionKey.timezoneOffset.rawValue].text)
+
+        let draftTrack = TimelineDraftBuilder.makeDraftTrack(
+            forDate: testDate,
+            timelineObjects: [draftVisit],
+            fallbackLocation: fallback,
+            defaultTrackType: "cycling"
+        )
+        let tr = try XCTUnwrap(draftTrack.track)
+        XCTAssertEqual(tr.type, "cycling")
+        XCTAssertEqual(GPXUtils.trackPointCount(tr), 2)
+
+        let addWpExp = expectation(description: "addWaypoint")
+        GPXManager.shared.addWaypoint(wp, forDate: testDate) { ok in
+            XCTAssertTrue(ok)
+            addWpExp.fulfill()
+        }
+        wait(for: [addWpExp], timeout: 5.0)
+
+        let addTrExp = expectation(description: "addTrack")
+        GPXManager.shared.addTrack(tr, forDate: testDate) { ok in
+            XCTAssertTrue(ok)
+            addTrExp.fulfill()
+        }
+        wait(for: [addTrExp], timeout: 5.0)
+
+        // Empty 0-point track must be rejected safely
+        let emptyExp = expectation(description: "reject empty track")
+        GPXManager.shared.addTrack(GPXTrack(), forDate: testDate) { ok in
+            XCTAssertFalse(ok)
+            emptyExp.fulfill()
+        }
+        wait(for: [emptyExp], timeout: 5.0)
+
+        let parsed = try XCTUnwrap(GPXParser(withURL: targetURL)?.parsedData())
+        XCTAssertEqual(parsed.waypoints.count, 1)
+        XCTAssertEqual(parsed.waypoints[0].name, "Added Cafe")
+        XCTAssertEqual(parsed.tracks.count, 1)
+        XCTAssertEqual(parsed.tracks[0].type, "cycling")
+        XCTAssertEqual(GPXUtils.trackPointCount(parsed.tracks[0]), 2)
+    }
+
+    func testBackupBrowserScanSideBySideDiffAndSafeRecovery() throws {
+        let fm = FileManager.default
+        let tmpRoot = fm.temporaryDirectory.appendingPathComponent("life2gpx-backup-browser-\(UUID().uuidString)")
+        let mockDocs = tmpRoot.appendingPathComponent("Docs")
+        let mockICloud = tmpRoot.appendingPathComponent("iCloudDocs")
+        defer { try? fm.removeItem(at: tmpRoot) }
+
+        let dayKey = "2099-05-06"
+        let dayDate = try XCTUnwrap(ArcDateHelper.deviceLocalNoon(forDateString: dayKey))
+        let base = try XCTUnwrap(ArcDateHelper.parseISO8601("2099-05-06T08:00:00Z"))
+
+        func makeGPXString(waypoints: [(String, TimeInterval, Int)], trackType: String, trackPts: Int) -> String {
+            let root = GPXRoot(creator: "Life2Gpx Test")
+            for (name, offset, steps) in waypoints {
+                let w = GPXWaypoint(latitude: 45.4642, longitude: 9.1900)
+                w.time = base.addingTimeInterval(offset)
+                w.name = name
+                GPXUtils.updateExtension(for: w, with: [
+                    GPXExtensionKey.steps.rawValue: String(steps),
+                    GPXExtensionKey.timezoneOffset.rawValue: "0"
+                ])
+                root.add(waypoint: w)
+            }
+            let tr = makeTrack(type: trackType, pointCount: trackPts, startingAt: base.addingTimeInterval(1800))
+            root.add(track: tr)
+            return root.gpx()
+        }
+
+        let currentGPX = makeGPXString(waypoints: [("Office", 0, 200)], trackType: "walking", trackPts: 3)
+        let originalGPX = makeGPXString(waypoints: [("Casa", 0, 100), ("Office", 3600, 250)], trackType: "cycling", trackPts: 5)
+        let iCloudGPX = makeGPXString(waypoints: [("Office", 0, 200)], trackType: "walking", trackPts: 3)
+
+        // Populate mock local + iCloud directories
+        let localCurrentURL = mockDocs.appendingPathComponent("Gpx/2099/\(dayKey).gpx")
+        let localBackupDir = mockDocs.appendingPathComponent("Backups/Gpx/\(dayKey)")
+        let iCloudCurrentURL = mockICloud.appendingPathComponent("DEV-OTHER/Gpx/2099/\(dayKey).gpx")
+        try fm.createDirectory(at: localCurrentURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.createDirectory(at: localBackupDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: iCloudCurrentURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+        try currentGPX.write(to: localCurrentURL, atomically: true, encoding: .utf8)
+        let origBackupURL = localBackupDir.appendingPathComponent("\(dayKey)-original.gpx")
+        let snapBackupURL = localBackupDir.appendingPathComponent("\(dayKey)-\(dayKey)-14-30-00-000.gpx")
+        try originalGPX.write(to: origBackupURL, atomically: true, encoding: .utf8)
+        try currentGPX.write(to: snapBackupURL, atomically: true, encoding: .utf8)
+        try iCloudGPX.write(to: iCloudCurrentURL, atomically: true, encoding: .utf8)
+
+        // 1. Fast lazy index + single-day load + full scan discover local original, local snapshot, and iCloud latest
+        let localKeys = BackupBrowserService.scanLocalBackupDayKeys(documentsURL: mockDocs)
+        let iCloudKeys = BackupBrowserService.scanICloudBackupDayKeys(iCloudDocumentsURL: mockICloud)
+        XCTAssertEqual(localKeys, [dayKey])
+        XCTAssertEqual(iCloudKeys, [dayKey])
+
+        let singleDayEntries = BackupBrowserService.loadBackupEntries(
+            forDayKey: dayKey,
+            includeICloud: true,
+            documentsURL: mockDocs,
+            iCloudDocumentsURL: mockICloud,
+            currentDeviceID: "DEV-THIS"
+        )
+        XCTAssertEqual(singleDayEntries.count, 3)
+
+        let days = BackupBrowserService.scanBackupDays(
+            documentsURL: mockDocs,
+            iCloudDocumentsURL: mockICloud,
+            currentDeviceID: "DEV-THIS"
+        )
+        XCTAssertEqual(days.count, 1)
+        XCTAssertEqual(days[0].id, dayKey)
+        XCTAssertTrue(days[0].hasCurrentLocalFile)
+        XCTAssertTrue(days[0].hasOriginal)
+        XCTAssertTrue(days[0].hasLocalBackups)
+        XCTAssertTrue(days[0].hasICloudBackups)
+        XCTAssertEqual(days[0].entries.count, 3)
+
+        // Filename timestamp parsing
+        XCTAssertNotNil(BackupBrowserService.parseTimestampFromBackupFilename("\(dayKey)-\(dayKey)-14-30-00-000.gpx", dayKey: dayKey))
+        XCTAssertNil(BackupBrowserService.parseTimestampFromBackupFilename("\(dayKey)-original.gpx", dayKey: dayKey))
+
+        // 2. Side-by-side timeline summary & full field/extension/group diffing
+        let currentSummary = BackupBrowserService.loadTimelineSummary(from: localCurrentURL, forDate: dayDate, places: [], trackTypes: PreferencesManager.shared.trackTypes)
+        let origSummary = BackupBrowserService.loadTimelineSummary(from: origBackupURL, forDate: dayDate, places: [], trackTypes: PreferencesManager.shared.trackTypes)
+        let identicalSummary = BackupBrowserService.loadTimelineSummary(from: snapBackupURL, forDate: dayDate, places: [], trackTypes: PreferencesManager.shared.trackTypes)
+
+        XCTAssertEqual(currentSummary.waypointCount, 1)
+        XCTAssertEqual(currentSummary.trackCount, 1)
+        XCTAssertEqual(origSummary.waypointCount, 2)
+        XCTAssertEqual(origSummary.totalSteps, 350)
+
+        let diffVsOrig = BackupBrowserService.compare(current: currentSummary, backup: origSummary)
+        XCTAssertFalse(diffVsOrig.isIdentical)
+        XCTAssertFalse(diffVsOrig.currentAnnotations.isEmpty)
+        XCTAssertFalse(diffVsOrig.backupAnnotations.isEmpty)
+
+        let diffVsIdentical = BackupBrowserService.compare(current: currentSummary, backup: identicalSummary)
+        XCTAssertTrue(diffVsIdentical.isIdentical)
+        XCTAssertTrue(diffVsIdentical.currentAnnotations.isEmpty)
+        XCTAssertTrue(diffVsIdentical.backupAnnotations.isEmpty)
+
+        // 2b. Verify group modifications (adding a group, changing group icon) and extension edits are ALWAYS flagged!
+        let wpA = GPXWaypoint(latitude: 45.4642, longitude: 9.1900)
+        wpA.time = base
+        wpA.name = "Office"
+        GPXUtils.updateExtension(for: wpA, with: [GPXExtensionKey.steps.rawValue: "200", GPXExtensionKey.timezoneOffset.rawValue: "0"])
+        let trA = makeTrack(type: "walking", pointCount: 3, startingAt: base.addingTimeInterval(1800))
+
+        let wpGrouped = GPXUtils.deepCopyPoint(wpA)
+        GPXUtils.setGroup(id: "G1", name: nil, for: wpGrouped)
+        let trGrouped = GPXUtils.deepCopyTrack(trA)
+        GPXUtils.setGroup(id: "G1", name: nil, for: trGrouped)
+
+        let rootExtBag = GPXUtils.updatingRootExtensions(nil, groups: [GPXGroupDefinition(id: "G1", name: "Morning", icon: "bag.fill")], referencedGroupIds: ["G1"])
+        let rootExtEmoji = GPXUtils.updatingRootExtensions(nil, groups: [GPXGroupDefinition(id: "G1", name: "Morning", icon: "🛍️")], referencedGroupIds: ["G1"])
+
+        let ungroupedSum = BackupBrowserService.buildSummary(waypoints: [wpA], tracks: [trA], rootExtensions: nil, forDate: dayDate, places: [], trackTypes: PreferencesManager.shared.trackTypes)
+        let groupedBagSum = BackupBrowserService.buildSummary(waypoints: [wpGrouped], tracks: [trGrouped], rootExtensions: rootExtBag, forDate: dayDate, places: [], trackTypes: PreferencesManager.shared.trackTypes)
+        let groupedEmojiSum = BackupBrowserService.buildSummary(waypoints: [wpGrouped], tracks: [trGrouped], rootExtensions: rootExtEmoji, forDate: dayDate, places: [], trackTypes: PreferencesManager.shared.trackTypes)
+
+        let groupAddedReport = BackupBrowserService.compare(current: groupedBagSum, backup: ungroupedSum)
+        XCTAssertFalse(groupAddedReport.isIdentical, "Adding a GPX group must never report as identical")
+        XCTAssertTrue(groupAddedReport.summaryReasons.contains("Group"))
+        XCTAssertEqual(groupAddedReport.currentAnnotations.count, 2)
+
+        let groupIconChangedReport = BackupBrowserService.compare(current: groupedEmojiSum, backup: groupedBagSum)
+        XCTAssertFalse(groupIconChangedReport.isIdentical, "Changing a root group icon must never report as identical")
+        XCTAssertTrue(groupIconChangedReport.rootMetadataDiffers)
+        XCTAssertTrue(groupIconChangedReport.summaryReasons.contains("Group"))
+
+        // Extension-only modification (e.g. UserConfirmed on track + Address on waypoint)
+        let wpExtEdit = GPXUtils.deepCopyPoint(wpA)
+        GPXUtils.updateExtension(for: wpExtEdit, with: [GPXExtensionKey.address.rawValue: "Via Roma 1"])
+        let trExtEdit = GPXUtils.deepCopyTrack(trA)
+        GPXUtils.setUserConfirmed(true, for: trExtEdit)
+        let extEditedSum = BackupBrowserService.buildSummary(waypoints: [wpExtEdit], tracks: [trExtEdit], rootExtensions: nil, forDate: dayDate, places: [], trackTypes: PreferencesManager.shared.trackTypes)
+
+        let extReport = BackupBrowserService.compare(current: extEditedSum, backup: ungroupedSum)
+        XCTAssertFalse(extReport.isIdentical, "Any extension change must never report as identical")
+        XCTAssertTrue(extReport.summaryReasons.contains("Extensions"))
+        XCTAssertEqual(extReport.currentAnnotations.count, 2)
+
+        // 3. Real recovery via GPXManager: rejects corrupt backup, recovers valid backup & forces pre-recovery safety snapshot!
+        let realDocs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let realDayURL = realDocs.appendingPathComponent("Gpx/2099/\(dayKey).gpx")
+        let realBackupDir = realDocs.appendingPathComponent("Backups/Gpx/\(dayKey)")
+        try fm.createDirectory(at: realDayURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? fm.removeItem(at: realDayURL)
+        try? fm.removeItem(at: realBackupDir)
+        try currentGPX.write(to: realDayURL, atomically: true, encoding: .utf8)
+        defer {
+            try? fm.removeItem(at: realDayURL)
+            try? fm.removeItem(at: realBackupDir)
+        }
+
+        // Corrupt backup must fail without modifying realDayURL
+        let corruptURL = tmpRoot.appendingPathComponent("corrupt.gpx")
+        try "not valid xml <<<".write(to: corruptURL, atomically: true, encoding: .utf8)
+        let corruptEntry = BackupEntry(id: corruptURL.path, dayKey: dayKey, fileURL: corruptURL, fileName: "corrupt.gpx", source: .localSnapshot, deviceLabel: nil, createdAt: Date(), fileSizeBytes: 16, isOriginal: false)
+        let corruptExp = expectation(description: "corrupt backup rejected")
+        BackupBrowserService.recoverBackup(corruptEntry, forDate: dayDate) { result in
+            if case .failure = result {
+                // expected
+            } else {
+                XCTFail("Corrupt backup must be rejected")
+            }
+            corruptExp.fulfill()
+        }
+        wait(for: [corruptExp], timeout: 5.0)
+
+        // Valid backup recovery succeeds AND creates forced safety backup even with localBackupSaveCopyOnEdits == false
+        let prevSaveOnEdits = SettingsManager.shared.localBackupSaveCopyOnEdits
+        SettingsManager.shared.localBackupSaveCopyOnEdits = false
+        defer { SettingsManager.shared.localBackupSaveCopyOnEdits = prevSaveOnEdits }
+
+        let validEntry = BackupEntry(id: origBackupURL.path, dayKey: dayKey, fileURL: origBackupURL, fileName: origBackupURL.lastPathComponent, source: .localOriginal, deviceLabel: nil, createdAt: Date(), fileSizeBytes: 512, isOriginal: true)
+        let recoverExp = expectation(description: "recover valid backup")
+        BackupBrowserService.recoverBackup(validEntry, forDate: dayDate) { result in
+            if case .failure(let err) = result {
+                XCTFail("Recovery failed: \(err)")
+            }
+            recoverExp.fulfill()
+        }
+        wait(for: [recoverExp], timeout: 5.0)
+
+        let recoveredRoot = try XCTUnwrap(GPXParser(withURL: realDayURL)?.parsedData())
+        XCTAssertEqual(recoveredRoot.waypoints.count, 2, "Recovered file should contain the 2 visits from original backup")
+        XCTAssertEqual(recoveredRoot.tracks.first?.type, "cycling")
+
+        let safetyBackups = (try? fm.contentsOfDirectory(atPath: realBackupDir.path)) ?? []
+        XCTAssertFalse(safetyBackups.isEmpty, "Pre-recovery safety backup must be saved before replacing current file")
     }
 
     func testWidgetSnapshotBuilderPlaceNameTopActivitiesStepsAndRollover() throws {

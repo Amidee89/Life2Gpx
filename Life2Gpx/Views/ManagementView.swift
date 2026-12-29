@@ -46,9 +46,12 @@ struct ManagementView: View {
                     }
                 }
                 
-                Section {
+                Section(header: Text("Data management")) {
+                    NavigationLink(destination: BackupBrowserView()) {
+                        Text("Backup browser")
+                    }
                     NavigationLink(destination: ImportSubmenuView()) {
-                        Text("Import")
+                        Text("Import data")
                     }
                 }
             }
@@ -91,7 +94,7 @@ struct ImportSubmenuView: View {
                 }
             }
         }
-        .navigationTitle("Import")
+        .navigationTitle("Import data")
     }
 }
 

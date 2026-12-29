@@ -54,6 +54,8 @@ struct ContentView: View {
     @State private var pendingActionFileDate: Date = Date()
     @State private var mergedTrackTimelineObject: TimelineObject?
     @State private var mergedVisitTimelineObject: TimelineObject?
+    @State private var draftNewVisitObject: TimelineObject?
+    @State private var draftNewTrackObject: TimelineObject?
     @State private var editingWaypointFromNotification: TimelineObject? = nil
     @State private var editingTrackFromNotification: TimelineObject? = nil
     @State private var notificationEditFileDate: Date = Date()
@@ -295,7 +297,55 @@ struct ContentView: View {
                         )
 
                         // Bottom action bar for edit mode
-                        if isEditMode && !selectedEditItems.isEmpty {
+                        if isEditMode && selectedEditItems.isEmpty {
+                            HStack(spacing: 12) {
+                                Button(action: {
+                                    pendingActionFileDate = selectedDate
+                                    let fallbackLoc = (locationManager.currentFilteredLocation ?? locationManager.currentRawLocation)?.coordinate
+                                    draftNewVisitObject = TimelineDraftBuilder.makeDraftVisit(
+                                        forDate: selectedDate,
+                                        timelineObjects: timelineObjects,
+                                        fallbackLocation: fallbackLoc
+                                    )
+                                }) {
+                                    VStack(spacing: 4) {
+                                        Image(systemName: "mappin.and.ellipse")
+                                        Text("Add Visit")
+                                            .font(.caption)
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 8)
+                                    .background(Color.blue)
+                                    .foregroundColor(.white)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                                }
+
+                                Button(action: {
+                                    pendingActionFileDate = selectedDate
+                                    let fallbackLoc = (locationManager.currentFilteredLocation ?? locationManager.currentRawLocation)?.coordinate
+                                    draftNewTrackObject = TimelineDraftBuilder.makeDraftTrack(
+                                        forDate: selectedDate,
+                                        timelineObjects: timelineObjects,
+                                        fallbackLocation: fallbackLoc
+                                    )
+                                }) {
+                                    VStack(spacing: 4) {
+                                        Image(systemName: "point.topleft.down.to.point.bottomright.curvepath")
+                                        Text("Add Track")
+                                            .font(.caption)
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 8)
+                                    .background(Color.indigo)
+                                    .foregroundColor(.white)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                                }
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 8)
+                            .background(Color(.systemBackground).shadow(color: .black.opacity(0.1), radius: 4, y: -2))
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                        } else if isEditMode && !selectedEditItems.isEmpty {
                             HStack(spacing: 10) {
                                 let isSingleItem = selectedEditItems.count == 1
                                 let selectedItem = isSingleItem ? timelineObjects.first(where: { $0.id == selectedEditItems.first }) : nil
@@ -539,7 +589,7 @@ struct ContentView: View {
                     locationManager.dataHasBeenUpdated = false
                     let today = Date()
                     TimelineDataStore.shared.invalidate(for: today)
-                    let isEditingSheetActive = showMergeTypePicker || pendingSplitItem != nil || showMergeVisitLocationPicker || mergedTrackTimelineObject != nil || mergedVisitTimelineObject != nil || editingWaypointFromNotification != nil || editingTrackFromNotification != nil
+                    let isEditingSheetActive = showMergeTypePicker || pendingSplitItem != nil || showMergeVisitLocationPicker || mergedTrackTimelineObject != nil || mergedVisitTimelineObject != nil || draftNewVisitObject != nil || draftNewTrackObject != nil || editingWaypointFromNotification != nil || editingTrackFromNotification != nil
                     if Calendar.autoupdatingCurrent.isDateInToday(selectedDate) && !isEditingSheetActive {
                         refreshData()
                     }
@@ -559,6 +609,8 @@ struct ContentView: View {
                 showOrganizePrompt = false
                 showCalendarPicker = false
                 groupEditorContext = nil
+                draftNewVisitObject = nil
+                draftNewTrackObject = nil
                 pendingSplitItem = nil
                 showMergeTypePicker = false
                 showMergeVisitLocationPicker = false
@@ -758,6 +810,34 @@ struct ContentView: View {
                 onSave: { _, _ in },
                 customSaveAction: { updatedWaypoint, place, wasUnknown in
                     performMergeVisitSave(updatedWaypoint: updatedWaypoint)
+                }
+            )
+        }
+        .sheet(item: $draftNewVisitObject, onDismiss: {
+            draftNewVisitObject = nil
+        }) { draftVisit in
+            let targetDate = pendingActionFileDate
+            EditVisitView(
+                timelineObject: draftVisit,
+                fileDate: targetDate,
+                navigationTitleText: "Add Visit",
+                onSave: { _, _ in },
+                customSaveAction: { newWaypoint, _, _ in
+                    performAddVisitSave(newWaypoint: newWaypoint, forDate: targetDate)
+                }
+            )
+        }
+        .sheet(item: $draftNewTrackObject, onDismiss: {
+            draftNewTrackObject = nil
+        }) { draftTrack in
+            let targetDate = pendingActionFileDate
+            EditTrackView(
+                timelineObject: draftTrack,
+                fileDate: targetDate,
+                navigationTitleText: "Add Track",
+                onSaveChanges: {},
+                customSaveAction: { newTrack in
+                    performAddTrackSave(newTrack: newTrack, forDate: targetDate)
                 }
             )
         }
@@ -1171,6 +1251,41 @@ struct ContentView: View {
                 }
                 TimelineDataStore.shared.invalidate(for: date)
                 self.refreshData()
+            }
+        }
+    }
+
+    private func performAddVisitSave(newWaypoint: GPXWaypoint, forDate targetDate: Date) {
+        GPXManager.shared.addWaypoint(newWaypoint, forDate: targetDate) { success in
+            DispatchQueue.main.async {
+                self.exitEditMode()
+                if success {
+                    self.draftNewVisitObject = nil
+                } else {
+                    self.saveErrorMessage = "Failed to add visit to GPX file."
+                    self.showSaveError = true
+                }
+                TimelineDataStore.shared.invalidate(for: targetDate)
+                self.refreshData()
+                self.centerAllData()
+            }
+        }
+    }
+
+    private func performAddTrackSave(newTrack: GPXTrack, forDate targetDate: Date) {
+        GPXManager.shared.addTrack(newTrack, forDate: targetDate) { success in
+            DispatchQueue.main.async {
+                self.exitEditMode()
+                if success {
+                    self.draftNewTrackObject = nil
+                    NotificationManager.shared.updateOrCancelUnknownTrackNotification(forDate: targetDate)
+                } else {
+                    self.saveErrorMessage = "Failed to add track to GPX file."
+                    self.showSaveError = true
+                }
+                TimelineDataStore.shared.invalidate(for: targetDate)
+                self.refreshData()
+                self.centerAllData()
             }
         }
     }

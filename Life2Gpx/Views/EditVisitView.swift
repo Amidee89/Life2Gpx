@@ -8,6 +8,7 @@ struct EditVisitView: View {
     let timelineObject: TimelineObject
     var onSave: (Place?, Bool) -> Void
     var customSaveAction: ((_ updatedWaypoint: GPXWaypoint, _ place: Place?, _ wasUnknown: Bool) -> Void)? = nil
+    var navigationTitleText: String = "Edit Visit"
     let fileDate: Date
     
     @State private var selectedPlace: Place?
@@ -66,9 +67,10 @@ struct EditVisitView: View {
         return false
     }
     
-    init(timelineObject: TimelineObject, fileDate: Date, onSave: @escaping (Place?, Bool) -> Void, customSaveAction: ((_ updatedWaypoint: GPXWaypoint, _ place: Place?, _ wasUnknown: Bool) -> Void)? = nil) {
+    init(timelineObject: TimelineObject, fileDate: Date, navigationTitleText: String = "Edit Visit", onSave: @escaping (Place?, Bool) -> Void, customSaveAction: ((_ updatedWaypoint: GPXWaypoint, _ place: Place?, _ wasUnknown: Bool) -> Void)? = nil) {
         self.timelineObject = timelineObject
         self.fileDate = fileDate
+        self.navigationTitleText = navigationTitleText
         self.onSave = onSave
         self.customSaveAction = customSaveAction
         
@@ -296,7 +298,7 @@ struct EditVisitView: View {
                     }
                 }
             }
-            .navigationTitle("Edit Visit")
+            .navigationTitle(navigationTitleText)
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button("Cancel") {

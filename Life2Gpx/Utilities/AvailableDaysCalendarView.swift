@@ -31,17 +31,19 @@ enum AvailableDaysCalendarPolicy {
     }
 
     /// Returns true if the user is allowed to select `components` in the calendar:
-    /// any day with recorded GPX data, plus Today (so users can always jump back to Today).
+    /// any day in `availableDayKeys`, plus Today when `allowTodayWithoutData` is true.
     static func isDateSelectable(
         _ components: DateComponents,
         availableDayKeys: Set<String>,
         today: Date = Date(),
+        allowTodayWithoutData: Bool = true,
         calendar: Calendar = .autoupdatingCurrent
     ) -> Bool {
         guard let key = dayKey(from: components) else { return false }
         if availableDayKeys.contains(key) {
             return true
         }
+        guard allowTodayWithoutData else { return false }
         return key == dayKey(for: today, calendar: calendar)
     }
 }
@@ -51,6 +53,7 @@ struct AvailableDaysCalendarPicker: UIViewRepresentable {
     let minDate: Date
     let maxDate: Date
     let availableDayKeys: Set<String>
+    var allowTodayWithoutData: Bool = true
     let onSelectDate: () -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -106,8 +109,12 @@ struct AvailableDaysCalendarPicker: UIViewRepresentable {
 
     private func configureDateRange(on calendarView: UICalendarView, calendar: Calendar) {
         let todayStart = calendar.startOfDay(for: Date())
-        let start = min(calendar.startOfDay(for: minDate), calendar.startOfDay(for: selectedDate), todayStart)
-        let endBase = max(calendar.startOfDay(for: maxDate), calendar.startOfDay(for: selectedDate), todayStart)
+        let start = allowTodayWithoutData
+            ? min(calendar.startOfDay(for: minDate), calendar.startOfDay(for: selectedDate), todayStart)
+            : min(calendar.startOfDay(for: minDate), calendar.startOfDay(for: selectedDate))
+        let endBase = allowTodayWithoutData
+            ? max(calendar.startOfDay(for: maxDate), calendar.startOfDay(for: selectedDate), todayStart)
+            : max(calendar.startOfDay(for: maxDate), calendar.startOfDay(for: selectedDate))
         let end = calendar.date(byAdding: DateComponents(day: 1, second: -1), to: endBase) ?? endBase
         if end >= start {
             let newRange = DateInterval(start: start, end: end)
@@ -133,7 +140,8 @@ struct AvailableDaysCalendarPicker: UIViewRepresentable {
             guard let dateComponents else { return false }
             return AvailableDaysCalendarPolicy.isDateSelectable(
                 dateComponents,
-                availableDayKeys: parent.availableDayKeys
+                availableDayKeys: parent.availableDayKeys,
+                allowTodayWithoutData: parent.allowTodayWithoutData
             )
         }
 
@@ -159,6 +167,11 @@ struct AvailableDaysCalendarSheet: View {
     let minDate: Date
     let maxDate: Date
     let availableDayKeys: Set<String>
+    var allowTodayWithoutData: Bool = true
+    var quickJumpTitle: String = "Today"
+    var quickJumpDate: Date? = nil
+    var footerSingularLabel: String = "recorded day"
+    var footerPluralLabel: String = "recorded days"
 
     var body: some View {
         NavigationStack {
@@ -168,6 +181,7 @@ struct AvailableDaysCalendarSheet: View {
                     minDate: minDate,
                     maxDate: maxDate,
                     availableDayKeys: availableDayKeys,
+                    allowTodayWithoutData: allowTodayWithoutData,
                     onSelectDate: {
                         dismiss()
                     }
@@ -175,7 +189,7 @@ struct AvailableDaysCalendarSheet: View {
                 .padding(.horizontal, 12)
                 .padding(.top, 4)
 
-                Text("\(availableDayKeys.count) recorded \(availableDayKeys.count == 1 ? "day" : "days")")
+                Text("\(availableDayKeys.count) \(availableDayKeys.count == 1 ? footerSingularLabel : footerPluralLabel)")
                     .font(.caption)
                     .foregroundColor(.secondary)
                     .padding(.vertical, 10)
@@ -184,8 +198,8 @@ struct AvailableDaysCalendarSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
-                    Button("Today") {
-                        selectedDate = Date()
+                    Button(quickJumpTitle) {
+                        selectedDate = quickJumpDate ?? Date()
                         dismiss()
                     }
                 }

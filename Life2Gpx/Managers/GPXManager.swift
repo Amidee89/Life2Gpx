@@ -313,6 +313,72 @@ class GPXManager {
         return (gpx.waypoints, cleanedTracks, rootGroups)
     }
 
+    /// Atomically replaces a day's GPX file on the serial I/O queue (used by Backup Browser recovery)
+    /// so recovery never races with background location writes and refreshes caches & widgets cleanly.
+    func replaceDayFileAtomically(
+        forDate date: Date,
+        withRawGPXData data: Data,
+        createSafetyBackup: Bool = true,
+        completion: ((Result<URL, Error>) -> Void)? = nil
+    ) {
+        ioQueue.async { [weak self] in
+            guard let self = self else {
+                DispatchQueue.main.async {
+                    completion?(.failure(NSError(domain: "GPXManager", code: -1, userInfo: [NSLocalizedDescriptionKey: "GPXManager unavailable."])))
+                }
+                return
+            }
+
+            let fileManager = FileManager.default
+            let targetURL = self.fileURL(forDate: date)
+            let existingURL = self.resolvedFileURL(forDate: date)
+            let dateStr = self.dateString(for: date)
+
+            do {
+                let parentDir = targetURL.deletingLastPathComponent()
+                if !fileManager.fileExists(atPath: parentDir.path) {
+                    try fileManager.createDirectory(at: parentDir, withIntermediateDirectories: true)
+                }
+
+                if createSafetyBackup && fileManager.fileExists(atPath: existingURL.path) {
+                    LocalBackupManager.shared.backupFileBeforeEdit(
+                        originalFileURL: existingURL,
+                        date: date,
+                        backupType: "Gpx",
+                        force: true
+                    )
+                }
+
+                try data.write(to: targetURL, options: .atomic)
+                // If an older unmigrated root file existed alongside, remove it so the recovered canonical file wins.
+                if existingURL.path != targetURL.path && fileManager.fileExists(atPath: existingURL.path) {
+                    try? fileManager.removeItem(at: existingURL)
+                }
+
+                self.rootExtensionsCache.removeValue(forKey: dateStr)
+                let (waypoints, tracks, _) = self._loadFileWithGroupsSync(forDate: date)
+                if Calendar.autoupdatingCurrent.isDateInToday(date) {
+                    WidgetSnapshotManager.shared.publishFromGPX(
+                        waypoints: waypoints,
+                        tracks: tracks,
+                        forDate: date,
+                        forceReload: true
+                    )
+                }
+
+                LogManager.shared.logData(context: "GPXManager", content: "Recovered GPX file atomically for \(dateStr).", verbosity: 2)
+                DispatchQueue.main.async {
+                    completion?(.success(targetURL))
+                }
+            } catch {
+                LogManager.shared.logData(context: "GPXManager", content: "Failed to recover GPX file for \(dateStr): \(error.localizedDescription)", verbosity: 1)
+                DispatchQueue.main.async {
+                    completion?(.failure(error))
+                }
+            }
+        }
+    }
+
     /// Canonical path for new writes: Gpx/year/yyyy-MM-dd.gpx
     private func fileURL(forDate date: Date) -> URL {
         let fileManager = FileManager.default
@@ -409,6 +475,44 @@ class GPXManager {
                 completion(availableKeys, earliestDate, latestDate)
             }
         }
+    }
+
+    func addWaypoint(
+        _ waypoint: GPXWaypoint,
+        forDate date: Date,
+        autoMergeSamePlaceVisits: Bool = SettingsManager.shared.autoMergeConsecutiveSamePlaceVisits,
+        completion: ((Bool) -> Void)? = nil
+    ) {
+        let dateStr = dateString(for: date)
+        performTransaction(forDate: date, createBackup: true, mutate: { fileWaypoints, fileTracks in
+            fileWaypoints.append(waypoint)
+            self.sortWaypointsChronologically(&fileWaypoints)
+            self.applyAutoMergeVisitsIfEnabled(
+                waypoints: &fileWaypoints,
+                tracks: fileTracks,
+                dateStr: dateStr,
+                enabled: autoMergeSamePlaceVisits,
+                restrictToTargetWaypoint: waypoint
+            )
+            return true
+        }, completion: completion)
+    }
+
+    func addTrack(
+        _ track: GPXTrack,
+        forDate date: Date,
+        completion: ((Bool) -> Void)? = nil
+    ) {
+        let cleaned = GPXUtils.pruneEmptySegmentsAndTracks([track])
+        guard let validTrack = cleaned.first else {
+            DispatchQueue.main.async { completion?(false) }
+            return
+        }
+        performTransaction(forDate: date, createBackup: true, mutate: { _, fileTracks in
+            fileTracks.append(validTrack)
+            self.sortTracksChronologically(&fileTracks)
+            return true
+        }, completion: completion)
     }
 
     func updateWaypoint(

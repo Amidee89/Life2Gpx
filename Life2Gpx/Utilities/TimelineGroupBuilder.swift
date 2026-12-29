@@ -9,6 +9,8 @@
 
 import Foundation
 import SwiftUI
+import CoreLocation
+import CoreGPX
 
 struct TimelineGroupBuilder {
     /// Produces the ordered `[TimelineDisplayItem]` for a day's timeline objects.
@@ -260,5 +262,118 @@ struct EditGroupSheet: View {
                 IconPickerView(selectedIcon: $selectedIcon)
             }
         }
+    }
+}
+
+// MARK: - New Visit / Track Draft Builders (Edit Mode Creation)
+
+enum TimelineDraftBuilder {
+    static func defaultCoordinate(
+        from timelineObjects: [TimelineObject],
+        fallbackLocation: CLLocationCoordinate2D?
+    ) -> CLLocationCoordinate2D {
+        if let lastCoord = timelineObjects.last?.identifiableCoordinates.last?.coordinates.last,
+           lastCoord.latitude.isFinite, lastCoord.longitude.isFinite {
+            return lastCoord
+        }
+        if let fallbackLocation,
+           fallbackLocation.latitude.isFinite, fallbackLocation.longitude.isFinite {
+            return fallbackLocation
+        }
+        return CLLocationCoordinate2D(latitude: 37.7749, longitude: -122.4194)
+    }
+
+    static func defaultTimestamp(
+        for selectedDate: Date,
+        timelineObjects: [TimelineObject],
+        now: Date = Date(),
+        calendar: Calendar = .autoupdatingCurrent
+    ) -> Date {
+        if calendar.isDate(selectedDate, inSameDayAs: now) {
+            return now
+        }
+        let dayStart = calendar.startOfDay(for: selectedDate)
+        let dayEnd = calendar.date(byAdding: DateComponents(day: 1, second: -60), to: dayStart) ?? selectedDate
+
+        if let lastStart = timelineObjects.compactMap(\.startDate).max() {
+            let candidate = lastStart.addingTimeInterval(600)
+            return min(max(candidate, dayStart), dayEnd)
+        }
+        return calendar.date(byAdding: .hour, value: 12, to: dayStart) ?? selectedDate
+    }
+
+    static func makeDraftVisit(
+        forDate selectedDate: Date,
+        timelineObjects: [TimelineObject],
+        fallbackLocation: CLLocationCoordinate2D?,
+        now: Date = Date(),
+        calendar: Calendar = .autoupdatingCurrent
+    ) -> TimelineObject {
+        let coord = defaultCoordinate(from: timelineObjects, fallbackLocation: fallbackLocation)
+        let timestamp = defaultTimestamp(for: selectedDate, timelineObjects: timelineObjects, now: now, calendar: calendar)
+        let tz = TimeZoneResolver.shared.resolve(latitude: coord.latitude, longitude: coord.longitude) ?? calendar.timeZone
+
+        let waypoint = GPXWaypoint(latitude: coord.latitude, longitude: coord.longitude)
+        waypoint.time = timestamp
+        GPXUtils.updateExtension(for: waypoint, with: [
+            GPXExtensionKey.timezoneOffset.rawValue: String(tz.secondsFromGMT(for: timestamp))
+        ])
+
+        return TimelineObject(
+            type: .waypoint,
+            startDate: timestamp,
+            endDate: timestamp,
+            name: nil,
+            coordinates: [IdentifiableCoordinates(coordinates: [coord])],
+            points: [waypoint]
+        )
+    }
+
+    static func makeDraftTrack(
+        forDate selectedDate: Date,
+        timelineObjects: [TimelineObject],
+        fallbackLocation: CLLocationCoordinate2D?,
+        defaultTrackType: String = "walking",
+        now: Date = Date(),
+        calendar: Calendar = .autoupdatingCurrent
+    ) -> TimelineObject {
+        let startCoord = defaultCoordinate(from: timelineObjects, fallbackLocation: fallbackLocation)
+        let endCoord = CLLocationCoordinate2D(
+            latitude: min(89.9, startCoord.latitude + 0.0004), // ~44 m north so initial polyline is visible & tappable
+            longitude: startCoord.longitude
+        )
+        let startTime = defaultTimestamp(for: selectedDate, timelineObjects: timelineObjects, now: now, calendar: calendar)
+        let dayEnd = calendar.date(byAdding: DateComponents(day: 1, second: -10), to: calendar.startOfDay(for: selectedDate)) ?? startTime.addingTimeInterval(300)
+        let endTime = min(startTime.addingTimeInterval(300), max(startTime.addingTimeInterval(60), dayEnd))
+        let tz = TimeZoneResolver.shared.resolve(latitude: startCoord.latitude, longitude: startCoord.longitude) ?? calendar.timeZone
+        let tzOffsetStr = String(tz.secondsFromGMT(for: startTime))
+
+        let p1 = GPXTrackPoint(latitude: startCoord.latitude, longitude: startCoord.longitude)
+        p1.time = startTime
+        GPXUtils.updateExtension(for: p1, with: [GPXExtensionKey.timezoneOffset.rawValue: tzOffsetStr])
+
+        let p2 = GPXTrackPoint(latitude: endCoord.latitude, longitude: endCoord.longitude)
+        p2.time = endTime
+        GPXUtils.updateExtension(for: p2, with: [GPXExtensionKey.timezoneOffset.rawValue: tzOffsetStr])
+
+        let segment = GPXTrackSegment()
+        segment.add(trackpoints: [p1, p2])
+
+        let track = GPXTrack()
+        track.type = defaultTrackType
+        track.add(trackSegment: segment)
+
+        return TimelineObject(
+            type: .track,
+            startDate: startTime,
+            endDate: endTime,
+            trackType: defaultTrackType,
+            duration: calculateDuration(from: startTime, to: endTime),
+            meters: Int(calculateDistance(from: p1, to: p2)),
+            numberOfPoints: 2,
+            coordinates: [IdentifiableCoordinates(coordinates: [startCoord, endCoord])],
+            points: [p1, p2],
+            track: track
+        )
     }
 }
