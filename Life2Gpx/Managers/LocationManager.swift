@@ -70,6 +70,8 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     private let locationHistoryLock = NSLock()
     private var filteredByPositionQueue: [CLLocation] = []
     private var lastSkippedLocation: CLLocation?
+    private var lastWorkoutCheckTime: Date = Date.distantPast
+    private let movingWorkoutCheckInterval: TimeInterval = 60.0
 
 
     override init() {
@@ -329,7 +331,10 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
         }
         
         if currentFilteredLocation == nil {
-            if let location = locationManager.location {
+            if let lastQueued = filteredByPositionQueue.last {
+                currentFilteredLocation = lastQueued
+                LogManager.shared.logData(context: "LocationManager", content: "ForceMidnightUpdate: Using last location from filteredByPositionQueue.", verbosity: 4)
+            } else if let location = locationManager.location {
                 currentFilteredLocation = location
                 LogManager.shared.logData(context: "LocationManager", content: "ForceMidnightUpdate: Using last known locationmanager location.", verbosity: 4)
             } else {
@@ -341,11 +346,6 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
         
         isMidnightUpdateInProgress = true
         currentDate = now
-        
-        if !filteredByPositionQueue.isEmpty {
-            filteredByPositionQueue.removeAll()
-            LogManager.shared.logData(context: "LocationManager", content: "ForceMidnightUpdate: Cleared filteredByPositionQueue for the new day.", verbosity: 4)
-        }
         
         let rawType = UserDefaults.standard.string(forKey: "lastUpdateType") ?? ""
         let updateType = (bootstrapState == .ready)
@@ -912,12 +912,32 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
 
     }
     
+    static func averageLocation(from locations: [CLLocation], timestamp: Date) -> CLLocation? {
+        guard !locations.isEmpty else { return nil }
+        let count = Double(locations.count)
+        let avgLatitude = locations.reduce(0.0) { $0 + $1.coordinate.latitude } / count
+        let avgLongitude = locations.reduce(0.0) { $0 + $1.coordinate.longitude } / count
+        let avgAltitude = locations.reduce(0.0) { $0 + $1.altitude } / count
+        let avgHorizontalAccuracy = locations.reduce(0.0) { $0 + $1.horizontalAccuracy } / count
+        let avgVerticalAccuracy = locations.reduce(0.0) { $0 + $1.verticalAccuracy } / count
+
+        let avgCoordinate = CLLocationCoordinate2D(latitude: avgLatitude, longitude: avgLongitude)
+        return CLLocation(
+            coordinate: avgCoordinate,
+            altitude: avgAltitude,
+            horizontalAccuracy: avgHorizontalAccuracy,
+            verticalAccuracy: avgVerticalAccuracy,
+            timestamp: timestamp
+        )
+    }
+
     private func appendLocationToFile(type: LocationUpdateType, debug: String = "") {
         let appendGeneration = anchorMutationGeneration
+        let isMidnightUpdate = (debug == "Midnight Update")
         guard var location = currentFilteredLocation else {
             print("No location to save")
             LogManager.shared.logData(context: "GPXAppend", content: "Attempting to append point failed: currentFilteredLocation is nil. Type: \(type.rawValue), Debug: '\(debug)'.", verbosity: 2)
-            if debug == "Midnight Update" {
+            if isMidnightUpdate {
                 self.isMidnightUpdateInProgress = false
             }
             return
@@ -926,28 +946,20 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
         if type == .stationary, !filteredByPositionQueue.isEmpty {
             let queueSize = filteredByPositionQueue.count
             LogManager.shared.logData(context: "GPXAppend", content: "Averaging location for stationary point from a queue of \(queueSize) points.", verbosity: 4)
-            let count = Double(queueSize)
-            let avgLatitude = filteredByPositionQueue.reduce(0.0) { $0 + $1.coordinate.latitude } / count
-            let avgLongitude = filteredByPositionQueue.reduce(0.0) { $0 + $1.coordinate.longitude } / count
-            let avgAltitude = filteredByPositionQueue.reduce(0.0) { $0 + $1.altitude } / count
-            let avgHorizontalAccuracy = filteredByPositionQueue.reduce(0.0) { $0 + $1.horizontalAccuracy } / count
-            let avgVerticalAccuracy = filteredByPositionQueue.reduce(0.0) { $0 + $1.verticalAccuracy } / count
-
-            let avgCoordinate = CLLocationCoordinate2D(latitude: avgLatitude, longitude: avgLongitude)
-            let firstTimestamp = filteredByPositionQueue.first?.timestamp ?? Date()
-            
-            location = CLLocation(coordinate: avgCoordinate,
-                                  altitude: avgAltitude,
-                                  horizontalAccuracy: avgHorizontalAccuracy,
-                                  verticalAccuracy: avgVerticalAccuracy,
-                                  timestamp: firstTimestamp)
+            let timestamp = isMidnightUpdate ? Date() : (filteredByPositionQueue.first?.timestamp ?? Date())
+            if let avgLocation = LocationManager.averageLocation(from: filteredByPositionQueue, timestamp: timestamp) {
+                location = avgLocation
+            }
+            if isMidnightUpdate {
+                filteredByPositionQueue.removeAll()
+                LogManager.shared.logData(context: "GPXAppend", content: "Cleared filteredByPositionQueue after midnight stationary averaging.", verbosity: 4)
+            }
         }
         
         let appendAttemptTime = Date()
         let appendId = UUID().uuidString.prefix(8)
         LogManager.shared.logData(context: "GPXAppend", content: "[\(appendId)] Attempting to append point at \(appendAttemptTime). Type: \(type.rawValue), Location: (\(location.coordinate.latitude), \(location.coordinate.longitude)), Debug: '\(debug)'.", verbosity: 3)
 
-        let isMidnightUpdate = (debug == "Midnight Update")
         if !isMidnightUpdate, let lastAppend = lastAppendCall {
             let timeSinceLastAppend = appendAttemptTime.timeIntervalSince(lastAppend)
             LogManager.shared.logData(context: "GPXAppend", content: "[\(appendId)] Debounce check: Current time \(appendAttemptTime), lastAppendCall \(String(describing: lastAppendCall)), difference: \(timeSinceLastAppend) seconds.", verbosity: 5)
@@ -958,6 +970,10 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
             }
         }
         lastAppendCall = appendAttemptTime
+
+        if type == .stationary {
+            self.currentFilteredLocation = location
+        }
         
         let dispatchGroup = DispatchGroup()
         var fetchedSteps: Int = 0
@@ -1054,6 +1070,16 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
             var pendingRuleEvaluation: (track: GPXTrack, prevWp: GPXWaypoint?, nextWp: GPXWaypoint)? = nil
             var shouldNotifyUnknownTracksDirectly = false
             var committedAnchor: PersistedTrackingAnchor? = nil
+            var didStartNewTrack = false
+            var didSaveStationaryWaypoint = false
+
+            if type == .moving,
+               SettingsManager.shared.hasCompletedOnboarding,
+               WorkoutManager.shared.isProtectedDataAvailable,
+               saveDate.timeIntervalSince(self.lastWorkoutCheckTime) >= self.movingWorkoutCheckInterval {
+                self.lastWorkoutCheckTime = saveDate
+                WorkoutManager.shared.checkActiveOrRecentWorkouts()
+            }
 
             GPXManager.shared.performTransaction(forDate: saveDate, createBackup: false, mutate: { gpxWaypoints, gpxTracks in
                 var unattachedStepsToCarryToNewElement = 0
@@ -1261,6 +1287,7 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
                         gpxTracks[lastTrackIndex] = modifiedLastTrack
                         
                     } else {
+                        didStartNewTrack = true
                         let newSegment = GPXTrackSegment()
                         
                         let settings = SettingsManager.shared
@@ -1431,6 +1458,7 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
                     }
                     
                     gpxWaypoints.append(newWaypoint)
+                    didSaveStationaryWaypoint = true
                     let settings = SettingsManager.shared
                     var finalAnchorLat = newWaypoint.latitude ?? location.coordinate.latitude
                     var finalAnchorLon = newWaypoint.longitude ?? location.coordinate.longitude
@@ -1534,6 +1562,16 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
                     NotificationManager.shared.checkAndNotifyUnknownTracks(forDate: saveDate)
                 }
 
+                if didStartNewTrack,
+                   SettingsManager.shared.hasCompletedOnboarding,
+                   WorkoutManager.shared.isProtectedDataAvailable {
+                    self.lastWorkoutCheckTime = Date()
+                    WorkoutManager.shared.checkActiveOrRecentWorkouts()
+                }
+                if didSaveStationaryWaypoint && success && SettingsManager.shared.hasCompletedOnboarding {
+                    WorkoutManager.shared.syncWorkoutsToGPX(for: saveDate)
+                }
+
                 if isMidnightUpdate {
                     self.isMidnightUpdateInProgress = false
                     if success {
@@ -1565,7 +1603,6 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
             lastBackgroundTaskCheck = now
             DispatchQueue.main.async {
                 iCloudBackupManager.shared.checkAndRunBackupIfNeeded()
-                WorkoutManager.shared.syncWorkoutsToGPX()
                 NotificationManager.shared.refreshDailyRecapNotifications()
             }
         }

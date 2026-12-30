@@ -622,7 +622,7 @@ struct DataCleanupView: View {
                 }
             } else {
                 await MainActor.run {
-                    fixingIssueIDs.remove(issue.id)
+                    _ = fixingIssueIDs.remove(issue.id)
                 }
             }
         }
