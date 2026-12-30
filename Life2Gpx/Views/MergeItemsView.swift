@@ -101,6 +101,9 @@ struct MergeTypePickerView: View {
             } message: {
                 Text("The selected items are not next to each other in the timeline. Merging them may result in a non-chronological timeline order.")
             }
+            .onReceive(NotificationCenter.default.publisher(for: .loadTodayData)) { _ in
+                dismiss()
+            }
         }
     }
 
@@ -155,6 +158,20 @@ struct MergeLocationPickerView: View {
             VStack(spacing: 0) {
                 // Map preview
                 Map(position: $cameraPosition) {
+                    // Render track polylines so track-only merges are immediately visible on the map.
+                    ForEach(items.filter { $0.type == .track }) { item in
+                        let coords = CoordinateConverter.forMapDisplay(
+                            item.points.compactMap { pt -> CLLocationCoordinate2D? in
+                                guard let lat = pt.latitude, let lon = pt.longitude else { return nil }
+                                return CLLocationCoordinate2D(latitude: lat, longitude: lon)
+                            }
+                        )
+                        if coords.count >= 2 {
+                            MapPolyline(coordinates: coords)
+                                .stroke(Color.blue.opacity(0.6), lineWidth: 3)
+                        }
+                    }
+
                     ForEach(Array(candidatePoints.enumerated()), id: \.offset) { index, candidate in
                         if let lat = candidate.point.latitude, let lon = candidate.point.longitude {
                             let coord = CoordinateConverter.forMapDisplay(CLLocationCoordinate2D(latitude: lat, longitude: lon))
@@ -169,6 +186,13 @@ struct MergeLocationPickerView: View {
                                     }
                                     .frame(width: 24, height: 24)
                                 }
+                            } else if candidate.isWaypoint {
+                                Annotation(candidate.label, coordinate: coord) {
+                                    Circle()
+                                        .fill(Color.orange.opacity(0.85))
+                                        .overlay(Circle().stroke(Color.white, lineWidth: 1.5))
+                                        .frame(width: 12, height: 12)
+                                }
                             }
                         }
                     }
@@ -176,7 +200,7 @@ struct MergeLocationPickerView: View {
                 .frame(height: 200)
 
                 List {
-                    Section("Choose Visit Location") {
+                    Section {
                         ForEach(Array(candidatePoints.enumerated()), id: \.offset) { index, candidate in
                             Button(action: {
                                 selectedPointIndex = index
@@ -221,6 +245,13 @@ struct MergeLocationPickerView: View {
                             }
                             .listRowBackground(index == selectedPointIndex ? Color.blue.opacity(0.1) : Color.clear)
                         }
+                    } header: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Choose Visit Time and Location")
+                            Text("You will be able to edit the point before committing the merge")
+                                .font(.footnote)
+                                .textCase(.none)
+                        }
                     }
                 }
                 .listStyle(.insetGrouped)
@@ -230,7 +261,7 @@ struct MergeLocationPickerView: View {
             .navigationBarItems(
                 leading: Button("Cancel") { dismiss() },
                 trailing: Button("Next") {
-                    if let index = selectedPointIndex {
+                    if let index = selectedPointIndex, candidatePoints.indices.contains(index) {
                         onSelect(candidatePoints[index].point)
                     }
                 }
@@ -253,6 +284,9 @@ struct MergeLocationPickerView: View {
                     let center = displayCoords[displayCoords.count / 2]
                     cameraPosition = .region(MKCoordinateRegion(center: center, span: span))
                 }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .loadTodayData)) { _ in
+                dismiss()
             }
         }
     }
@@ -279,6 +313,60 @@ struct MergeHelpers {
         return true
     }
 
+    private static let waypointOnlyExtensionKeys: Set<String> = [
+        GPXExtensionKey.address.rawValue,
+        GPXExtensionKey.placeId.rawValue,
+        GPXExtensionKey.facebookPlaceId.rawValue,
+        GPXExtensionKey.mapboxPlaceId.rawValue,
+        GPXExtensionKey.mapboxCategoryId.rawValue,
+        GPXExtensionKey.foursquareVenueId.rawValue,
+        GPXExtensionKey.foursquareCategoryId.rawValue,
+        GPXExtensionKey.googlePlacesId.rawValue,
+        GPXExtensionKey.googlePlacesCategoryId.rawValue,
+        GPXExtensionKey.yelpId.rawValue,
+        GPXExtensionKey.yelpCategoryId.rawValue,
+        GPXExtensionKey.applePlaceId.rawValue,
+        GPXExtensionKey.appleCategoryId.rawValue,
+        GPXExtensionKey.osmNodeId.rawValue,
+        GPXExtensionKey.osmCategoryId.rawValue,
+        GPXExtensionKey.herePlaceId.rawValue,
+        GPXExtensionKey.hereCategoryId.rawValue,
+        GPXExtensionKey.gaodePlaceId.rawValue,
+        GPXExtensionKey.gaodeCategoryId.rawValue,
+        GPXExtensionKey.groupId.rawValue,
+        GPXExtensionKey.groupName.rawValue
+    ]
+
+    private static let trackpointOnlyExtensionKeys: Set<String> = [
+        GPXExtensionKey.workoutType.rawValue,
+        GPXExtensionKey.activityConfidence.rawValue,
+        GPXExtensionKey.walking.rawValue,
+        GPXExtensionKey.running.rawValue,
+        GPXExtensionKey.cycling.rawValue,
+        GPXExtensionKey.automotive.rawValue,
+        GPXExtensionKey.stationary.rawValue,
+        GPXExtensionKey.speed.rawValue,
+        GPXExtensionKey.speedAccuracy.rawValue,
+        GPXExtensionKey.course.rawValue,
+        GPXExtensionKey.courseAccuracy.rawValue,
+        GPXExtensionKey.groupId.rawValue,
+        GPXExtensionKey.groupName.rawValue
+    ]
+
+    private static func copyExtensions(_ extensions: GPXExtensions?, excluding excludedKeys: Set<String>) -> GPXExtensions? {
+        guard let extensions else { return nil }
+        var filtered: [String: String] = [:]
+        for child in extensions.children {
+            if !excludedKeys.contains(child.name), let text = child.text {
+                filtered[child.name] = text
+            }
+        }
+        guard !filtered.isEmpty else { return nil }
+        let copy = GPXExtensions()
+        copy.append(at: nil, contents: filtered)
+        return copy
+    }
+
     /// Build a merged track from selected timeline objects.
     /// All points are combined into a single track with one segment, sorted chronologically.
     static func buildMergedTrack(from items: [TimelineObject]) -> GPXTrack {
@@ -293,21 +381,25 @@ struct MergeHelpers {
         allPoints.sort { ($0.time ?? Date.distantPast) < ($1.time ?? Date.distantPast) }
 
         for point in allPoints {
-            let trackPoint = GPXTrackPoint(latitude: point.latitude ?? 0, longitude: point.longitude ?? 0)
+            guard let lat = point.latitude, let lon = point.longitude else { continue }
+            let trackPoint = GPXTrackPoint(latitude: lat, longitude: lon)
             trackPoint.elevation = point.elevation
             trackPoint.time = point.time
-            trackPoint.extensions = GPXUtils.copyExtensions(point.extensions)
+            trackPoint.extensions = copyExtensions(point.extensions, excluding: waypointOnlyExtensionKeys)
             segment.add(trackpoint: trackPoint)
         }
 
-        track.add(trackSegment: segment)
+        if !segment.points.isEmpty {
+            track.add(trackSegment: segment)
+        }
 
-        // Use the track type of the track with the most points
+        // Use the track type of the track with the most points (preserving nil/unknown if unknown)
         let trackItems = items.filter { $0.type == .track }
         if let largestTrack = trackItems.max(by: { $0.points.count < $1.points.count }) {
-            track.type = largestTrack.trackType
+            let trimmed = largestTrack.trackType?.trimmingCharacters(in: .whitespacesAndNewlines)
+            track.type = (trimmed?.isEmpty == false && trimmed?.lowercased() != "unknown") ? trimmed : nil
         } else {
-            track.type = "walking"
+            track.type = nil
         }
 
         return track
@@ -323,8 +415,10 @@ struct MergeHelpers {
         var totalDistance: Double = 0
         var totalSteps = 0
         for i in 1..<allPoints.count {
-            let prev = CLLocation(latitude: allPoints[i-1].latitude ?? 0, longitude: allPoints[i-1].longitude ?? 0)
-            let curr = CLLocation(latitude: allPoints[i].latitude ?? 0, longitude: allPoints[i].longitude ?? 0)
+            guard let lat1 = allPoints[i-1].latitude, let lon1 = allPoints[i-1].longitude,
+                  let lat2 = allPoints[i].latitude, let lon2 = allPoints[i].longitude else { continue }
+            let prev = CLLocation(latitude: lat1, longitude: lon1)
+            let curr = CLLocation(latitude: lat2, longitude: lon2)
             totalDistance += prev.distance(from: curr)
         }
         for point in allPoints {
@@ -356,7 +450,7 @@ struct MergeHelpers {
             type: .track,
             startDate: startDate,
             endDate: endDate,
-            trackType: mergedTrack.type ?? "walking",
+            trackType: mergedTrack.type,
             duration: duration,
             steps: totalSteps,
             meters: Int(totalDistance),
@@ -370,7 +464,9 @@ struct MergeHelpers {
 
     /// Build a TimelineObject wrapping a merged waypoint for use with EditVisitView.
     static func buildMergedVisitTimelineObject(at point: GPXWaypoint, from items: [TimelineObject]) -> TimelineObject {
-        let mergedPoint = GPXUtils.deepCopyPoint(point)
+        let mergedPoint = GPXUtils.deepCopyAsWaypoint(point)
+        // Strip trackpoint-only motion/sensor extensions so the resulting waypoint stays clean.
+        mergedPoint.extensions = copyExtensions(mergedPoint.extensions, excluding: trackpointOnlyExtensionKeys)
 
         let earliestTime = items.compactMap { $0.startDate }.min()
         if let earliestTime = earliestTime {

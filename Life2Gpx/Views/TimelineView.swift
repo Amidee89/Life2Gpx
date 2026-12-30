@@ -100,6 +100,7 @@ final class TimelinePhotoStore: ObservableObject {
     private let fullImageCache = NSCache<NSString, UIImage>()
 
     private static let requestTimeoutSeconds: UInt64 = 10
+    private let maxInFlightPhotoRequests = 8
 
     var canReadPhotos: Bool {
         authorizationStatus == .authorized || authorizationStatus == .limited
@@ -109,12 +110,12 @@ final class TimelinePhotoStore: ObservableObject {
         thumbnailCache.countLimit = 220
         thumbnailCache.totalCostLimit = 64 * 1024 * 1024
         previewCache.countLimit = 80
-        previewCache.totalCostLimit = 96 * 1024 * 1024
-        fullImageCache.countLimit = 4
+        previewCache.totalCostLimit = SettingsManager.shared.photoCacheMemoryMB * 1024 * 1024
+        fullImageCache.countLimit = SettingsManager.shared.photoCacheCountLimit
         fullImageCache.totalCostLimit = 160 * 1024 * 1024
         isSceneSuspended = UIApplication.shared.applicationState != .active
 
-        FileManagerUtil.logData(
+        LogManager.shared.logData(
             context: TimelinePhotoLog.context,
             content: "Photo store initialized. Initial authorization status: \(authorizationStatus.timelineLogDescription)",
             verbosity: 4
@@ -151,7 +152,7 @@ final class TimelinePhotoStore: ObservableObject {
             for (_, requestID) in inFlightRequestIDs {
                 imageManager.cancelImageRequest(requestID)
             }
-            FileManagerUtil.logData(
+            LogManager.shared.logData(
                 context: TimelinePhotoLog.context,
                 content: "Cancelling \(inFlightCount) in-flight PhotoKit image request(s) because scene photo loading suspended. reason=\(reason)",
                 verbosity: 2
@@ -171,7 +172,7 @@ final class TimelinePhotoStore: ObservableObject {
         }
 
         if stateChanged || suspended {
-            FileManagerUtil.logData(
+            LogManager.shared.logData(
                 context: TimelinePhotoLog.context,
                 content: "Photo scene suspension changed. suspended=\(suspended), reason=\(reason), appState=\(UIApplication.shared.applicationState.rawValue)",
                 verbosity: 4
@@ -186,7 +187,7 @@ final class TimelinePhotoStore: ObservableObject {
         let inFlightRequests = inFlightRequestIDs.count
 
         if inFlightRequests > 0 {
-            FileManagerUtil.logData(
+            LogManager.shared.logData(
                 context: TimelinePhotoLog.context,
                 content: "Cancelling \(inFlightRequests) in-flight PhotoKit requests (\(inFlightThumbnails) thumbnails, \(inFlightFullImages) full images) during cache clear.",
                 verbosity: 2
@@ -200,7 +201,7 @@ final class TimelinePhotoStore: ObservableObject {
             }
         }
 
-        FileManagerUtil.logData(
+        LogManager.shared.logData(
             context: TimelinePhotoLog.context,
             content: "Clearing photo cache. Cached intervals: \(photosByKey.count), loading intervals: \(loadingKeys.count), loading images: \(loadingImageKeys.count), loading full images: \(loadingFullImageIDs.count)",
             verbosity: 4
@@ -233,7 +234,7 @@ final class TimelinePhotoStore: ObservableObject {
             return cachedImage
         }
         guard !loadingImageKeys.contains(cacheKey) else {
-            FileManagerUtil.logData(
+            LogManager.shared.logData(
                 context: TimelinePhotoLog.context,
                 content: "Thumbnail load blocked for asset \(photo.id.prefix(12)): already in flight (\(loadingImageKeys.count) total). Repeated blocks suggest a hung PhotoKit callback.",
                 verbosity: 2
@@ -255,7 +256,7 @@ final class TimelinePhotoStore: ObservableObject {
 
         let authorizationStatus = await requestAuthorizationIfNeeded()
         guard authorizationStatus == .authorized || authorizationStatus == .limited else {
-            FileManagerUtil.logData(
+            LogManager.shared.logData(
                 context: TimelinePhotoLog.context,
                 content: "Cannot load thumbnail for asset \(photo.id.prefix(12)): authorization status is \(authorizationStatus.timelineLogDescription)",
                 verbosity: 4
@@ -264,7 +265,7 @@ final class TimelinePhotoStore: ObservableObject {
         }
 
         guard let asset = fetchAsset(localIdentifier: photo.id) else {
-            FileManagerUtil.logData(
+            LogManager.shared.logData(
                 context: TimelinePhotoLog.context,
                 content: "Cannot load thumbnail for asset \(photo.id.prefix(12)): PHAsset not found.",
                 verbosity: 4
@@ -273,7 +274,7 @@ final class TimelinePhotoStore: ObservableObject {
         }
 
         let targetSize = pixelTargetSize(for: displaySize)
-        FileManagerUtil.logData(
+        LogManager.shared.logData(
             context: TimelinePhotoLog.context,
             content: "Requesting visible thumbnail for asset \(photo.id.prefix(12)). Display: \(Int(displaySize.width))x\(Int(displaySize.height)), target: \(Int(targetSize.width))x\(Int(targetSize.height))",
             verbosity: 5
@@ -285,7 +286,7 @@ final class TimelinePhotoStore: ObservableObject {
         diagnosticsSignposter.endInterval("PhotoKit thumbnail", signpostState)
 
         guard let image else {
-            FileManagerUtil.logData(
+            LogManager.shared.logData(
                 context: TimelinePhotoLog.context,
                 content: "Visible thumbnail request returned nil for asset \(photo.id.prefix(12))",
                 verbosity: 4
@@ -305,7 +306,7 @@ final class TimelinePhotoStore: ObservableObject {
         }
 
         if let cachedImage = fullImageCache.object(forKey: photo.id as NSString) {
-            FileManagerUtil.logData(
+            LogManager.shared.logData(
                 context: TimelinePhotoLog.context,
                 content: "Skipping full image load for asset \(photo.id.prefix(12)): cache hit.",
                 verbosity: 5
@@ -313,7 +314,7 @@ final class TimelinePhotoStore: ObservableObject {
             return cachedImage
         }
         guard !loadingFullImageIDs.contains(photo.id) else {
-            FileManagerUtil.logData(
+            LogManager.shared.logData(
                 context: TimelinePhotoLog.context,
                 content: "Full image load blocked for asset \(photo.id.prefix(12)): already in flight (\(loadingFullImageIDs.count) total). Repeated blocks suggest a hung PhotoKit callback.",
                 verbosity: 2
@@ -334,7 +335,7 @@ final class TimelinePhotoStore: ObservableObject {
 
         let authorizationStatus = await requestAuthorizationIfNeeded()
         guard authorizationStatus == .authorized || authorizationStatus == .limited else {
-            FileManagerUtil.logData(
+            LogManager.shared.logData(
                 context: TimelinePhotoLog.context,
                 content: "Cannot load full image for asset \(photo.id.prefix(12)): authorization status is \(authorizationStatus.timelineLogDescription)",
                 verbosity: 4
@@ -343,7 +344,7 @@ final class TimelinePhotoStore: ObservableObject {
         }
 
         guard let asset = fetchAsset(localIdentifier: photo.id) else {
-            FileManagerUtil.logData(
+            LogManager.shared.logData(
                 context: TimelinePhotoLog.context,
                 content: "Cannot load full image for asset \(photo.id.prefix(12)): PHAsset not found.",
                 verbosity: 4
@@ -351,7 +352,7 @@ final class TimelinePhotoStore: ObservableObject {
             return nil
         }
 
-        FileManagerUtil.logData(
+        LogManager.shared.logData(
             context: TimelinePhotoLog.context,
             content: "Requesting full image for asset \(photo.id.prefix(12)), size \(asset.pixelWidth)x\(asset.pixelHeight)",
             verbosity: 4
@@ -365,14 +366,14 @@ final class TimelinePhotoStore: ObservableObject {
         if let image {
             fullImageCache.setObject(image, forKey: photo.id as NSString, cost: image.memoryCost)
             previewCache.setObject(image, forKey: photo.id as NSString, cost: image.memoryCost)
-            FileManagerUtil.logData(
+            LogManager.shared.logData(
                 context: TimelinePhotoLog.context,
                 content: "Loaded full image for asset \(photo.id.prefix(12)). Returned size: \(Int(image.size.width))x\(Int(image.size.height))",
                 verbosity: 4
             )
             return image
         } else {
-            FileManagerUtil.logData(
+            LogManager.shared.logData(
                 context: TimelinePhotoLog.context,
                 content: "Full image request returned nil for asset \(photo.id.prefix(12))",
                 verbosity: 4
@@ -387,7 +388,7 @@ final class TimelinePhotoStore: ObservableObject {
         }
 
         guard let asset = fetchAsset(localIdentifier: photo.id) else {
-            FileManagerUtil.logData(
+            LogManager.shared.logData(
                 context: TimelinePhotoLog.context,
                 content: "Cannot load video for asset \(photo.id.prefix(12)): PHAsset not found.",
                 verbosity: 4
@@ -395,7 +396,7 @@ final class TimelinePhotoStore: ObservableObject {
             return nil
         }
         
-        FileManagerUtil.logData(
+        LogManager.shared.logData(
             context: TimelinePhotoLog.context,
             content: "Requesting AVPlayerItem for asset \(photo.id.prefix(12)), network={\(NetworkDiagnostics.shared.snapshot())}",
             verbosity: 4
@@ -407,7 +408,7 @@ final class TimelinePhotoStore: ObservableObject {
             options.deliveryMode = .highQualityFormat
             options.progressHandler = { progress, error, _, info in
                 let errorDescription = error?.localizedDescription ?? "nil"
-                FileManagerUtil.logData(
+                LogManager.shared.logData(
                     context: TimelinePhotoLog.context,
                     content: "PhotoKit video network progress for asset \(photo.id.prefix(12)): \(Int(progress * 100))%, error=\(errorDescription), \(timelinePhotoKitInfoSummary(info)), network={\(NetworkDiagnostics.shared.snapshot())}",
                     verbosity: error == nil ? 5 : 4
@@ -420,13 +421,13 @@ final class TimelinePhotoStore: ObservableObject {
                 guard !didResume else { return }
                 didResume = true
                 if let error = info?[PHImageErrorKey] as? Error {
-                    FileManagerUtil.logData(
+                    LogManager.shared.logData(
                         context: TimelinePhotoLog.context,
                         content: "Video request failed for asset \(photo.id.prefix(12)): \(error.localizedDescription), \(timelinePhotoKitInfoSummary(info)), network={\(NetworkDiagnostics.shared.snapshot())}",
                         verbosity: 4
                     )
                 }
-                FileManagerUtil.logData(
+                LogManager.shared.logData(
                     context: TimelinePhotoLog.context,
                     content: "Video request completed for asset \(photo.id.prefix(12)). playerItem=\(playerItem != nil), \(timelinePhotoKitInfoSummary(info))",
                     verbosity: 5
@@ -440,7 +441,7 @@ final class TimelinePhotoStore: ObservableObject {
     func requestAuthorizationIfNeeded() async -> PHAuthorizationStatus {
         let currentStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         authorizationStatus = currentStatus
-        FileManagerUtil.logData(
+        LogManager.shared.logData(
             context: TimelinePhotoLog.context,
             content: "Authorization check. Current status: \(currentStatus.timelineLogDescription)",
             verbosity: 5
@@ -451,14 +452,14 @@ final class TimelinePhotoStore: ObservableObject {
         }
 
         if let authorizationRequestTask {
-            FileManagerUtil.logData(
+            LogManager.shared.logData(
                 context: TimelinePhotoLog.context,
                 content: "Authorization request already in progress. Awaiting existing request.",
                 verbosity: 5
             )
             let status = await authorizationRequestTask.value
             authorizationStatus = status
-            FileManagerUtil.logData(
+            LogManager.shared.logData(
                 context: TimelinePhotoLog.context,
                 content: "Existing authorization request completed with status: \(status.timelineLogDescription)",
                 verbosity: 4
@@ -466,7 +467,7 @@ final class TimelinePhotoStore: ObservableObject {
             return status
         }
 
-        FileManagerUtil.logData(
+        LogManager.shared.logData(
             context: TimelinePhotoLog.context,
             content: "Requesting photo library authorization.",
             verbosity: 4
@@ -483,7 +484,7 @@ final class TimelinePhotoStore: ObservableObject {
         let status = await requestTask.value
         authorizationRequestTask = nil
         authorizationStatus = status
-        FileManagerUtil.logData(
+        LogManager.shared.logData(
             context: TimelinePhotoLog.context,
             content: "Photo library authorization response: \(status.timelineLogDescription)",
             verbosity: 4
@@ -548,7 +549,7 @@ final class TimelinePhotoStore: ObservableObject {
         }
 
         photosByKey[key] = filteredPhotos
-        FileManagerUtil.logData(
+        LogManager.shared.logData(
             context: TimelinePhotoLog.context,
             content: "Finished loading photo metadata for \(shortKey). Records: \(filteredPhotos.count)",
             verbosity: 4
@@ -558,7 +559,7 @@ final class TimelinePhotoStore: ObservableObject {
     private func canStartPhotoWork(_ operation: String) -> Bool {
         let appState = UIApplication.shared.applicationState
         guard !isSceneSuspended, appState == .active else {
-            FileManagerUtil.logData(
+            LogManager.shared.logData(
                 context: TimelinePhotoLog.context,
                 content: "Skipping PhotoKit \(operation): scene photo loading is suspended=\(isSceneSuspended), appState=\(appState.rawValue).",
                 verbosity: 4
@@ -626,7 +627,7 @@ final class TimelinePhotoStore: ObservableObject {
 
     private func logInFlightImagePressureIfNeeded(trigger: String) {
         let inFlightCount = loadingImageKeys.count + loadingFullImageIDs.count
-        guard inFlightCount >= 8 else { return }
+        guard inFlightCount >= maxInFlightPhotoRequests else { return }
 
         let oldestAge = imageRequestStartedAt.values
             .map { Date().timeIntervalSince($0) }
@@ -639,8 +640,35 @@ final class TimelinePhotoStore: ObservableObject {
     }
 
 
+    private final class ContinuationResumeGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var resumed = false
+        private var timeoutTask: Task<Void, Never>?
+
+        func tryClaim() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !resumed else { return false }
+            resumed = true
+            let task = timeoutTask
+            timeoutTask = nil
+            task?.cancel()
+            return true
+        }
+
+        func setTimeoutTask(_ task: Task<Void, Never>) {
+            lock.lock()
+            defer { lock.unlock() }
+            if resumed {
+                task.cancel()
+            } else {
+                timeoutTask = task
+            }
+        }
+    }
+
     private func requestImage(for asset: PHAsset, targetSize: CGSize, contentMode: PHImageContentMode, allowsNetworkAccess: Bool, cacheKey: String) async -> UIImage? {
-        FileManagerUtil.logData(
+        LogManager.shared.logData(
             context: TimelinePhotoLog.context,
             content: "Request image target for asset \(asset.localIdentifier.prefix(12)): \(Int(targetSize.width))x\(Int(targetSize.height)), contentMode: \(contentMode.rawValue), allowsNetworkAccess=\(allowsNetworkAccess), network={\(NetworkDiagnostics.shared.snapshot())}",
             verbosity: 5
@@ -651,86 +679,75 @@ final class TimelinePhotoStore: ObservableObject {
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 let options = PHImageRequestOptions()
-                options.deliveryMode = .opportunistic
+                options.deliveryMode = .highQualityFormat
                 options.resizeMode = .fast
                 options.isNetworkAccessAllowed = allowsNetworkAccess
                 options.progressHandler = { progress, error, _, info in
                     let errorDescription = error?.localizedDescription ?? "nil"
-                    FileManagerUtil.logData(
+                    LogManager.shared.logData(
                         context: TimelinePhotoLog.context,
                         content: "PhotoKit thumbnail network progress for asset \(assetLabel): \(Int(progress * 100))%, error=\(errorDescription), \(timelinePhotoKitInfoSummary(info)), network={\(NetworkDiagnostics.shared.snapshot())}",
                         verbosity: error == nil ? 5 : 4
                     )
                 }
 
-                nonisolated(unsafe) var didResume = false
+                let gate = ContinuationResumeGate()
                 let startedAt = Date()
 
                 let requestID = imageManager.requestImage(
                     for: asset,
                     targetSize: targetSize,
-                    contentMode: .aspectFit,
+                    contentMode: contentMode,
                     options: options
                 ) { image, info in
-                    guard !didResume else { return }
-
                     let cancelled = info?[PHImageCancelledKey] as? Bool ?? false
                     let hasError = info?[PHImageErrorKey] != nil
                     let isDegraded = info?[PHImageResultIsDegradedKey] as? Bool ?? false
                     let isInCloud = info?[PHImageResultIsInCloudKey] as? Bool ?? false
                     if isInCloud {
-                        FileManagerUtil.logData(
+                        LogManager.shared.logData(
                             context: TimelinePhotoLog.context,
                             content: "PhotoKit thumbnail callback indicates asset \(assetLabel) is iCloud-backed. \(timelinePhotoKitInfoSummary(info)), network={\(NetworkDiagnostics.shared.snapshot())}",
                             verbosity: 5
                         )
                     }
                     if cancelled || hasError {
-                        FileManagerUtil.logData(
+                        guard gate.tryClaim() else { return }
+                        LogManager.shared.logData(
                             context: TimelinePhotoLog.context,
                             content: "Image request failed for asset \(assetLabel). \(timelinePhotoKitInfoSummary(info)), network={\(NetworkDiagnostics.shared.snapshot())}",
                             verbosity: 4
                         )
-                        didResume = true
                         continuation.resume(returning: nil)
                         return
                     }
 
-                    if image == nil, isDegraded {
-                        FileManagerUtil.logData(
-                            context: TimelinePhotoLog.context,
-                            content: "PhotoKit returned nil degraded thumbnail for asset \(assetLabel) — waiting for final callback; if none arrives timeout will cancel after \(Self.requestTimeoutSeconds)s.",
-                            verbosity: 2
-                        )
+                    if isDegraded {
                         return
                     }
 
+                    guard gate.tryClaim() else { return }
                     if let image {
                         let elapsed = Int(Date().timeIntervalSince(startedAt))
-                        FileManagerUtil.logData(
+                        LogManager.shared.logData(
                             context: TimelinePhotoLog.context,
                             content: "Image request succeeded for asset \(assetLabel). Returned size: \(Int(image.size.width))x\(Int(image.size.height)), degraded: \(isDegraded), elapsed: \(elapsed)s, \(timelinePhotoKitInfoSummary(info))",
                             verbosity: 5
                         )
-                        didResume = true
                         continuation.resume(returning: image)
-                    } else if !isDegraded {
-                        didResume = true
+                    } else {
                         continuation.resume(returning: nil)
                     }
                 }
 
-                Task { @MainActor in
-                    self.inFlightRequestIDs[cacheKey] = requestID
-                }
+                self.inFlightRequestIDs[cacheKey] = requestID
 
-                Task { @MainActor in
+                let timeoutTask = Task { @MainActor [weak self] in
                     try? await Task.sleep(nanoseconds: Self.requestTimeoutSeconds * 1_000_000_000)
-                    guard !didResume else { return }
-                    didResume = true
-                    self.imageManager.cancelImageRequest(requestID)
-                    self.inFlightRequestIDs.removeValue(forKey: cacheKey)
-                    FileManagerUtil.logData(
+                    guard !Task.isCancelled, gate.tryClaim() else { return }
+                    self?.imageManager.cancelImageRequest(requestID)
+                    self?.inFlightRequestIDs.removeValue(forKey: cacheKey)
+                    LogManager.shared.logData(
                         context: TimelinePhotoLog.context,
                         content: "⚠️ PhotoKit thumbnail request TIMED OUT after \(Self.requestTimeoutSeconds)s for asset \(assetLabel). Request cancelled to unblock further loads.",
                         verbosity: 2
@@ -741,6 +758,7 @@ final class TimelinePhotoStore: ObservableObject {
                     )
                     continuation.resume(returning: nil)
                 }
+                gate.setTimeoutTask(timeoutTask)
             }
         } onCancel: {
             Task { @MainActor [weak self] in
@@ -763,14 +781,14 @@ final class TimelinePhotoStore: ObservableObject {
                 options.isNetworkAccessAllowed = true
                 options.progressHandler = { progress, error, _, info in
                     let errorDescription = error?.localizedDescription ?? "nil"
-                    FileManagerUtil.logData(
+                    LogManager.shared.logData(
                         context: TimelinePhotoLog.context,
                         content: "PhotoKit full-image network progress for asset \(assetLabel): \(Int(progress * 100))%, error=\(errorDescription), \(timelinePhotoKitInfoSummary(info)), network={\(NetworkDiagnostics.shared.snapshot())}",
                         verbosity: error == nil ? 5 : 4
                     )
                 }
 
-                nonisolated(unsafe) var didResume = false
+                let gate = ContinuationResumeGate()
                 let startedAt = Date()
 
                 let requestID = imageManager.requestImage(
@@ -779,15 +797,13 @@ final class TimelinePhotoStore: ObservableObject {
                     contentMode: .aspectFit,
                     options: options
                 ) { image, info in
-                    guard !didResume else { return }
-
                     let cancelled = info?[PHImageCancelledKey] as? Bool ?? false
                     let hasError = info?[PHImageErrorKey] != nil
                     let isDegraded = info?[PHImageResultIsDegradedKey] as? Bool ?? false
                     let isInCloud = info?[PHImageResultIsInCloudKey] as? Bool ?? false
 
                     if isInCloud {
-                        FileManagerUtil.logData(
+                        LogManager.shared.logData(
                             context: TimelinePhotoLog.context,
                             content: "PhotoKit full-image callback indicates asset \(assetLabel) is iCloud-backed. \(timelinePhotoKitInfoSummary(info)), network={\(NetworkDiagnostics.shared.snapshot())}",
                             verbosity: 5
@@ -795,50 +811,47 @@ final class TimelinePhotoStore: ObservableObject {
                     }
 
                     if cancelled || hasError {
-                        FileManagerUtil.logData(
+                        guard gate.tryClaim() else { return }
+                        LogManager.shared.logData(
                             context: TimelinePhotoLog.context,
                             content: "Full image request failed for asset \(assetLabel). \(timelinePhotoKitInfoSummary(info)), network={\(NetworkDiagnostics.shared.snapshot())}",
                             verbosity: 4
                         )
-                        didResume = true
                         continuation.resume(returning: nil)
                         return
                     }
 
                     if isDegraded {
-                        FileManagerUtil.logData(
+                        LogManager.shared.logData(
                             context: TimelinePhotoLog.context,
                             content: "PhotoKit returned degraded full-image preview for asset \(assetLabel) (hasImage=\(image != nil)) - waiting for high-quality callback; timeout after \(Self.requestTimeoutSeconds)s. \(timelinePhotoKitInfoSummary(info))",
                             verbosity: 2
                         )
+                        return
                     }
 
-                    if let image, !isDegraded {
+                    guard gate.tryClaim() else { return }
+                    if let image {
                         let elapsed = Int(Date().timeIntervalSince(startedAt))
-                        FileManagerUtil.logData(
+                        LogManager.shared.logData(
                             context: TimelinePhotoLog.context,
                             content: "Full image loaded for asset \(assetLabel), elapsed: \(elapsed)s, \(timelinePhotoKitInfoSummary(info))",
                             verbosity: 4
                         )
-                        didResume = true
                         continuation.resume(returning: image)
-                    } else if !isDegraded {
-                        didResume = true
+                    } else {
                         continuation.resume(returning: nil)
                     }
                 }
 
-                Task { @MainActor in
-                    self.inFlightRequestIDs[fullCacheKey] = requestID
-                }
+                self.inFlightRequestIDs[fullCacheKey] = requestID
 
-                Task { @MainActor in
+                let timeoutTask = Task { @MainActor [weak self] in
                     try? await Task.sleep(nanoseconds: Self.requestTimeoutSeconds * 1_000_000_000)
-                    guard !didResume else { return }
-                    didResume = true
-                    self.imageManager.cancelImageRequest(requestID)
-                    self.inFlightRequestIDs.removeValue(forKey: fullCacheKey)
-                    FileManagerUtil.logData(
+                    guard !Task.isCancelled, gate.tryClaim() else { return }
+                    self?.imageManager.cancelImageRequest(requestID)
+                    self?.inFlightRequestIDs.removeValue(forKey: fullCacheKey)
+                    LogManager.shared.logData(
                         context: TimelinePhotoLog.context,
                         content: "⚠️ PhotoKit full-image request TIMED OUT after \(Self.requestTimeoutSeconds)s for asset \(assetLabel). Request cancelled to unblock further loads.",
                         verbosity: 2
@@ -849,6 +862,7 @@ final class TimelinePhotoStore: ObservableObject {
                     )
                     continuation.resume(returning: nil)
                 }
+                gate.setTimeoutTask(timeoutTask)
             }
         } onCancel: {
             Task { @MainActor [weak self] in
@@ -870,331 +884,125 @@ private extension UIImage {
 
 struct TimelineView: View {
     @Environment(\.scenePhase) private var scenePhase
+    @ObservedObject private var dataStore = TimelineDataStore.shared
+    @StateObject private var photoStore = TimelinePhotoStore()
 
     @Binding var timelineObjects: [TimelineObject]
     @Binding var selectedTimelineObjectID: UUID?
     @Binding var scrollPositions: [String: String]
-    @State private var activeScrollID: String? = nil
-    @State private var scrolledDateKey: String? = nil
-    @State private var pendingScrollTarget: String? = nil
-    @State private var visibleIDs: Set<String> = []
-    @State private var editingTimelineObject: TimelineObject?
-    @State private var showingEditSheet = false
-    @State private var expandedGroupIDs: Set<UUID> = []
-    @StateObject private var photoStore = TimelinePhotoStore()
-    @State private var photoSheet: TimelinePhotoSheet?
-    @AppStorage("timelinePictureDisplayMode") private var timelinePictureDisplayModeRaw: String = SettingsManager.shared.timelinePictureDisplayMode.rawValue
-
+    var minDate: Date = Date()
+    var maxDate: Date = Date()
     var groupingMinutes: Double
     var onRefresh: () -> Void
     var onSelectItem: (TimelineObject) -> Void
     var onSelectGroup: (([TimelineObject]) -> Void)?
-    var selectedDate: Date
+    @Binding var selectedDate: Date
     var onEditVisit: ((TimelineObject, Place?, Bool) -> Void)?
     var onRecenter: () -> Void
     var isEditMode: Bool = false
     @Binding var selectedEditItems: Set<UUID>
+    var highlightedObjectID: UUID? = nil
 
-    private var displayItems: [TimelineDisplayItem] {
-        guard groupingMinutes > 0 else {
-            return timelineObjects.map { .single($0) }
-        }
+    @State private var expandedGroupKeys: Set<String> = []
+    @State private var photoSheet: TimelinePhotoSheet?
+    @State private var editingTimelineObject: TimelineObject?
+    @State private var showingEditSheet = false
+    @State private var midnightEditContext: MidnightEditContext?
 
-        var result: [TimelineDisplayItem] = []
-        var pendingGroup: [TimelineObject] = []
-
-        func flushGroup() {
-            guard !pendingGroup.isEmpty else { return }
-            if pendingGroup.count == 1 {
-                result.append(.single(pendingGroup[0]))
-            } else {
-                let groupUUID = pendingGroup[0].id
-                let stableGroupID = pendingGroup[0].stableId
-                let isExpanded = expandedGroupIDs.contains(groupUUID)
-                result.append(.groupHeader(id: stableGroupID, uuid: groupUUID, items: pendingGroup, isExpanded: isExpanded))
-                if isExpanded {
-                    for item in pendingGroup {
-                        result.append(.groupChild(item))
-                    }
-                }
-            }
-            pendingGroup = []
-        }
-
-        for item in timelineObjects {
-            if item.durationInMinutes >= groupingMinutes {
-                flushGroup()
-                result.append(.single(item))
-            } else {
-                pendingGroup.append(item)
-            }
-        }
-        flushGroup()
-
-        return result
+    private struct MidnightEditContext: Identifiable {
+        let id = UUID()
+        let timelineObject: TimelineObject
+        let fileDate: Date
     }
 
-    private var timelinePictureDisplayMode: TimelinePictureDisplayMode {
-        TimelinePictureDisplayMode(rawValue: timelinePictureDisplayModeRaw) ?? .small
+    private var normalizedSelectedDate: Date {
+        Calendar.current.startOfDay(for: selectedDate)
     }
 
-    private var selectedDayKey: String {
-        let components = Calendar.current.dateComponents([.year, .month, .day], from: selectedDate)
-        return "\(components.year ?? 0)-\(components.month ?? 0)-\(components.day ?? 0)"
-    }
-
-    private var displayedObjectsDayKey: String? {
-        guard let firstWithDate = timelineObjects.first(where: { $0.startDate != nil }),
-              let startDate = firstWithDate.startDate else {
-            return nil
-        }
-        let components = Calendar.current.dateComponents([.year, .month, .day], from: startDate)
-        return "\(components.year ?? 0)-\(components.month ?? 0)-\(components.day ?? 0)"
-    }
-    
-    private func updateActiveScrollID() {
-        if let topVisibleItem = displayItems.first(where: { visibleIDs.contains($0.id) }) {
-            let topId = topVisibleItem.id
-            if activeScrollID != topId {
-                FileManagerUtil.logData(context: "TimelineScroll", content: "[updateActiveScrollID] Top visible item ID determined to be: \(topId)", verbosity: 4)
-                activeScrollID = topId
-            }
-        }
-    }
-
-    private func applyScrollPositionForCurrentDay() {
-        let key = selectedDayKey
-        let displayedKey = displayedObjectsDayKey
-        
-        FileManagerUtil.logData(context: "TimelineScroll", content: "[applyScrollPosition] Starting scroll restoration. selectedDate key: \(key), displayed items key: \(displayedKey ?? "nil"), saved positions count: \(scrollPositions.count)", verbosity: 4)
-        
-        if timelineObjects.isEmpty {
-            FileManagerUtil.logData(context: "TimelineScroll", content: "[applyScrollPosition] Timeline is empty. Resetting activeScrollID to nil.", verbosity: 4)
-            activeScrollID = nil
-            scrolledDateKey = key
-            return
-        }
-        
-        // We only restore/set scroll position if the displayed objects actually match the selected day.
-        guard let displayedKey = displayedKey, displayedKey == key else {
-            FileManagerUtil.logData(context: "TimelineScroll", content: "[applyScrollPosition] Displayed items key (\(displayedKey ?? "nil")) does not match selectedDate key (\(key)). Delaying scroll restoration.", verbosity: 4)
-            return
-        }
-        
-        let targetId: String?
-        if let savedId = scrollPositions[key], displayItems.contains(where: { $0.id == savedId }) {
-            FileManagerUtil.logData(context: "TimelineScroll", content: "[applyScrollPosition] Restoring saved scroll position: \(savedId) for day: \(key)", verbosity: 4)
-            targetId = savedId
-        } else if let firstId = displayItems.first?.id {
-            FileManagerUtil.logData(context: "TimelineScroll", content: "[applyScrollPosition] No saved position or saved ID not found. Scrolling to first item: \(firstId) for day: \(key)", verbosity: 4)
-            targetId = firstId
-            scrollPositions[key] = firstId
-        } else {
-            FileManagerUtil.logData(context: "TimelineScroll", content: "[applyScrollPosition] List is empty. Resetting activeScrollID to nil.", verbosity: 4)
-            targetId = nil
-        }
-        
-        scrolledDateKey = key
-        
-        if let targetId = targetId {
-            FileManagerUtil.logData(context: "TimelineScroll", content: "[applyScrollPosition] Setting pendingScrollTarget: \(targetId) for day: \(key)", verbosity: 4)
-            pendingScrollTarget = targetId
-        }
-    }
-    
     var body: some View {
-        let photoIntervalsByObjectID = makePhotoIntervalsByObjectID()
-
-        ScrollViewReader { proxy in
-        List(displayItems) { displayItem in
-            switch displayItem {
-            case .single(let item):
-                HStack(spacing: 0) {
-                    if isEditMode {
-                        editModeSelectionCircle(for: item)
-                    }
-                    itemRow(item: item, showEdit: !isEditMode, photoInterval: photoIntervalsByObjectID[item.id])
-                }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-                    .alignmentGuide(.listRowSeparatorLeading) { d in d[.leading] }
-                    .onTapGesture {
-                        if isEditMode {
-                            withAnimation(.easeInOut(duration: 0.15)) {
-                                toggleEditSelection(for: item)
-                            }
-                        } else {
-                            withAnimation { onSelectItem(item) }
-                        }
-                    }
-                    .listRowBackground(
-                        isEditMode
-                            ? (selectedEditItems.contains(item.id) ? Color.blue.opacity(0.15) : Color.clear)
-                            : (item.id == selectedTimelineObjectID || item.selected ? Color.blue.opacity(0.3) : Color.clear)
-                    )
-                    .id(displayItem.id)
-                    .onAppear {
-                        visibleIDs.insert(displayItem.id)
-                        updateActiveScrollID()
-                    }
-                    .onDisappear {
-                        visibleIDs.remove(displayItem.id)
-                        updateActiveScrollID()
-                    }
-
-            case .groupHeader(_, let groupUUID, let items, let isExpanded):
-                HStack(spacing: 0) {
-                    if isEditMode {
-                        // In edit mode, allow selecting all items in the group
-                        editModeGroupSelectionCircle(for: items)
-                    }
-                    groupHeaderRow(groupID: groupUUID, items: items, isExpanded: isExpanded)
-                }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-                    .alignmentGuide(.listRowSeparatorLeading) { d in d[.leading] }
-                    .onTapGesture {
-                        if isEditMode {
-                            withAnimation(.easeInOut(duration: 0.15)) {
-                                let allSelected = items.allSatisfy { selectedEditItems.contains($0.id) }
-                                for item in items {
-                                    if allSelected {
-                                        selectedEditItems.remove(item.id)
-                                    } else {
-                                        selectedEditItems.insert(item.id)
-                                    }
-                                }
-                            }
-                        } else {
-                            withAnimation {
-                                onSelectGroup?(items)
+        TimelinePageView(
+            selectedDate: $selectedDate,
+            minDate: minDate,
+            maxDate: maxDate,
+            isEditMode: isEditMode
+        ) { dayDate, isSelected in
+            AnyView(
+                TimelineDayView(
+                    date: dayDate,
+                    isSelectedDay: isSelected,
+                    selectedTimelineObjectID: $selectedTimelineObjectID,
+                    scrollPositions: $scrollPositions,
+                    groupingMinutes: groupingMinutes,
+                    isEditMode: isEditMode,
+                    selectedEditItems: $selectedEditItems,
+                    expandedGroupKeys: $expandedGroupKeys,
+                    highlightedObjectID: highlightedObjectID,
+                    photoStore: photoStore,
+                    scenePhase: scenePhase,
+                    onRefreshDay: {
+                        dataStore.loadTimeline(for: dayDate, forceRefresh: true) { loaded in
+                            if Calendar.current.isDate(dayDate, inSameDayAs: selectedDate) {
+                                self.timelineObjects = loaded
                             }
                         }
+                        onRefresh()
+                    },
+                    onSelectItem: { item in
+                        selectedTimelineObjectID = item.id
+                        onSelectItem(item)
+                    },
+                    onSelectGroup: { items in
+                        onSelectGroup?(items)
+                    },
+                    onEditObject: { item in
+                        editingTimelineObject = item
+                        showingEditSheet = true
+                    },
+                    onOpenPhotoViewer: { photos, initialID in
+                        photoSheet = TimelinePhotoSheet(photos: photos, initialPhotoID: initialID)
+                    },
+                    onEditVisit: onEditVisit,
+                    onEditMidnightProposal: { proposal, targetDate in
+                        midnightEditContext = MidnightEditContext(
+                            timelineObject: proposal.draftTimelineObject,
+                            fileDate: targetDate
+                        )
                     }
-                    .listRowBackground(
-                        isEditMode
-                            ? (items.contains(where: { selectedEditItems.contains($0.id) }) ? Color.blue.opacity(0.15) : Color.clear)
-                            : (items.contains(where: { $0.selected }) ? Color.blue.opacity(0.3) : Color.clear)
-                    )
-                    .id(displayItem.id)
-                    .onAppear {
-                        visibleIDs.insert(displayItem.id)
-                        updateActiveScrollID()
-                    }
-                    .onDisappear {
-                        visibleIDs.remove(displayItem.id)
-                        updateActiveScrollID()
-                    }
-
-            case .groupChild(let item):
-                HStack(spacing: 0) {
-                    if isEditMode {
-                        editModeSelectionCircle(for: item)
-                    }
-                    itemRow(item: item, showEdit: !isEditMode, photoInterval: photoIntervalsByObjectID[item.id])
-                }
-                    .padding(.leading, 12)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-                    .alignmentGuide(.listRowSeparatorLeading) { d in d[.leading] }
-                    .onTapGesture {
-                        if isEditMode {
-                            withAnimation(.easeInOut(duration: 0.15)) {
-                                toggleEditSelection(for: item)
-                            }
-                        } else {
-                            withAnimation { onSelectItem(item) }
-                        }
-                    }
-                    .listRowBackground(
-                        isEditMode
-                            ? (selectedEditItems.contains(item.id) ? Color.blue.opacity(0.15) : Color(.secondarySystemBackground))
-                            : (item.id == selectedTimelineObjectID || item.selected ? Color.blue.opacity(0.3) : Color(.secondarySystemBackground))
-                    )
-                    .id(displayItem.id)
-                    .onAppear {
-                        visibleIDs.insert(displayItem.id)
-                        updateActiveScrollID()
-                    }
-                    .onDisappear {
-                        visibleIDs.remove(displayItem.id)
-                        updateActiveScrollID()
-                    }
-            }
+                )
+            )
         }
-        .refreshable {
-            onRefresh()
-        }
-        .listStyle(PlainListStyle())
         .onAppear {
-            FileManagerUtil.logData(context: "TimelineScroll", content: "[onAppear] TimelineView appeared. selectedDate: \(selectedDate)", verbosity: 4)
-            photoStore.setSceneSuspended(scenePhase != .active, reason: "TimelineView appeared with scenePhase=\(scenePhaseDescription(scenePhase))")
-            recordTimelineDiagnostics(reason: "TimelineView appeared")
-            applyScrollPositionForCurrentDay()
+            let normalized = normalizedSelectedDate
+            dataStore.maintainThreeDayBuffer(for: normalized, minDate: minDate, maxDate: maxDate)
+            if let cached = dataStore.timeline(for: normalized) {
+                self.timelineObjects = cached
+            } else {
+                dataStore.loadTimeline(for: normalized) { objects in
+                    self.timelineObjects = objects
+                }
+            }
+            photoStore.setSceneSuspended(scenePhase != .active, reason: "TimelineView appeared")
         }
         .onChange(of: selectedDate) { oldDate, newDate in
-            FileManagerUtil.logData(context: "TimelineScroll", content: "[onChange selectedDate] selectedDate changed from \(oldDate) to \(newDate). Locking scroll updates.", verbosity: 4)
-            recordTimelineDiagnostics(reason: "Selected date changed \(oldDate) -> \(newDate)")
-            scrolledDateKey = nil // Lock scroll updates during transition
-            visibleIDs.removeAll() // Clear visible IDs
-            activeScrollID = nil // Reset activeScrollID
-        }
-        .onChange(of: timelineObjects.map { $0.id }) { oldIds, newIds in
-            FileManagerUtil.logData(context: "TimelineScroll", content: "[onChange timelineObjects] IDs changed. Old count: \(oldIds.count), New count: \(newIds.count). Restoring scroll position.", verbosity: 4)
-            recordTimelineDiagnostics(reason: "Timeline object IDs changed \(oldIds.count) -> \(newIds.count)")
-            applyScrollPositionForCurrentDay()
-        }
-        .onChange(of: activeScrollID) { oldId, newId in
-            let key = selectedDayKey
-            let displayedKey = displayedObjectsDayKey
-            
-            FileManagerUtil.logData(context: "TimelineScroll", content: "[onChange activeScrollID] activeScrollID changed from \(oldId ?? "nil") to \(newId ?? "nil"). scrolledDateKey: \(scrolledDateKey ?? "nil"), selectedDayKey: \(key), displayedKey: \(displayedKey ?? "nil")", verbosity: 5)
-            
-            // Only save if scroll-tracking is unlocked and matches the currently displayed day
-            guard let displayedKey = displayedKey,
-                  scrolledDateKey == key,
-                  displayedKey == key else {
-                FileManagerUtil.logData(context: "TimelineScroll", content: "[onChange activeScrollID] Ignored scroll update (scrolledDateKey mismatch or still transitioning)", verbosity: 4)
-                return
-            }
-            
-            if let newId = newId {
-                if displayItems.contains(where: { $0.id == newId }) {
-                    FileManagerUtil.logData(context: "TimelineScroll", content: "[onChange activeScrollID] Saving scroll position: \(newId) under key: \(key)", verbosity: 4)
-                    scrollPositions[key] = newId
-                } else {
-                    FileManagerUtil.logData(context: "TimelineScroll", content: "[onChange activeScrollID] Ignored scroll update because ID \(newId) is not in current displayItems", verbosity: 4)
+            let normalizedNew = Calendar.current.startOfDay(for: newDate)
+            dataStore.maintainThreeDayBuffer(for: normalizedNew, minDate: minDate, maxDate: maxDate)
+            if let cached = dataStore.timeline(for: normalizedNew) {
+                self.timelineObjects = cached
+            } else {
+                dataStore.loadTimeline(for: normalizedNew) { objects in
+                    self.timelineObjects = objects
                 }
             }
         }
-        .onChange(of: pendingScrollTarget) { _, targetId in
-            // This onChange runs inside the ScrollViewReader closure where proxy is guaranteed valid.
-            if let targetId = targetId {
-                FileManagerUtil.logData(context: "TimelineScroll", content: "[pendingScrollTarget] Calling proxy.scrollTo: \(targetId)", verbosity: 4)
-                proxy.scrollTo(targetId, anchor: .top)
-                pendingScrollTarget = nil
-            }
-        }
-        .onChange(of: selectedTimelineObjectID) { _, newId in
-            guard let newId = newId else { return }
-            if let displayItem = displayItems.first(where: { item in
-                switch item {
-                case .single(let obj):
-                    return obj.id == newId
-                case .groupHeader(_, _, let items, _):
-                    return items.contains(where: { $0.id == newId })
-                case .groupChild(let obj):
-                    return obj.id == newId
-                }
-            }) {
-                FileManagerUtil.logData(context: "TimelineScroll", content: "[selectedTimelineObjectID] Scrolling to display item: \(displayItem.id) for selected object: \(newId)", verbosity: 4)
-                withAnimation {
-                    proxy.scrollTo(displayItem.id, anchor: .center)
+        .onChange(of: dataStore.updateSequence) { _, _ in
+            let current = normalizedSelectedDate
+            if let currentObjects = dataStore.timeline(for: current) {
+                if currentObjects.count != timelineObjects.count || currentObjects.map(\.id) != timelineObjects.map(\.id) {
+                    self.timelineObjects = currentObjects
                 }
             }
         }
-        } // end ScrollViewReader
-        .sheet(isPresented: $showingEditSheet, content: {
+        .sheet(isPresented: $showingEditSheet) {
             if let timelineObject = editingTimelineObject {
                 if timelineObject.type == .waypoint {
                     EditVisitView(
@@ -1205,17 +1013,35 @@ struct TimelineView: View {
                         }
                     )
                 } else {
+                    let editDate = selectedDate
                     EditTrackView(
                         timelineObject: timelineObject,
-                        fileDate: selectedDate,
+                        fileDate: editDate,
                         onSaveChanges: {
+                            dataStore.invalidate(for: editDate)
                             onRefresh()
-                            onRecenter()
+                            NotificationManager.shared.updateOrCancelUnknownTrackNotification(forDate: editDate)
                         }
                     )
                 }
             }
-        })
+        }
+        .sheet(item: $midnightEditContext, onDismiss: {
+            midnightEditContext = nil
+        }) { context in
+            EditVisitView(
+                timelineObject: context.timelineObject,
+                fileDate: context.fileDate,
+                navigationTitleText: "Add Midnight Visit",
+                onSave: { _, _ in },
+                customSaveAction: { newWaypoint, _, _ in
+                    GPXManager.shared.addWaypoint(newWaypoint, forDate: context.fileDate) { _ in
+                        dataStore.invalidate(for: context.fileDate)
+                        onRefresh()
+                    }
+                }
+            )
+        }
         .fullScreenCover(item: $photoSheet) { sheet in
             TimelinePhotoViewer(
                 photos: sheet.photos,
@@ -1232,58 +1058,587 @@ struct TimelineView: View {
             showingEditSheet = false
             photoSheet = nil
         }
-        .onChange(of: groupingMinutes) {
-            expandedGroupIDs.removeAll()
-        }
-        .onChange(of: selectedDate) {
-            FileManagerUtil.logData(
-                context: TimelinePhotoLog.context,
-                content: "Selected date changed to \(TimelinePhotoLog.dateString(selectedDate)). Clearing timeline photo cache.",
-                verbosity: 4
-            )
-            photoStore.clear()
-        }
-        .onChange(of: timelineObjects.map { $0.id }) {
-            FileManagerUtil.logData(
-                context: TimelinePhotoLog.context,
-                content: "Timeline object IDs changed. Object count: \(timelineObjects.count). Clearing timeline photo cache.",
-                verbosity: 4
-            )
-            photoStore.clear()
-        }
-        .onChange(of: timelinePictureDisplayModeRaw) {
-            FileManagerUtil.logData(
-                context: TimelinePhotoLog.context,
-                content: "Timeline picture display mode changed to \(timelinePictureDisplayModeRaw). Clearing timeline photo cache.",
-                verbosity: 4
-            )
-            recordTimelineDiagnostics(reason: "Timeline picture display mode changed")
-            photoStore.clear()
-        }
         .onChange(of: scenePhase) { oldPhase, newPhase in
-            photoStore.setSceneSuspended(newPhase != .active, reason: "TimelineView scene phase \(scenePhaseDescription(oldPhase)) -> \(scenePhaseDescription(newPhase))")
-            recordTimelineDiagnostics(reason: "TimelineView scene phase \(scenePhaseDescription(oldPhase)) -> \(scenePhaseDescription(newPhase))")
+            photoStore.setSceneSuspended(newPhase != .active, reason: "TimelineView scene phase changed")
         }
-        .task(id: "\(timelinePictureDisplayModeRaw)-\(scenePhaseDescription(scenePhase))") {
-            FileManagerUtil.logData(
-                context: TimelinePhotoLog.context,
-                content: "Timeline photo task started. Mode: \(timelinePictureDisplayModeRaw), scenePhase: \(scenePhaseDescription(scenePhase)), selectedDate: \(TimelinePhotoLog.dateString(selectedDate)), timelineObjects: \(timelineObjects.count), displayItems: \(displayItems.count)",
-                verbosity: 4
-            )
-            if scenePhase == .active, timelinePictureDisplayMode != .none {
+    }
+}
+
+// MARK: - TimelineDayView
+
+struct TimelineDayView: View {
+    let date: Date
+    let isSelectedDay: Bool
+    @ObservedObject private var dataStore = TimelineDataStore.shared
+
+    private var timelineObjects: [TimelineObject] {
+        dataStore.getTimeline(for: date)
+    }
+
+    private var isLoading: Bool {
+        dataStore.isLoading(for: date) && !dataStore.isLoaded(for: date)
+    }
+
+    @Binding var selectedTimelineObjectID: UUID?
+    @Binding var scrollPositions: [String: String]
+    let groupingMinutes: Double
+    let isEditMode: Bool
+    @Binding var selectedEditItems: Set<UUID>
+    @Binding var expandedGroupKeys: Set<String>
+    var highlightedObjectID: UUID? = nil
+    let photoStore: TimelinePhotoStore
+    let scenePhase: ScenePhase
+    let onRefreshDay: () -> Void
+    let onSelectItem: (TimelineObject) -> Void
+    let onSelectGroup: (([TimelineObject]) -> Void)?
+    let onEditObject: (TimelineObject) -> Void
+    let onOpenPhotoViewer: ([TimelinePhoto], String) -> Void
+    let onEditVisit: ((TimelineObject, Place?, Bool) -> Void)?
+    let onEditMidnightProposal: ((MidnightPlaceProposal, Date) -> Void)?
+
+    @State private var activeScrollID: String? = nil
+    @State private var scrolledDateKey: String? = nil
+    @State private var pendingScrollTarget: String? = nil
+    @State private var lastTappedEditItemID: String? = nil
+    @State private var visibleIDs: Set<String> = []
+    @State private var activeOverlapPopoverKey: String? = nil
+    @State private var isSplittingOverlapTrack: Bool = false
+    @State private var midnightProposal: MidnightPlaceProposal? = nil
+    @State private var dismissedMidnightDays: Set<String> = []
+    @State private var isAddingMidnightPlace: Bool = false
+
+    @AppStorage("timelinePictureDisplayMode") private var timelinePictureDisplayModeRaw: String = SettingsManager.shared.timelinePictureDisplayMode.rawValue
+    @AppStorage("activitySummaryVisibility") private var activitySummaryVisibilityRaw: String = SettingsManager.shared.activitySummaryVisibility.rawValue
+    @AppStorage("activitySummaryDistanceThreshold") private var activitySummaryDistanceThreshold: Int = SettingsManager.shared.activitySummaryDistanceThreshold
+    @AppStorage("timelineLocalTimeMode") private var timelineLocalTimeModeRaw: String = SettingsManager.shared.timelineLocalTimeMode.rawValue
+    @AppStorage("updatePlaceInformationMode") private var updatePlaceInformationModeRaw: String = SettingsManager.shared.updatePlaceInformationMode.rawValue
+    @AppStorage("matchUnknownPlacesMode") private var matchUnknownPlacesModeRaw: String = SettingsManager.shared.matchUnknownPlacesMode.rawValue
+    @AppStorage("timelineShowNumberOfPoints") private var timelineShowNumberOfPoints: Bool = SettingsManager.shared.timelineShowNumberOfPoints
+    @AppStorage("showTimelineOverlapWarnings") private var showTimelineOverlapWarnings: Bool = SettingsManager.shared.showTimelineOverlapWarnings
+    @AppStorage("proposeAddMidnightPlace") private var proposeAddMidnightPlace: Bool = SettingsManager.shared.proposeAddMidnightPlace
+
+    @State private var useOriginalTimeZoneForDay: Bool = false
+    @State private var dayHasDifferentTimeZone: Bool = false
+    @State private var dayCalculatedTimeZone: TimeZone? = nil
+    @State private var rejectedPlaceIds: [String: Set<String>] = [:]
+
+    private var timelineLocalTimeMode: TimelineLocalTimeMode {
+        TimelineLocalTimeMode(rawValue: timelineLocalTimeModeRaw) ?? .always
+    }
+
+    private var updatePlaceInformationMode: UpdatePlaceInformationMode {
+        UpdatePlaceInformationMode(rawValue: updatePlaceInformationModeRaw) ?? .always
+    }
+
+    private var matchUnknownPlacesMode: MatchUnknownPlacesMode {
+        MatchUnknownPlacesMode(rawValue: matchUnknownPlacesModeRaw) ?? .ask
+    }
+
+    private var timelinePictureDisplayMode: TimelinePictureDisplayMode {
+        TimelinePictureDisplayMode(rawValue: timelinePictureDisplayModeRaw) ?? .small
+    }
+
+    private var activitySummaryVisibility: ActivitySummaryVisibility {
+        ActivitySummaryVisibility(rawValue: activitySummaryVisibilityRaw) ?? .onPullDown
+    }
+
+    private var dayKey: String {
+        let components = Calendar.current.dateComponents([.year, .month, .day], from: date)
+        return "\(components.year ?? 0)-\(components.month ?? 0)-\(components.day ?? 0)"
+    }
+
+    private var displayTimeZone: TimeZone {
+        if timelineLocalTimeMode == .never {
+            return .current
+        }
+        let tz = dayCalculatedTimeZone ?? .current
+        if timelineLocalTimeMode == .always {
+            return tz
+        }
+        return useOriginalTimeZoneForDay ? tz : .current
+    }
+
+    private func displayTimeZone(for item: TimelineObject?) -> TimeZone {
+        if timelineLocalTimeMode == .never {
+            return .current
+        }
+        let itemTZ = item?.localTimeZone ?? dayCalculatedTimeZone ?? .current
+        if timelineLocalTimeMode == .always {
+            return itemTZ
+        }
+        return useOriginalTimeZoneForDay ? itemTZ : .current
+    }
+
+    private var displayItems: [TimelineDisplayItem] {
+        TimelineGroupBuilder.buildDisplayItems(
+            from: timelineObjects,
+            groupingMinutes: groupingMinutes,
+            expandedGroupKeys: expandedGroupKeys
+        )
+    }
+
+    struct ActivitySummary {
+        let trackType: String?
+        var meters: Int
+        var steps: Int
+    }
+
+    private var activitySummaries: [ActivitySummary] {
+        var summaryMap: [String: ActivitySummary] = [:]
+
+        for item in timelineObjects {
+            let key = item.trackType ?? "unknown"
+            if item.type == .track && item.meters >= activitySummaryDistanceThreshold && key != "unknown" {
+                if summaryMap[key] != nil {
+                    summaryMap[key]!.meters += item.meters
+                    summaryMap[key]!.steps += item.steps
+                } else {
+                    summaryMap[key] = ActivitySummary(trackType: key, meters: item.meters, steps: item.steps)
+                }
+            }
+        }
+
+        return summaryMap.values.sorted { ($0.trackType ?? "") < ($1.trackType ?? "") }
+    }
+
+    @ViewBuilder
+    private var activitySummaryView: some View {
+        let summaries = activitySummaries
+        let totalSteps = timelineObjects.reduce(0) { $0 + $1.steps }
+
+        if !summaries.isEmpty || totalSteps > 0 {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    if totalSteps > 0 {
+                        HStack(spacing: 4) {
+                            Image(systemName: "shoeprints.fill")
+                            Text("\(totalSteps) steps")
+                        }
+                        .font(.caption.bold())
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.orange.opacity(0.2))
+                        .foregroundColor(.orange)
+                        .cornerRadius(16)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 16)
+                                .stroke(Color.orange, lineWidth: 1)
+                        )
+                    }
+
+                    ForEach(summaries, id: \.trackType) { summary in
+                        let typeName = PreferencesManager.shared.trackType(for: summary.trackType)?.name ?? "Unknown"
+                        let color = PreferencesManager.shared.color(for: summary.trackType)
+                        let icon = PreferencesManager.shared.icon(for: summary.trackType)
+                        let km = Double(summary.meters) / 1000.0
+
+                        HStack(spacing: 4) {
+                            Image(systemName: icon)
+                            Text(String(format: "%@: %.1f km", typeName, km))
+                        }
+                        .font(.caption.bold())
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(color.opacity(0.2))
+                        .foregroundColor(color)
+                        .cornerRadius(16)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 16)
+                                .stroke(color, lineWidth: 1)
+                        )
+                    }
+                }
+                .padding(.horizontal)
+                .padding(.vertical, 8)
+            }
+        }
+    }
+
+    private func updateActiveScrollID() {
+        if let topVisibleItem = displayItems.first(where: { visibleIDs.contains($0.id) }) {
+            let topId = topVisibleItem.id
+            if activeScrollID != topId {
+                LogManager.shared.logData(context: "TimelineScroll", content: "[updateActiveScrollID] Top visible item ID: \(topId) for day \(dayKey)", verbosity: 5)
+                activeScrollID = topId
+            }
+        }
+    }
+
+    private func updateTimeZoneInfo() {
+        if timelineLocalTimeMode == .never {
+            dayHasDifferentTimeZone = false
+            dayCalculatedTimeZone = nil
+            return
+        }
+
+        let currentOffset = TimeZone.current.secondsFromGMT(for: date)
+        var hasDifferentTZ = false
+        var firstFoundTZ: TimeZone? = nil
+
+        for obj in timelineObjects {
+            if let tz = obj.localTimeZone {
+                if firstFoundTZ == nil {
+                    firstFoundTZ = tz
+                }
+                let newOffset = tz.secondsFromGMT(for: date)
+                if currentOffset != newOffset {
+                    hasDifferentTZ = true
+                }
+            }
+        }
+
+        dayHasDifferentTimeZone = hasDifferentTZ
+        dayCalculatedTimeZone = firstFoundTZ
+
+        if timelineLocalTimeMode == .always {
+            useOriginalTimeZoneForDay = true
+        }
+    }
+
+    private func applyScrollPositionForCurrentDay() {
+        let key = dayKey
+
+        if timelineObjects.isEmpty {
+            activeScrollID = nil
+            scrolledDateKey = key
+            return
+        }
+
+        let targetId: String?
+        if let savedId = scrollPositions[key], displayItems.contains(where: { $0.id == savedId }) {
+            LogManager.shared.logData(context: "TimelineScroll", content: "[applyScrollPosition] Restoring saved scroll position: \(savedId) for day: \(key)", verbosity: 4)
+            targetId = savedId
+        } else if let firstId = displayItems.first?.id {
+            targetId = firstId
+            scrollPositions[key] = firstId
+        } else {
+            targetId = nil
+        }
+
+        scrolledDateKey = key
+
+        if let targetId = targetId {
+            pendingScrollTarget = targetId
+        }
+    }
+
+    var body: some View {
+        let photoIntervalsByObjectID = isSelectedDay && timelinePictureDisplayMode != .none ? makePhotoIntervalsByObjectID() : [:]
+        let overlapsByItemID: [UUID: TimelineOverlapSummary] = showTimelineOverlapWarnings
+            ? TimelineOverlapDetector.detectOverlaps(in: timelineObjects, timeZone: displayTimeZone)
+            : [:]
+
+        ScrollViewReader { proxy in
+            VStack(spacing: 0) {
+                if timelineLocalTimeMode == .ask && dayHasDifferentTimeZone {
+                    Toggle(isOn: $useOriginalTimeZoneForDay) {
+                        Text("Show times in local time zone")
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(.horizontal)
+                    .padding(.vertical, 8)
+                    .background(Color(.systemBackground))
+                }
+                if activitySummaryVisibility == .always {
+                    activitySummaryView
+                        .background(Color(.systemBackground))
+                }
+                if isLoading && timelineObjects.isEmpty {
+                    VStack(spacing: 12) {
+                        Spacer()
+                        ProgressView()
+                        Text("Loading timeline...")
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                        Spacer()
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if timelineObjects.isEmpty {
+                    VStack(spacing: 12) {
+                        Spacer()
+                        Image(systemName: "calendar.badge.clock")
+                            .font(.system(size: 44))
+                            .foregroundColor(.secondary.opacity(0.6))
+                        Text("No activity recorded for this day")
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                        Spacer()
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    List {
+                        if activitySummaryVisibility == .onPullDown {
+                            activitySummaryView
+                                .listRowBackground(Color.clear)
+                                .listRowInsets(EdgeInsets())
+                                .listRowSeparator(.hidden)
+                                .id("ActivitySummaryID")
+                        }
+                        if proposeAddMidnightPlace,
+                           !isEditMode,
+                           !dismissedMidnightDays.contains(dayKey),
+                           let proposal = midnightProposal {
+                            midnightProposalCard(for: proposal)
+                                .listRowBackground(Color.clear)
+                                .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
+                                .listRowSeparator(.hidden)
+                        }
+                        ForEach(displayItems) { displayItem in
+                            rowView(
+                                for: displayItem,
+                                photoIntervals: photoIntervalsByObjectID,
+                                overlapsByItemID: overlapsByItemID
+                            )
+                        }
+                    }
+                    .listStyle(PlainListStyle())
+                }
+            }
+            .refreshable {
+                onRefreshDay()
+            }
+            .onAppear {
+                LogManager.shared.logData(context: "TimelineScroll", content: "[onAppear] TimelineDayView appeared for day \(dayKey)", verbosity: 4)
+                if let highlightID = highlightedObjectID {
+                    scrollToHighlightedItem(highlightID, with: proxy, animated: false)
+                } else {
+                    applyScrollPositionForCurrentDay()
+                }
+                updateTimeZoneInfo()
+                evaluateMidnightProposal()
+            }
+            .onChange(of: isSelectedDay) { _, newSelected in
+                if newSelected {
+                    if let highlightID = highlightedObjectID {
+                        scrollToHighlightedItem(highlightID, with: proxy, animated: false)
+                    } else {
+                        applyScrollPositionForCurrentDay()
+                    }
+                    updateTimeZoneInfo()
+                    evaluateMidnightProposal()
+                }
+            }
+            .onChange(of: timelineObjects.map { $0.id }) { oldIds, newIds in
+                LogManager.shared.logData(context: "TimelineScroll", content: "[onChange timelineObjects] Day \(dayKey) count: \(oldIds.count) -> \(newIds.count)", verbosity: 4)
+                if let highlightID = highlightedObjectID {
+                    scrollToHighlightedItem(highlightID, with: proxy, animated: false)
+                } else {
+                    applyScrollPositionForCurrentDay()
+                }
+                updateTimeZoneInfo()
+                evaluateMidnightProposal()
+            }
+            .onChange(of: highlightedObjectID) { _, newHighlightID in
+                if let newHighlightID {
+                    scrollToHighlightedItem(newHighlightID, with: proxy, animated: true)
+                }
+            }
+            .onChange(of: proposeAddMidnightPlace) { _, _ in
+                evaluateMidnightProposal()
+            }
+            .onChange(of: timelineLocalTimeModeRaw) { _, _ in
+                updateTimeZoneInfo()
+            }
+            .onChange(of: activeScrollID) { oldId, newId in
+                let key = dayKey
+                guard scrolledDateKey == key else { return }
+
+                if let newId = newId {
+                    if displayItems.contains(where: { $0.id == newId }) {
+                        scrollPositions[key] = newId
+                    }
+                }
+            }
+            .onChange(of: pendingScrollTarget) { _, targetId in
+                if let targetId = targetId {
+                    proxy.scrollTo(targetId, anchor: .top)
+                    pendingScrollTarget = nil
+                }
+            }
+            .onChange(of: lastTappedEditItemID) { _, targetId in
+                if let targetId = targetId {
+                    withAnimation {
+                        proxy.scrollTo(targetId, anchor: .center)
+                    }
+                    lastTappedEditItemID = nil
+                }
+            }
+            .onChange(of: selectedTimelineObjectID) { _, newId in
+                guard isSelectedDay, let newId = newId else { return }
+                if let displayItem = displayItems.first(where: { item in
+                    switch item {
+                    case .single(let obj):
+                        return obj.id == newId
+                    case .groupHeader(_, _, _, let items, _):
+                        return items.contains(where: { $0.id == newId })
+                    case .groupChild(let obj):
+                        return obj.id == newId
+                    }
+                }) {
+                    withAnimation {
+                        proxy.scrollTo(displayItem.id, anchor: .center)
+                    }
+                }
+            }
+        }
+        .task(id: isSelectedDay ? "\(timelinePictureDisplayModeRaw)-\(scenePhaseDescription(scenePhase))-\(dayKey)" : "") {
+            if isSelectedDay, scenePhase == .active, timelinePictureDisplayMode != .none {
                 await photoStore.requestAuthorizationIfNeeded()
-            } else if scenePhase != .active {
-                FileManagerUtil.logData(
-                    context: TimelinePhotoLog.context,
-                    content: "Timeline photo task skipped authorization because scene is \(scenePhaseDescription(scenePhase)).",
-                    verbosity: 4
+            }
+        }
+    }
+
+    // MARK: - Row View
+
+    @ViewBuilder
+    private func rowView(
+        for displayItem: TimelineDisplayItem,
+        photoIntervals: [UUID: DateInterval],
+        overlapsByItemID: [UUID: TimelineOverlapSummary]
+    ) -> some View {
+        switch displayItem {
+        case .single(let item):
+            HStack(spacing: 0) {
+                if isEditMode {
+                    editModeSelectionCircle(for: item)
+                }
+                itemRow(
+                    item: item,
+                    showEdit: !isEditMode,
+                    photoInterval: photoIntervals[item.id],
+                    overlapSummary: overlapsByItemID[item.id]
                 )
-            } else {
-                FileManagerUtil.logData(
-                    context: TimelinePhotoLog.context,
-                    content: "Timeline photo task skipped authorization because mode is none.",
-                    verbosity: 4
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .alignmentGuide(.listRowSeparatorLeading) { d in d[.leading] }
+            .onTapGesture {
+                if isEditMode {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        toggleEditSelection(for: item)
+                        if selectedEditItems.contains(item.id) {
+                            lastTappedEditItemID = displayItem.id
+                        }
+                    }
+                } else {
+                    withAnimation { onSelectItem(item) }
+                }
+            }
+            .listRowBackground(
+                isEditMode
+                    ? (selectedEditItems.contains(item.id) ? Color.blue.opacity(0.15) : Color.clear)
+                    : (item.id == highlightedObjectID
+                       ? Color.orange.opacity(0.28)
+                       : (item.id == selectedTimelineObjectID || item.selected ? Color.blue.opacity(0.3) : Color.clear))
+            )
+            .id(displayItem.id)
+            .onAppear {
+                visibleIDs.insert(displayItem.id)
+                updateActiveScrollID()
+            }
+            .onDisappear {
+                visibleIDs.remove(displayItem.id)
+                updateActiveScrollID()
+            }
+
+        case .groupHeader(let stableKey, _, let source, let items, let isExpanded):
+            HStack(spacing: 0) {
+                if isEditMode {
+                    editModeGroupSelectionCircle(for: items)
+                }
+                groupHeaderRow(
+                    groupKey: stableKey,
+                    source: source,
+                    items: items,
+                    isExpanded: isExpanded,
+                    overlapsByItemID: overlapsByItemID
                 )
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .alignmentGuide(.listRowSeparatorLeading) { d in d[.leading] }
+            .onTapGesture {
+                if isEditMode {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        let allSelected = items.allSatisfy { selectedEditItems.contains($0.id) }
+                        for item in items {
+                            if allSelected {
+                                selectedEditItems.remove(item.id)
+                            } else {
+                                selectedEditItems.insert(item.id)
+                            }
+                        }
+                        if !allSelected {
+                            lastTappedEditItemID = displayItem.id
+                        }
+                    }
+                } else {
+                    withAnimation {
+                        onSelectGroup?(items)
+                    }
+                }
+            }
+            .listRowBackground(
+                isEditMode
+                    ? (items.contains(where: { selectedEditItems.contains($0.id) }) ? Color.blue.opacity(0.15) : Color.clear)
+                    : (!isExpanded && highlightedObjectID != nil && items.contains(where: { $0.id == highlightedObjectID })
+                       ? Color.orange.opacity(0.28)
+                       : (items.contains(where: { $0.selected }) ? Color.blue.opacity(0.3) : Color.clear))
+            )
+            .id(displayItem.id)
+            .onAppear {
+                visibleIDs.insert(displayItem.id)
+                updateActiveScrollID()
+            }
+            .onDisappear {
+                visibleIDs.remove(displayItem.id)
+                updateActiveScrollID()
+            }
+
+        case .groupChild(let item):
+            HStack(spacing: 0) {
+                if isEditMode {
+                    editModeSelectionCircle(for: item)
+                }
+                itemRow(
+                    item: item,
+                    showEdit: !isEditMode,
+                    photoInterval: photoIntervals[item.id],
+                    overlapSummary: overlapsByItemID[item.id]
+                )
+            }
+            .padding(.leading, 12)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .alignmentGuide(.listRowSeparatorLeading) { d in d[.leading] }
+            .onTapGesture {
+                if isEditMode {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        toggleEditSelection(for: item)
+                        if selectedEditItems.contains(item.id) {
+                            lastTappedEditItemID = displayItem.id
+                        }
+                    }
+                } else {
+                    withAnimation { onSelectItem(item) }
+                }
+            }
+            .listRowBackground(
+                isEditMode
+                    ? (selectedEditItems.contains(item.id) ? Color.blue.opacity(0.15) : Color(.secondarySystemBackground))
+                    : (item.id == highlightedObjectID
+                       ? Color.orange.opacity(0.28)
+                       : (item.id == selectedTimelineObjectID || item.selected ? Color.blue.opacity(0.3) : Color(.secondarySystemBackground)))
+            )
+            .id(displayItem.id)
+            .onAppear {
+                visibleIDs.insert(displayItem.id)
+                updateActiveScrollID()
+            }
+            .onDisappear {
+                visibleIDs.remove(displayItem.id)
+                updateActiveScrollID()
             }
         }
     }
@@ -1291,14 +1646,19 @@ struct TimelineView: View {
     // MARK: - Item Row
 
     @ViewBuilder
-    private func itemRow(item: TimelineObject, showEdit: Bool, photoInterval: DateInterval?) -> some View {
+    private func itemRow(
+        item: TimelineObject,
+        showEdit: Bool,
+        photoInterval: DateInterval?,
+        overlapSummary: TimelineOverlapSummary?
+    ) -> some View {
         let photoKey = photoInterval.map { photoCacheKey(for: item, interval: $0) }
 
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 VStack(alignment: .trailing) {
                     if let startDate = item.startDate {
-                        Text("\(formatDateToHoursMinutes(startDate))")
+                        Text("\(formatDateToHoursMinutes(startDate, timeZone: displayTimeZone(for: item)))")
                             .bold()
                     }
                     Text(item.duration)
@@ -1321,6 +1681,59 @@ struct TimelineView: View {
                         HStack(alignment: .center) {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(item.name ?? "Unknown Place")
+                                if item.isUnknownPlace, matchUnknownPlacesMode == .ask, let wp = item.points.first {
+                                    let wpKey = wp.time?.description ?? ""
+                                    let rejectedForWp = rejectedPlaceIds[wpKey] ?? []
+                                    let allMatchingPlaces: [Place] = {
+                                        if let lat = wp.latitude, let lon = wp.longitude {
+                                            return PlaceManager.shared.findPlacesAtCoordinates(for: CLLocationCoordinate2D(latitude: lat, longitude: lon))
+                                        }
+                                        return []
+                                    }()
+                                    let remainingPlaces = allMatchingPlaces.filter { !rejectedForWp.contains($0.placeId) }
+
+                                    if let matchingPlace = remainingPlaces.first {
+                                        HStack(spacing: 8) {
+                                            Button(action: {
+                                                let updated = GPXUtils.updateWaypointMetadataFromPlace(updatedWaypoint: GPXUtils.deepCopyPoint(wp), place: matchingPlace)
+                                                GPXManager.shared.updateWaypoint(originalWaypoint: wp, updatedWaypoint: updated, forDate: date)
+                                                onRefreshDay()
+                                            }) {
+                                                HStack(spacing: 4) {
+                                                    Image(systemName: "arrow.up.circle.fill")
+                                                        .font(.caption)
+                                                    Text(matchingPlace.name)
+                                                        .font(.caption.bold())
+                                                }
+                                                .foregroundColor(.blue)
+                                                .padding(.vertical, 3)
+                                                .padding(.horizontal, 8)
+                                                .background(Color.blue.opacity(0.12))
+                                                .cornerRadius(8)
+                                            }
+                                            .buttonStyle(BorderlessButtonStyle())
+
+                                            Button(action: {
+                                                if remainingPlaces.count == 1 {
+                                                    let updated = GPXUtils.deepCopyPoint(wp)
+                                                    GPXUtils.updateExtension(for: updated, with: ["PlaceId": "-1"])
+                                                    GPXManager.shared.updateWaypoint(originalWaypoint: wp, updatedWaypoint: updated, forDate: date)
+                                                    onRefreshDay()
+                                                } else {
+                                                    rejectedPlaceIds[wpKey, default: []].insert(matchingPlace.placeId)
+                                                }
+                                            }) {
+                                                Image(systemName: "xmark")
+                                                    .font(.caption.bold())
+                                                    .foregroundColor(.gray)
+                                                    .padding(6)
+                                                    .background(Color.gray.opacity(0.15))
+                                                    .clipShape(Circle())
+                                            }
+                                            .buttonStyle(BorderlessButtonStyle())
+                                        }
+                                    }
+                                }
                                 Group {
                                     if item.meters > 0 || item.steps > 0 || item.averageSpeed > 0 {
                                         HStack {
@@ -1368,16 +1781,27 @@ struct TimelineView: View {
                             }
                         }
                     }
-                    if item.numberOfPoints == 1 {
-                        Text("\(item.numberOfPoints) point").font(.footnote)
-                    } else if item.numberOfPoints > 1 {
-                        Text("\(item.numberOfPoints) points").font(.footnote)
+                    if timelineShowNumberOfPoints {
+                        if item.numberOfPoints == 1 {
+                            Text("\(item.numberOfPoints) point").font(.footnote)
+                        } else if item.numberOfPoints > 1 {
+                            Text("\(item.numberOfPoints) points").font(.footnote)
+                        }
                     }
                 }
 
                 Spacer()
 
-                if timelinePictureDisplayMode == .small,
+                if let overlapSummary {
+                    overlapWarningButton(
+                        popoverKey: "item-\(item.id.uuidString)",
+                        headline: overlapSummary.headline,
+                        details: overlapSummary.details,
+                        splitFixes: overlapSummary.splitTrackFixes
+                    )
+                }
+
+                if isSelectedDay && timelinePictureDisplayMode == .small,
                    let photoInterval,
                    let photoKey {
                     TimelinePhotoAttachmentView(
@@ -1386,20 +1810,29 @@ struct TimelineView: View {
                         interval: photoInterval,
                         displayMode: .small,
                         onOpenPhoto: { photo in
-                            photoSheet = TimelinePhotoSheet(
-                                photos: photosForViewer(photo, cacheKey: photoKey),
-                                initialPhotoID: photo.id
-                            )
+                            onOpenPhotoViewer(photosForViewer(photo, cacheKey: photoKey), photo.id)
                         }
                     )
                 }
 
                 if showEdit {
+                    if item.type == .waypoint, !item.isUnknownPlace, updatePlaceInformationMode == .ask, let wp = item.points.first, let matchingPlace = GPXUtils.getMatchingPlace(for: wp), GPXUtils.isWaypointPlaceInfoOutdated(wp, matchingPlace: matchingPlace) {
+                        Button(action: {
+                            let updated = GPXUtils.updateWaypointMetadataFromPlace(updatedWaypoint: GPXUtils.deepCopyPoint(wp), place: matchingPlace)
+                            GPXManager.shared.updateWaypoint(originalWaypoint: wp, updatedWaypoint: updated, forDate: date)
+                            onRefreshDay()
+                        }) {
+                            Image(systemName: "arrow.up.circle.fill")
+                                .font(.title3)
+                                .foregroundColor(.blue)
+                        }
+                        .buttonStyle(BorderlessButtonStyle())
+                    }
                     editButton(for: item)
                 }
             }
 
-            if timelinePictureDisplayMode == .medium || timelinePictureDisplayMode == .large,
+            if isSelectedDay && (timelinePictureDisplayMode == .medium || timelinePictureDisplayMode == .large),
                let photoInterval,
                let photoKey {
                 TimelinePhotoAttachmentView(
@@ -1408,17 +1841,15 @@ struct TimelineView: View {
                     interval: photoInterval,
                     displayMode: timelinePictureDisplayMode,
                     onOpenPhoto: { photo in
-                        photoSheet = TimelinePhotoSheet(
-                            photos: photosForViewer(photo, cacheKey: photoKey),
-                            initialPhotoID: photo.id
-                        )
+                        onOpenPhotoViewer(photosForViewer(photo, cacheKey: photoKey), photo.id)
                     }
                 )
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .task(id: photoTaskID(for: photoKey)) {
-            if scenePhase == .active,
+        .task(id: isSelectedDay ? photoTaskID(for: photoKey) : "") {
+            if isSelectedDay,
+               scenePhase == .active,
                let photoKey = photoKey,
                let photoInterval = photoInterval,
                timelinePictureDisplayMode != .none {
@@ -1431,9 +1862,8 @@ struct TimelineView: View {
     private func editButton(for item: TimelineObject) -> some View {
         if item.type == .waypoint && (item.id == selectedTimelineObjectID || item.isUnknownPlace) {
             Button(action: {
-                editingTimelineObject = item
                 onSelectItem(item)
-                showingEditSheet = true
+                onEditObject(item)
             }) {
                 Image(systemName: "square.and.pencil")
                     .foregroundColor(item.id == selectedTimelineObjectID ? .black : .blue)
@@ -1442,8 +1872,7 @@ struct TimelineView: View {
             .contentShape(Rectangle())
         } else if item.type == .track && item.id == selectedTimelineObjectID {
             Button(action: {
-                editingTimelineObject = item
-                showingEditSheet = true
+                onEditObject(item)
             }) {
                 Image(systemName: "square.and.pencil")
                     .foregroundColor(.black)
@@ -1456,11 +1885,56 @@ struct TimelineView: View {
     // MARK: - Group Header Row
 
     @ViewBuilder
-    private func groupHeaderRow(groupID: UUID, items: [TimelineObject], isExpanded: Bool) -> some View {
+    private func groupHeaderRow(
+        groupKey: String,
+        source: TimelineGroupSource,
+        items: [TimelineObject],
+        isExpanded: Bool,
+        overlapsByItemID: [UUID: TimelineOverlapSummary]
+    ) -> some View {
+        let groupOverlapDetails: [TimelineOverlapDetail] = {
+            var seen = Set<String>()
+            var collected: [TimelineOverlapDetail] = []
+            for child in items {
+                if let summary = overlapsByItemID[child.id] {
+                    for detail in summary.details where seen.insert(detail.id).inserted {
+                        collected.append(detail)
+                    }
+                }
+            }
+            return collected
+        }()
+        let groupSplitFixes: [SplitTrackAtVisitsFix] = {
+            var seen = Set<String>()
+            var collected: [SplitTrackAtVisitsFix] = []
+            for child in items {
+                if let summary = overlapsByItemID[child.id] {
+                    for fix in summary.splitTrackFixes where seen.insert(fix.id).inserted {
+                        collected.append(fix)
+                    }
+                }
+            }
+            return collected.sorted { $0.trackStartTimestamp < $1.trackStartTimestamp }
+        }()
+        let totalMeters = items.reduce(0) { $0 + $1.meters }
+        let totalSteps = items.reduce(0) { $0 + $1.steps }
+        let titleText: String = {
+            if case .saved(_, let name, _) = source, let name, !name.isEmpty {
+                return name
+            }
+            return TimelineGroupBuilder.summaryDescription(for: items)
+        }()
+        let customGroupIcon: String? = {
+            if case .saved(_, _, let icon) = source, let icon, !icon.isEmpty {
+                return icon
+            }
+            return nil
+        }()
+
         HStack {
             VStack(alignment: .trailing) {
                 if let startDate = items.first?.startDate {
-                    Text("\(formatDateToHoursMinutes(startDate))")
+                    Text("\(formatDateToHoursMinutes(startDate, timeZone: displayTimeZone(for: items.first!)))")
                         .bold()
                 }
                 if let start = items.first?.startDate, let end = items.last?.endDate {
@@ -1470,35 +1944,387 @@ struct TimelineView: View {
             .frame(minWidth: 80, alignment: .trailing)
 
             HStack {
-                Image(systemName: "rectangle.stack")
-                    .foregroundColor(.secondary)
+                if let customGroupIcon {
+                    PlaceIconView(icon: customGroupIcon, fallbackColor: .indigo)
+                } else {
+                    Image(systemName: source.isSaved ? "rectangle.stack.fill" : "rectangle.stack")
+                        .foregroundColor(source.isSaved ? .indigo : .secondary)
+                }
             }
             .frame(width: 35, alignment: .center)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(groupSummary(items))
+                Text(titleText)
+                    .fontWeight(source.isSaved ? .semibold : .regular)
+
+                if totalMeters > 0 || totalSteps > 0 {
+                    HStack(spacing: 8) {
+                        if totalMeters > 0 {
+                            if totalMeters < 1000 {
+                                Text("\(totalMeters) m").font(.footnote)
+                            } else {
+                                Text(String(format: "%.1f km", Double(totalMeters) / 1000.0)).font(.footnote)
+                            }
+                        }
+                        if totalSteps > 0 {
+                            Text("\(totalSteps) steps").font(.footnote)
+                        }
+                    }
+                    .foregroundColor(.secondary)
+                }
+
                 Text("\(items.count) items")
                     .font(.footnote)
                     .foregroundColor(.secondary)
             }
 
-            Spacer()
+            Spacer(minLength: 4)
+
+            if !groupOverlapDetails.isEmpty && !isExpanded {
+                overlapWarningButton(
+                    popoverKey: "group-\(groupKey)",
+                    headline: "Group Contains Overlapping Items",
+                    details: groupOverlapDetails,
+                    splitFixes: groupSplitFixes
+                )
+            }
 
             Button(action: {
                 withAnimation {
-                    if expandedGroupIDs.contains(groupID) {
-                        expandedGroupIDs.remove(groupID)
+                    if expandedGroupKeys.contains(groupKey) {
+                        expandedGroupKeys.remove(groupKey)
                     } else {
-                        expandedGroupIDs.insert(groupID)
+                        expandedGroupKeys.insert(groupKey)
                     }
                 }
             }) {
                 Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
                     .foregroundColor(.blue)
-                    .padding(.trailing, 4)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 6)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(BorderlessButtonStyle())
-            .contentShape(Rectangle())
+        }
+    }
+
+    // MARK: - Highlight Scroll Helper
+
+    private func scrollToHighlightedItem(_ targetID: UUID, with proxy: ScrollViewProxy, animated: Bool) {
+        // If target is inside a collapsed group, expand that group so the item itself is visible & centered.
+        var expandedNow = false
+        for item in displayItems {
+            if case .groupHeader(let stableKey, _, _, let members, let isExpanded) = item,
+               !isExpanded,
+               members.contains(where: { $0.id == targetID }) {
+                expandedGroupKeys.insert(stableKey)
+                expandedNow = true
+            }
+        }
+
+        func performScroll() {
+            let currentDisplayItems = displayItems
+            guard let matched = currentDisplayItems.first(where: { item in
+                switch item {
+                case .single(let obj):
+                    return obj.id == targetID
+                case .groupChild(let obj):
+                    return obj.id == targetID
+                case .groupHeader(_, _, _, let members, let isExpanded):
+                    return !isExpanded && members.contains(where: { $0.id == targetID })
+                }
+            }) else { return }
+
+            if animated {
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    proxy.scrollTo(matched.id, anchor: .center)
+                }
+            } else {
+                proxy.scrollTo(matched.id, anchor: .center)
+            }
+        }
+
+        DispatchQueue.main.async {
+            performScroll()
+        }
+        // Re-apply after initial sheet/List layout (or group expansion) settles so deep items always scroll into view.
+        DispatchQueue.main.asyncAfter(deadline: .now() + (expandedNow ? 0.18 : 0.12)) {
+            performScroll()
+        }
+    }
+
+    // MARK: - Overlap Warning & Midnight Place Proposal Views
+
+    private func overlapWarningButton(
+        popoverKey: String,
+        headline: String,
+        details: [TimelineOverlapDetail],
+        splitFixes: [SplitTrackAtVisitsFix]
+    ) -> some View {
+        let isPresented = Binding<Bool>(
+            get: { activeOverlapPopoverKey == popoverKey },
+            set: { newValue in
+                if newValue {
+                    activeOverlapPopoverKey = popoverKey
+                } else if activeOverlapPopoverKey == popoverKey {
+                    activeOverlapPopoverKey = nil
+                }
+            }
+        )
+
+        return Button(action: {
+            activeOverlapPopoverKey = popoverKey
+        }) {
+            Image(systemName: "exclamationmark.circle.fill")
+                .font(.title3)
+                .foregroundColor(.red)
+                .padding(.horizontal, 2)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(BorderlessButtonStyle())
+        .accessibilityLabel("Temporal overlap warning")
+        .popover(isPresented: isPresented, arrowEdge: .trailing) {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundColor(.red)
+                    Text(headline)
+                        .font(.headline)
+                }
+
+                Divider()
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(details) { detail in
+                            HStack(alignment: .top, spacing: 8) {
+                                Text("•")
+                                    .foregroundColor(.red)
+                                    .bold()
+                                Text(detail.reason)
+                                    .font(.subheadline)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.vertical, 6)
+                            .padding(.horizontal, 10)
+                            .background(Color(.secondarySystemBackground))
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(maxHeight: details.count > 3 ? 250 : nil)
+
+                if !splitFixes.isEmpty {
+                    VStack(spacing: 8) {
+                        ForEach(splitFixes) { fix in
+                            Button(action: {
+                                guard !isSplittingOverlapTrack else { return }
+                                isSplittingOverlapTrack = true
+                                let targetDate = date
+                                Task {
+                                    let ok = await DataCleanupService.shared.splitTrackAtVisits(
+                                        trackStartTimestamp: fix.trackStartTimestamp,
+                                        forDate: targetDate
+                                    )
+                                    await MainActor.run {
+                                        isSplittingOverlapTrack = false
+                                        activeOverlapPopoverKey = nil
+                                        if ok {
+                                            onRefreshDay()
+                                            NotificationCenter.default.post(name: .gpxDataDidChange, object: nil)
+                                        }
+                                    }
+                                }
+                            }) {
+                                HStack(spacing: 6) {
+                                    if isSplittingOverlapTrack {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                            .tint(.white)
+                                    } else {
+                                        Image(systemName: "scissors")
+                                    }
+                                    Text("Split \(fix.trackLabel) at \(fix.visitCount) Visit\(fix.visitCount == 1 ? "" : "s")")
+                                        .font(.subheadline.weight(.semibold))
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.85)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .padding(.horizontal, 12)
+                                .background(Color.accentColor)
+                                .foregroundColor(.white)
+                                .clipShape(RoundedRectangle(cornerRadius: 10))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isSplittingOverlapTrack)
+                        }
+                    }
+                }
+
+                Text(splitFixes.isEmpty
+                     ? "You can resolve overlaps by editing item timestamps, splitting, or merging items."
+                     : "Splits the track cleanly at each visit without losing GPS points (a local backup is saved first).")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 20)
+            .frame(minWidth: 280, idealWidth: 315, maxWidth: 330, alignment: .leading)
+            .presentationCompactAdaptation(.popover)
+        }
+    }
+
+    private func midnightProposalCard(for proposal: MidnightPlaceProposal) -> some View {
+        let firstTimeText = formatDateToHoursMinutes(proposal.firstItemStartDate, timeZone: proposal.timeZone)
+
+        return HStack(spacing: 10) {
+            ZStack {
+                Circle()
+                    .fill(Color.indigo.opacity(0.14))
+                    .frame(width: 34, height: 34)
+                if let icon = proposal.suggestedIcon, !icon.isEmpty {
+                    PlaceIconView(icon: icon, fallbackColor: .indigo)
+                } else {
+                    Image(systemName: "moon.stars.fill")
+                        .font(.subheadline)
+                        .foregroundColor(.indigo)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Missing midnight place")
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.primary)
+
+                if proposal.hasPreviousDayPlace {
+                    let placeLabel = proposal.suggestedPlaceName ?? "previous day's last visit"
+                    Text("Day starts at \(firstTimeText). Add \"\(placeLabel)\" at 00:00?")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text("Day starts at \(firstTimeText). Add a midnight visit at 00:00?")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            if proposal.hasPreviousDayPlace {
+                Button(action: {
+                    guard !isAddingMidnightPlace else { return }
+                    isAddingMidnightPlace = true
+                    GPXManager.shared.addWaypoint(proposal.suggestedWaypoint, forDate: date) { _ in
+                        isAddingMidnightPlace = false
+                        midnightProposal = nil
+                        onRefreshDay()
+                    }
+                }) {
+                    Text("Add")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.indigo)
+                        .foregroundColor(.white)
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(BorderlessButtonStyle())
+                .disabled(isAddingMidnightPlace)
+
+                Button(action: {
+                    onEditMidnightProposal?(proposal, date)
+                }) {
+                    Text("Edit")
+                        .font(.caption.weight(.medium))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .background(Color(.tertiarySystemFill))
+                        .foregroundColor(.primary)
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(BorderlessButtonStyle())
+            } else {
+                Button(action: {
+                    onEditMidnightProposal?(proposal, date)
+                }) {
+                    Text("Add…")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.indigo)
+                        .foregroundColor(.white)
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(BorderlessButtonStyle())
+            }
+
+            Button(action: {
+                withAnimation {
+                    dismissedMidnightDays.insert(dayKey)
+                    midnightProposal = nil
+                }
+            }) {
+                Image(systemName: "xmark")
+                    .font(.caption2.bold())
+                    .foregroundColor(.secondary)
+                    .padding(6)
+                    .background(Color(.tertiarySystemFill))
+                    .clipShape(Circle())
+            }
+            .buttonStyle(BorderlessButtonStyle())
+            .accessibilityLabel("Dismiss midnight place proposal")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(Color.indigo.opacity(0.08))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(Color.indigo.opacity(0.2), lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func evaluateMidnightProposal() {
+        guard proposeAddMidnightPlace,
+              isSelectedDay,
+              !timelineObjects.isEmpty,
+              !dismissedMidnightDays.contains(dayKey) else {
+            midnightProposal = nil
+            return
+        }
+
+        let currentObjects = timelineObjects
+        let targetDate = date
+        let targetKey = dayKey
+
+        guard let prevDay = Calendar.autoupdatingCurrent.date(byAdding: .day, value: -1, to: targetDate) else {
+            midnightProposal = MidnightPlaceProposalHelper.buildProposal(
+                for: targetDate,
+                timelineObjects: currentObjects,
+                previousDayWaypoints: [],
+                places: PlaceManager.shared.getAllPlaces()
+            )
+            return
+        }
+
+        GPXManager.shared.loadFileOffMain(forDate: prevDay) { prevWaypoints, _ in
+            let proposal = MidnightPlaceProposalHelper.buildProposal(
+                for: targetDate,
+                timelineObjects: currentObjects,
+                previousDayWaypoints: prevWaypoints,
+                places: PlaceManager.shared.getAllPlaces()
+            )
+            DispatchQueue.main.async {
+                guard self.dayKey == targetKey else { return }
+                self.midnightProposal = proposal
+            }
         }
     }
 
@@ -1518,17 +2344,12 @@ struct TimelineView: View {
                 .dropFirst(index + 1)
                 .compactMap(\.startDate)
                 .first { $0 > startDate }
-            let endDate = nextStartDate ?? item.endDate ?? endOfSelectedDay()
+            let endDate = nextStartDate ?? item.endDate ?? endOfDay()
             guard endDate > startDate else { continue }
 
             intervalsByID[item.id] = DateInterval(start: startDate, end: endDate)
         }
 
-        FileManagerUtil.logData(
-            context: TimelinePhotoLog.context,
-            content: "Computed photo intervals once for render. Timeline objects: \(timelineObjects.count), intervals: \(intervalsByID.count)",
-            verbosity: 5
-        )
         return intervalsByID
     }
 
@@ -1547,20 +2368,6 @@ struct TimelineView: View {
         "\(photoKey ?? "nil")-\(timelinePictureDisplayModeRaw)-\(scenePhaseDescription(scenePhase))"
     }
 
-    private func recordTimelineDiagnostics(reason: String) {
-        let trackCount = timelineObjects.filter { $0.type == .track }.count
-        let waypointCount = timelineObjects.filter { $0.type == .waypoint }.count
-        let totalTrackPoints = timelineObjects
-            .filter { $0.type == .track }
-            .flatMap(\.identifiableCoordinates)
-            .reduce(0) { $0 + $1.coordinates.count }
-
-        DiagnosticsStateStore.shared.update(
-            section: "TimelineView",
-            detail: "\(reason). scenePhase=\(scenePhaseDescription(scenePhase)), selectedDate=\(selectedDate), objects=\(timelineObjects.count), tracks=\(trackCount), waypoints=\(waypointCount), totalTrackPoints=\(totalTrackPoints), displayItems=\(displayItems.count), visibleIDs=\(visibleIDs.count), activeScrollID=\(activeScrollID ?? "nil"), pendingScrollTarget=\(pendingScrollTarget ?? "nil"), photoMode=\(timelinePictureDisplayModeRaw), photoSheet=\(photoSheet != nil), editSheet=\(showingEditSheet), \(ResourceDiagnostics.memorySnapshot()), network={\(NetworkDiagnostics.shared.snapshot())}"
-        )
-    }
-
     private func scenePhaseDescription(_ phase: ScenePhase) -> String {
         switch phase {
         case .active:
@@ -1574,25 +2381,12 @@ struct TimelineView: View {
         }
     }
 
-    private func endOfSelectedDay() -> Date {
-        var components = Calendar.current.dateComponents([.year, .month, .day], from: selectedDate)
+    private func endOfDay() -> Date {
+        var components = Calendar.current.dateComponents([.year, .month, .day], from: date)
         components.hour = 23
         components.minute = 59
         components.second = 59
-        return Calendar.current.date(from: components) ?? selectedDate
-    }
-
-    private func groupSummary(_ items: [TimelineObject]) -> String {
-        let tracks = items.filter { $0.type == .track }.count
-        let stops = items.filter { $0.type == .waypoint }.count
-        var parts: [String] = []
-        if tracks > 0 {
-            parts.append("\(tracks) track\(tracks == 1 ? "" : "s")")
-        }
-        if stops > 0 {
-            parts.append("\(stops) stop\(stops == 1 ? "" : "s")")
-        }
-        return parts.joined(separator: " and ")
+        return Calendar.current.date(from: components) ?? date
     }
 
     // MARK: - Edit Mode Helpers
@@ -1631,11 +2425,13 @@ struct TimelineView: View {
         timelineObjects: .constant([TimelineObject.previewWaypoint, TimelineObject.previewTrack]),
         selectedTimelineObjectID: .constant(nil),
         scrollPositions: .constant([:]),
+        minDate: Date(),
+        maxDate: Date(),
         groupingMinutes: 5,
         onRefresh: {},
         onSelectItem: { _ in },
         onSelectGroup: { _ in },
-        selectedDate: Date(),
+        selectedDate: .constant(Date()),
         onEditVisit: { _, _, _ in },
         onRecenter: {},
         isEditMode: false,
@@ -1682,3 +2478,128 @@ extension TimelinePhotoStore {
     }
 }
 #endif
+
+// MARK: - TimelinePageView (Native UIPageViewController Paging)
+
+struct TimelinePageView: UIViewControllerRepresentable {
+    @Binding var selectedDate: Date
+    let minDate: Date
+    let maxDate: Date
+    let isEditMode: Bool
+    let dayViewBuilder: (Date, Bool) -> AnyView
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeUIViewController(context: Context) -> UIPageViewController {
+        let pvc = UIPageViewController(
+            transitionStyle: .scroll,
+            navigationOrientation: .horizontal,
+            options: [UIPageViewController.OptionsKey.interPageSpacing: 0]
+        )
+        pvc.dataSource = isEditMode ? nil : context.coordinator
+        pvc.delegate = context.coordinator
+
+        let initialDate = Calendar.current.startOfDay(for: selectedDate)
+        let initialVC = context.coordinator.hostingController(for: initialDate, isSelected: true)
+        pvc.setViewControllers([initialVC], direction: .forward, animated: false)
+        context.coordinator.currentDate = initialDate
+        context.coordinator.updateGestures(in: pvc, isEditMode: isEditMode)
+
+        return pvc
+    }
+
+    func updateUIViewController(_ pvc: UIPageViewController, context: Context) {
+        context.coordinator.parent = self
+        context.coordinator.updateGestures(in: pvc, isEditMode: isEditMode)
+
+        let normalizedNew = Calendar.current.startOfDay(for: selectedDate)
+        if context.coordinator.currentDate != normalizedNew {
+            let direction: UIPageViewController.NavigationDirection = normalizedNew > context.coordinator.currentDate ? .forward : .reverse
+            context.coordinator.currentDate = normalizedNew
+            let newVC = context.coordinator.hostingController(for: normalizedNew, isSelected: true)
+            pvc.setViewControllers([newVC], direction: direction, animated: true)
+        } else {
+            if let currentVC = pvc.viewControllers?.first as? DayHostingController {
+                currentVC.rootView = dayViewBuilder(normalizedNew, true)
+            }
+        }
+    }
+
+    class Coordinator: NSObject, UIPageViewControllerDataSource, UIPageViewControllerDelegate {
+        var parent: TimelinePageView
+        var currentDate: Date = Date()
+        private var lastIsEditMode: Bool? = nil
+
+        init(_ parent: TimelinePageView) {
+            self.parent = parent
+            self.currentDate = Calendar.current.startOfDay(for: parent.selectedDate)
+        }
+
+        func updateGestures(in pvc: UIPageViewController, isEditMode: Bool) {
+            guard lastIsEditMode != isEditMode else { return }
+            lastIsEditMode = isEditMode
+            pvc.dataSource = isEditMode ? nil : self
+            for recognizer in pvc.gestureRecognizers {
+                recognizer.isEnabled = !isEditMode
+            }
+        }
+
+        func hostingController(for date: Date, isSelected: Bool) -> DayHostingController {
+            let normalized = Calendar.current.startOfDay(for: date)
+            let view = parent.dayViewBuilder(normalized, isSelected)
+            return DayHostingController(rootView: view, date: normalized)
+        }
+
+        func pageViewController(_ pageViewController: UIPageViewController, viewControllerBefore viewController: UIViewController) -> UIViewController? {
+            guard let dayVC = viewController as? DayHostingController else { return nil }
+            let cal = Calendar.current
+            guard let prevDate = cal.date(byAdding: .day, value: -1, to: dayVC.date) else { return nil }
+            let normalizedPrev = cal.startOfDay(for: prevDate)
+            let normalizedMin = cal.startOfDay(for: parent.minDate)
+            guard normalizedPrev >= normalizedMin else { return nil }
+
+            return hostingController(for: normalizedPrev, isSelected: false)
+        }
+
+        func pageViewController(_ pageViewController: UIPageViewController, viewControllerAfter viewController: UIViewController) -> UIViewController? {
+            guard let dayVC = viewController as? DayHostingController else { return nil }
+            let cal = Calendar.current
+            guard let nextDate = cal.date(byAdding: .day, value: 1, to: dayVC.date) else { return nil }
+            let normalizedNext = cal.startOfDay(for: nextDate)
+            let normalizedMax = cal.startOfDay(for: parent.maxDate)
+            guard normalizedNext <= normalizedMax else { return nil }
+
+            return hostingController(for: normalizedNext, isSelected: false)
+        }
+
+        func pageViewController(_ pageViewController: UIPageViewController, didFinishAnimating finished: Bool, previousViewControllers: [UIViewController], transitionCompleted completed: Bool) {
+            if completed, let visibleVC = pageViewController.viewControllers?.first as? DayHostingController {
+                let newDate = visibleVC.date
+                currentDate = newDate
+                if Calendar.current.startOfDay(for: parent.selectedDate) != newDate {
+                    DispatchQueue.main.async {
+                        self.parent.selectedDate = newDate
+                    }
+                }
+            }
+        }
+    }
+}
+
+class DayHostingController: UIHostingController<AnyView> {
+    var date: Date
+
+    init(rootView: AnyView, date: Date) {
+        self.date = date
+        super.init(rootView: rootView)
+        self.view.backgroundColor = .systemBackground
+    }
+
+    @MainActor required dynamic init?(coder aDecoder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+}
+
+

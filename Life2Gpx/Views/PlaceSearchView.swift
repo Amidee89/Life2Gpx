@@ -6,6 +6,7 @@ struct PlaceSearchView: View {
     let selectedIds: [PlaceProvider: String]
     let onSelect: (PlaceSearchResult) -> Void
     let onDone: () -> Void
+    var onUnselect: ((PlaceSearchResult) -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var selectedProvider: PlaceProvider?
@@ -13,8 +14,10 @@ struct PlaceSearchView: View {
     @State private var isSearching = false
     @State private var isLoadingMore = false
     @State private var errorMessage: String?
+    @State private var loadMoreError: String?
     @State private var searchQuery: String = ""
-    @State private var currentLimit: Int = 10
+    @State private var currentLimit: Int = SettingsManager.shared.placeSearchPageLimit
+    @State private var activeSearchTask: Task<Void, Never>?
     @FocusState private var isSearchFocused: Bool
 
     private var configuredProviders: [PlaceProvider] {
@@ -59,6 +62,10 @@ struct PlaceSearchView: View {
                     .padding(.vertical, 12)
             }
         }
+        .onDisappear {
+            activeSearchTask?.cancel()
+            activeSearchTask = nil
+        }
     }
 
     private var searchBar: some View {
@@ -73,13 +80,14 @@ struct PlaceSearchView: View {
                     .focused($isSearchFocused)
                     .submitLabel(.search)
                     .onSubmit {
-                        currentLimit = 10
+                        isSearchFocused = false
+                        currentLimit = SettingsManager.shared.placeSearchPageLimit
                         performSearch()
                     }
                 if !searchQuery.isEmpty {
                     Button {
                         searchQuery = ""
-                        currentLimit = 10
+                        currentLimit = SettingsManager.shared.placeSearchPageLimit
                         performSearch()
                     } label: {
                         Image(systemName: "xmark.circle.fill")
@@ -177,7 +185,7 @@ struct PlaceSearchView: View {
             }
         }
         .onChange(of: selectedProvider) {
-            currentLimit = 10
+            currentLimit = SettingsManager.shared.placeSearchPageLimit
             performSearch()
         }
     }
@@ -207,7 +215,12 @@ struct PlaceSearchView: View {
                 LazyVStack(spacing: 0) {
                     ForEach(searchResults) { result in
                         Button {
-                            onSelect(result)
+                            isSearchFocused = false
+                            if isResultSelected(result) {
+                                onUnselect?(result)
+                            } else {
+                                onSelect(result)
+                            }
                         } label: {
                             HStack(spacing: 10) {
                                 if isResultSelected(result) {
@@ -235,8 +248,19 @@ struct PlaceSearchView: View {
                             }
                             .padding(.horizontal)
                             .padding(.vertical, 10)
+                            .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
                         Divider().padding(.leading)
+                    }
+
+                    if let loadMoreError {
+                        Text(loadMoreError)
+                            .font(.caption)
+                            .foregroundColor(.orange)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal)
+                            .padding(.top, 6)
                     }
 
                     if !searchResults.isEmpty {
@@ -280,6 +304,7 @@ struct PlaceSearchView: View {
                                 .foregroundColor(.blue)
                                 .padding(.vertical, 8)
                             }
+                            .buttonStyle(.plain)
                             .disabled(isLoadingMore)
                         }
                     }
@@ -294,23 +319,34 @@ struct PlaceSearchView: View {
     }
 
     private func performSearch() {
+        activeSearchTask?.cancel()
+        activeSearchTask = nil
+
         guard let provider = selectedProvider else { return }
         isSearching = true
+        isLoadingMore = false
         errorMessage = nil
+        loadMoreError = nil
         searchResults = []
 
         let query = searchQuery.isEmpty ? nil : searchQuery
         let limit = currentLimit
 
-        Task {
+        activeSearchTask = Task {
             do {
                 let results = try await PlaceSearchService.shared.search(near: coordinate, provider: provider, query: query, limit: limit)
+                guard !Task.isCancelled else { return }
                 await MainActor.run {
+                    guard selectedProvider == provider else { return }
                     searchResults = results
                     isSearching = false
                 }
+            } catch is CancellationError {
+                return
             } catch {
+                guard !Task.isCancelled else { return }
                 await MainActor.run {
+                    guard selectedProvider == provider else { return }
                     errorMessage = error.localizedDescription
                     isSearching = false
                 }
@@ -320,22 +356,31 @@ struct PlaceSearchView: View {
 
     private func loadMore() {
         guard let provider = selectedProvider, !isLoadingMore else { return }
-        let newLimit = min(currentLimit + 10, provider.maxResultsLimit)
+        let newLimit = min(currentLimit + SettingsManager.shared.placeSearchPageLimit, provider.maxResultsLimit)
         guard newLimit > currentLimit else { return }
 
+        activeSearchTask?.cancel()
         isLoadingMore = true
+        loadMoreError = nil
         let query = searchQuery.isEmpty ? nil : searchQuery
 
-        Task {
+        activeSearchTask = Task {
             do {
                 let results = try await PlaceSearchService.shared.search(near: coordinate, provider: provider, query: query, limit: newLimit)
+                guard !Task.isCancelled else { return }
                 await MainActor.run {
+                    guard selectedProvider == provider else { return }
                     currentLimit = newLimit
                     searchResults = results
                     isLoadingMore = false
                 }
+            } catch is CancellationError {
+                return
             } catch {
+                guard !Task.isCancelled else { return }
                 await MainActor.run {
+                    guard selectedProvider == provider else { return }
+                    loadMoreError = error.localizedDescription
                     isLoadingMore = false
                 }
             }

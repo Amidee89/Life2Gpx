@@ -17,6 +17,25 @@ struct MapView: View {
     @Binding var cameraPosition: MapCameraPosition 
     @Binding var selectedDate: Date
     var safeAreaTop: CGFloat
+    
+    @AppStorage("showCurrentPositionMode") private var showCurrentPositionModeString: String = SettingsManager.shared.showCurrentPositionMode.rawValue
+
+    @Environment(\.scenePhase) var scenePhase
+    @EnvironmentObject var locationManager: LocationManager
+    @State private var mapHeading: Double = 0.0
+    @State private var lastRawMapHeading: Double?
+
+    private var shouldShowPosition: Bool {
+        let showPositionMode = ShowCurrentPositionMode(rawValue: showCurrentPositionModeString) ?? .onlyToday
+        switch showPositionMode {
+        case .always:
+            return true
+        case .onlyToday:
+            return Calendar.autoupdatingCurrent.isDate(selectedDate, inSameDayAs: Date())
+        case .never:
+            return false
+        }
+    }
 
     private func isSelected(_ id: UUID) -> Bool {
         id == selectedTimelineObjectID || selectedGroupIDs.contains(id)
@@ -32,29 +51,23 @@ struct MapView: View {
 
     private func distanceToSegment(p: CLLocationCoordinate2D, a: CLLocationCoordinate2D, b: CLLocationCoordinate2D) -> Double {
         let latRad = (a.latitude + b.latitude) / 2.0 * .pi / 180.0
-        let cosLat = cos(latRad)
-        
-        let ax = a.longitude * cosLat
-        let ay = a.latitude
-        let bx = b.longitude * cosLat
-        let by = b.latitude
-        let px = p.longitude * cosLat
-        let py = p.latitude
-        
-        let dx = bx - ax
-        let dy = by - ay
-        
+        let cosLat = max(0.05, cos(latRad))
+
+        // Unwrap longitudes relative to `a` so segments crossing ±180° compute true shortest-arc distance.
+        let dx = MapGeometryUtils.shortestLongitudeDelta(from: a.longitude, to: b.longitude) * cosLat
+        let dy = b.latitude - a.latitude
+        let px = MapGeometryUtils.shortestLongitudeDelta(from: a.longitude, to: p.longitude) * cosLat
+        let py = p.latitude - a.latitude
+
         let segmentLengthSquared = dx * dx + dy * dy
-        if segmentLengthSquared == 0 {
+        if segmentLengthSquared <= 1e-12 {
             return p.distance(to: a)
         }
-        
-        let t = max(0, min(1, ((px - ax) * dx + (py - ay) * dy) / segmentLengthSquared))
-        
-        let closestX = ax + t * dx
-        let closestY = ay + t * dy
-        
-        let closestCoord = CLLocationCoordinate2D(latitude: closestY, longitude: closestX / (cosLat != 0 ? cosLat : 1.0))
+
+        let t = max(0, min(1, (px * dx + py * dy) / segmentLengthSquared))
+        let closestLat = a.latitude + t * dy
+        let closestLon = MapGeometryUtils.wrapLongitude(a.longitude + (t * dx) / cosLat)
+        let closestCoord = CLLocationCoordinate2D(latitude: closestLat, longitude: closestLon)
         return p.distance(to: closestCoord)
     }
 
@@ -100,11 +113,31 @@ struct MapView: View {
                         }
                     }
                 }
+                
+                if let extPrev = obj.extensionToPrevious, extPrev.count == 2 {
+                    let displayA = CoordinateConverter.forMapDisplay(extPrev[0])
+                    let displayB = CoordinateConverter.forMapDisplay(extPrev[1])
+                    let distance = distanceToSegment(p: tappedCoordinate, a: displayA, b: displayB)
+                    if distance < minDistance {
+                        minDistance = distance
+                        closestObject = obj
+                    }
+                }
+                
+                if let extNext = obj.extensionToNext, extNext.count == 2 {
+                    let displayA = CoordinateConverter.forMapDisplay(extNext[0])
+                    let displayB = CoordinateConverter.forMapDisplay(extNext[1])
+                    let distance = distanceToSegment(p: tappedCoordinate, a: displayA, b: displayB)
+                    if distance < minDistance {
+                        minDistance = distance
+                        closestObject = obj
+                    }
+                }
             }
         }
         
-        let p1 = CGPoint.zero
-        let p2 = CGPoint(x: 22, y: 0)
+        let p1 = screenPoint
+        let p2 = CGPoint(x: screenPoint.x + 22, y: screenPoint.y)
         let toleranceInMeters: Double
         if let c1 = proxy.convert(p1, from: .local),
            let c2 = proxy.convert(p2, from: .local) {
@@ -125,34 +158,111 @@ struct MapView: View {
         MapReader { mapProxy in
             Map(
                 position: $cameraPosition,
-                interactionModes: .all
+                interactionModes: [.pan, .zoom, .rotate]
             ) {
-                if calendar.isDate(selectedDate, inSameDayAs: Date())
+                if scenePhase == .active || scenePhase == .inactive {
+                    if shouldShowPosition,
+                   let location = locationManager.currentRawLocation?.coordinate
                 {
-                    UserAnnotation()
+                    Annotation(coordinate: CoordinateConverter.forMapDisplay(location)) {
+                        ZStack {
+                            Image(systemName: "location.north.fill")
+                                .resizable()
+                                .frame(width: 20, height: 20)
+                                .foregroundColor(.blue.opacity(0.8))
+                                .offset(y: -14)
+                                .rotationEffect(Angle(degrees: locationManager.heading - mapHeading))
+                                .animation(.linear, value: locationManager.heading)
+                                .animation(.linear, value: mapHeading)
+                            
+                            Circle()
+                                .fill(Color.white)
+                                .frame(width: 22, height: 22)
+                                .shadow(radius: 2)
+                            
+                            Circle()
+                                .fill(Color.blue)
+                                .frame(width: 16, height: 16)
+                        }
+                    } label: {
+                        EmptyView()
+                    }
+                    //trying to make sure it's not covering eventual current visit's label by putting it at a lower priority. 
+                    .mapOverlayLevel(level: .aboveRoads)
                 }
                 ForEach(timelineObjects.filter { $0.type == .track && !isSelected($0.id) }, id: \.id) { trackObject in
                     ForEach(trackObject.identifiableCoordinates, id: \.id) { identifiableCoordinates in
-                        MapPolyline(coordinates: CoordinateConverter.forMapDisplay(identifiableCoordinates.coordinates))
-                            .stroke(PreferencesManager.shared.color(for: trackObject.trackType),
-                                   style: StrokeStyle(lineWidth: 8, lineCap: .round, lineJoin: .miter, miterLimit: 1))
+                        let splitChunks = MapGeometryUtils.splitAntimeridianPolyline(
+                            CoordinateConverter.forMapDisplay(identifiableCoordinates.coordinates)
+                        )
+                        ForEach(Array(splitChunks.enumerated()), id: \.offset) { _, chunk in
+                            MapPolyline(coordinates: chunk)
+                                .stroke(PreferencesManager.shared.color(for: trackObject.trackType),
+                                       style: StrokeStyle(lineWidth: 8, lineCap: .round, lineJoin: .miter, miterLimit: 1))
+                        }
+                    }
+                    if let ext = trackObject.extensionToPrevious {
+                        let splitExt = MapGeometryUtils.splitAntimeridianPolyline(CoordinateConverter.forMapDisplay(ext))
+                        ForEach(Array(splitExt.enumerated()), id: \.offset) { _, chunk in
+                            MapPolyline(coordinates: chunk)
+                                .stroke(PreferencesManager.shared.color(for: trackObject.trackType).opacity(0.5),
+                                       style: StrokeStyle(lineWidth: 8, lineCap: .round, lineJoin: .miter, miterLimit: 1))
+                        }
+                    }
+                    if let ext = trackObject.extensionToNext {
+                        let splitExt = MapGeometryUtils.splitAntimeridianPolyline(CoordinateConverter.forMapDisplay(ext))
+                        ForEach(Array(splitExt.enumerated()), id: \.offset) { _, chunk in
+                            MapPolyline(coordinates: chunk)
+                                .stroke(PreferencesManager.shared.color(for: trackObject.trackType).opacity(0.5),
+                                       style: StrokeStyle(lineWidth: 8, lineCap: .round, lineJoin: .miter, miterLimit: 1))
+                        }
                     }
                 }
                 ForEach(timelineObjects.filter { $0.type == .track && isSelected($0.id) }, id: \.id) { selectedObject in
-                    let selectedIdentifiableCoordinates = selectedObject.identifiableCoordinates.map { coordinates in
-                        IdentifiableCoordinates(coordinates: CoordinateConverter.forMapDisplay(coordinates.coordinates))
+                    ForEach(selectedObject.identifiableCoordinates, id: \.id) { identifiableCoordinates in
+                        let splitChunks = MapGeometryUtils.splitAntimeridianPolyline(
+                            CoordinateConverter.forMapDisplay(identifiableCoordinates.coordinates)
+                        )
+                        ForEach(Array(splitChunks.enumerated()), id: \.offset) { _, displayCoords in
+                            MapPolyline(coordinates: displayCoords)
+                                .stroke(.white,
+                                        style: StrokeStyle(lineWidth: 11, lineCap: .round, lineJoin: .miter, miterLimit: 1))
+                            MapPolyline(coordinates: displayCoords)
+                                .stroke(.black,
+                                        style: StrokeStyle(lineWidth: 8, lineCap: .round, lineJoin: .miter, miterLimit: 1))
+                            MapPolyline(coordinates: displayCoords)
+                                .stroke(PreferencesManager.shared.color(for: selectedObject.trackType),
+                                       style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .miter, miterLimit: 1))
+                        }
                     }
-
-                    ForEach(selectedIdentifiableCoordinates, id: \.id) { identifiableCoordinates in
-                        MapPolyline(coordinates: identifiableCoordinates.coordinates)
-                            .stroke(.white,
-                                    style: StrokeStyle(lineWidth: 11, lineCap: .round, lineJoin: .miter, miterLimit: 1))
-                        MapPolyline(coordinates: identifiableCoordinates.coordinates)
-                            .stroke(.black,
-                                    style: StrokeStyle(lineWidth: 8, lineCap: .round, lineJoin: .miter, miterLimit: 1))
-                        MapPolyline(coordinates: identifiableCoordinates.coordinates)
-                            .stroke(PreferencesManager.shared.color(for: selectedObject.trackType),
-                                   style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .miter, miterLimit: 1))
+                    
+                    if let ext = selectedObject.extensionToPrevious {
+                        let splitExt = MapGeometryUtils.splitAntimeridianPolyline(CoordinateConverter.forMapDisplay(ext))
+                        ForEach(Array(splitExt.enumerated()), id: \.offset) { _, displayExt in
+                            MapPolyline(coordinates: displayExt)
+                                .stroke(.white.opacity(0.5),
+                                        style: StrokeStyle(lineWidth: 11, lineCap: .round, lineJoin: .miter, miterLimit: 1))
+                            MapPolyline(coordinates: displayExt)
+                                .stroke(.black.opacity(0.5),
+                                        style: StrokeStyle(lineWidth: 8, lineCap: .round, lineJoin: .miter, miterLimit: 1))
+                            MapPolyline(coordinates: displayExt)
+                                .stroke(PreferencesManager.shared.color(for: selectedObject.trackType).opacity(0.5),
+                                       style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .miter, miterLimit: 1))
+                        }
+                    }
+                    if let ext = selectedObject.extensionToNext {
+                        let splitExt = MapGeometryUtils.splitAntimeridianPolyline(CoordinateConverter.forMapDisplay(ext))
+                        ForEach(Array(splitExt.enumerated()), id: \.offset) { _, displayExt in
+                            MapPolyline(coordinates: displayExt)
+                                .stroke(.white.opacity(0.5),
+                                        style: StrokeStyle(lineWidth: 11, lineCap: .round, lineJoin: .miter, miterLimit: 1))
+                            MapPolyline(coordinates: displayExt)
+                                .stroke(.black.opacity(0.5),
+                                        style: StrokeStyle(lineWidth: 8, lineCap: .round, lineJoin: .miter, miterLimit: 1))
+                            MapPolyline(coordinates: displayExt)
+                                .stroke(PreferencesManager.shared.color(for: selectedObject.trackType).opacity(0.5),
+                                       style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .miter, miterLimit: 1))
+                        }
                     }
                 }
         
@@ -196,6 +306,24 @@ struct MapView: View {
 
                     }
                 }
+                }
+            }
+            .mapControls {
+                MapCompass()
+                MapScaleView()
+            }
+            .onMapCameraChange(frequency: .continuous) { context in
+                let rawHeading = context.camera.heading
+                if let lastRaw = lastRawMapHeading {
+                    var diff = rawHeading - lastRaw
+                    if diff > 180 { diff -= 360 }
+                    else if diff < -180 { diff += 360 }
+                    guard abs(diff) >= 0.5 else { return }
+                    mapHeading += diff
+                } else {
+                    mapHeading = rawHeading
+                }
+                lastRawMapHeading = rawHeading
             }
             .onTapGesture { screenPoint in
                 handleMapTap(at: screenPoint, proxy: mapProxy)
@@ -248,7 +376,7 @@ struct MapView: View {
 
         let snapshot = "\(reason). selectedDate=\(selectedDate), tracks=\(tracks.count), polylines=\(polylineCount), maxPolylinePoints=\(maxPolylinePoints), totalPolylinePoints=\(totalPolylinePoints), selectedTrackPoints=\(selectedTrackPoints), waypoints=\(waypointCount), selectedObject=\(selectedTimelineObjectID?.uuidString ?? "nil"), selectedGroups=\(selectedGroupIDs.count), \(ResourceDiagnostics.memorySnapshot()), network={\(NetworkDiagnostics.shared.snapshot())}"
         DiagnosticsStateStore.shared.update(section: "MapView", detail: snapshot)
-        FileManagerUtil.logData(
+        LogManager.shared.logData(
             context: "MapView",
             content: snapshot,
             verbosity: 5

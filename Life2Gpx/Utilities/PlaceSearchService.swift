@@ -2,6 +2,7 @@ import Foundation
 import SwiftUI
 import CoreLocation
 import MapKit
+import Contacts
 
 enum PlaceProvider: String, CaseIterable, Identifiable, Codable {
     case google
@@ -141,8 +142,19 @@ struct PlaceSearchResult: Identifiable {
     let latitude: Double
     let longitude: Double
     let provider: PlaceProvider
-    let foursquareCategoryId: String?
     let categoryIds: [String]
+
+    static let genericGoogleTypes: Set<String> = [
+        "point_of_interest", "establishment", "geocode", "political",
+        "premise", "subpremise", "route", "intersection", "street_address"
+    ]
+
+    var primaryCategoryId: String? {
+        if provider == .google {
+            return categoryIds.first(where: { !Self.genericGoogleTypes.contains($0) })
+        }
+        return categoryIds.first
+    }
 
     var coordinate: CLLocationCoordinate2D {
         CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
@@ -153,12 +165,16 @@ struct PlaceSearchResult: Identifiable {
     }
 }
 
+private enum Constants {
+    static let logTruncationMaxLength = 200
+}
+
 class PlaceSearchService {
     static let shared = PlaceSearchService()
     private init() {}
 
     private func log(_ provider: PlaceProvider, _ message: String, verbosity: Int) {
-        FileManagerUtil.logData(context: "PlaceSearch-\(provider.rawValue)", content: message, verbosity: verbosity)
+        LogManager.shared.logData(context: "PlaceSearch-\(provider.rawValue)", content: message, verbosity: verbosity)
     }
 
     private func formatCoordinate(_ coordinate: CLLocationCoordinate2D) -> String {
@@ -170,7 +186,7 @@ class PlaceSearchService {
         return "\"\(query)\""
     }
 
-    private func truncateForLog(_ value: String, maxLength: Int = 200) -> String {
+    private func truncateForLog(_ value: String, maxLength: Int = Constants.logTruncationMaxLength) -> String {
         guard value.count > maxLength else { return value }
         return String(value.prefix(maxLength)) + "..."
     }
@@ -238,6 +254,34 @@ class PlaceSearchService {
         return parts.joined(separator: ", ")
     }
 
+    private func redactedURLString(from components: URLComponents, secretQueryItemNames: Set<String>) -> String {
+        var copy = components
+        if let items = copy.queryItems {
+            copy.queryItems = items.map { item in
+                secretQueryItemNames.contains(item.name) ? URLQueryItem(name: item.name, value: "***") : item
+            }
+        }
+        return copy.url?.absoluteString ?? components.string ?? "<invalid URL>"
+    }
+
+    static func escapedOverpassRegex(_ raw: String) -> String {
+        // Escape Overpass QL string literal chars and POSIX ERE regex metacharacters.
+        var escaped = ""
+        escaped.reserveCapacity(raw.count * 2)
+        let regexMeta: Set<Character> = ["\\", ".", "^", "$", "*", "+", "?", "(", ")", "[", "]", "{", "}", "|", "\""]
+        for char in raw {
+            if char == "\n" || char == "\r" {
+                escaped.append(" ")
+            } else if regexMeta.contains(char) {
+                escaped.append("\\")
+                escaped.append(char)
+            } else {
+                escaped.append(char)
+            }
+        }
+        return escaped
+    }
+
     private func appleNoResultsMessage(query: String?, radiusMeters: Double) -> String {
         let radiusText = formatRadius(radiusMeters)
 
@@ -259,7 +303,8 @@ class PlaceSearchService {
             verbosity: 4
         )
 
-        let searchCoordinate = provider.usesGcj02ForPlaceSearch
+        let shouldConvertGcj02 = provider.usesGcj02ForPlaceSearch
+        let searchCoordinate = (shouldConvertGcj02 && CoordinateConverter.isInMainlandChina(lat: coordinate.latitude, lng: coordinate.longitude))
             ? CoordinateConverter.wgs84ToGcj02(coordinate)
             : coordinate
         if searchCoordinate.latitude != coordinate.latitude || searchCoordinate.longitude != coordinate.longitude {
@@ -301,18 +346,20 @@ class PlaceSearchService {
             throw error
         }
 
-        // GCJ-02 search results → WGS-84 for storage
-        if provider.usesGcj02ForPlaceSearch {
+        // GCJ-02 search results → WGS-84 for storage (only for points inside mainland China)
+        if shouldConvertGcj02 {
             let convertedResults = results.map { result in
-                let converted = CoordinateConverter.gcj02ToWgs84(result.coordinate)
+                let candidate = CoordinateConverter.gcj02ToWgs84(result.coordinate)
+                let finalCoord = CoordinateConverter.isInMainlandChina(lat: candidate.latitude, lng: candidate.longitude)
+                    ? candidate
+                    : result.coordinate
                 return PlaceSearchResult(
                     id: result.id,
                     name: result.name,
                     address: result.address,
-                    latitude: converted.latitude,
-                    longitude: converted.longitude,
+                    latitude: finalCoord.latitude,
+                    longitude: finalCoord.longitude,
                     provider: result.provider,
-                    foursquareCategoryId: result.foursquareCategoryId,
                     categoryIds: result.categoryIds
                 )
             }
@@ -345,15 +392,15 @@ class PlaceSearchService {
     }
 
     private func getApiKey(for provider: PlaceProvider) -> String? {
-        UserDefaults.standard.string(forKey: provider.settingsKey)
+        let key = SettingsManager.shared.apiKey(for: provider)
+        return key.isEmpty ? nil : key
     }
 
     static func configuredProviders() -> [PlaceProvider] {
         let order = SettingsManager.shared.placeProviderOrder
         return order.filter { provider in
             if !provider.requiresApiKey { return true }
-            guard let key = UserDefaults.standard.string(forKey: provider.settingsKey) else { return false }
-            return !key.isEmpty
+            return !SettingsManager.shared.apiKey(for: provider).isEmpty
         }
     }
 
@@ -363,7 +410,7 @@ class PlaceSearchService {
         var components = URLComponents(string: "https://maps.googleapis.com/maps/api/place/nearbysearch/json")!
         components.queryItems = [
             URLQueryItem(name: "location", value: "\(coordinate.latitude),\(coordinate.longitude)"),
-            URLQueryItem(name: "radius", value: query != nil ? "5000" : "200"),
+            URLQueryItem(name: "radius", value: query != nil ? "\(SettingsManager.shared.placeSearchKeywordRadius)" : "\(SettingsManager.shared.placeSearchDefaultRadius)"),
             URLQueryItem(name: "key", value: apiKey)
         ]
         if let query = query {
@@ -371,7 +418,7 @@ class PlaceSearchService {
         }
 
         let url = components.url!
-        log(.google, "Request URL: \(url.absoluteString.replacingOccurrences(of: apiKey, with: "***"))", verbosity: 4)
+        log(.google, "Request URL: \(redactedURLString(from: components, secretQueryItemNames: ["key"]))", verbosity: 4)
 
         let (data, response) = try await URLSession.shared.data(from: url)
         let httpResponse = response as? HTTPURLResponse
@@ -404,10 +451,14 @@ class PlaceSearchService {
 
             let vicinity = item["vicinity"] as? String
             let types = item["types"] as? [String] ?? []
+            let specificTypes = types.filter { !PlaceSearchResult.genericGoogleTypes.contains($0) }
+            let genericTypes = types.filter { PlaceSearchResult.genericGoogleTypes.contains($0) }
+            let orderedTypes = specificTypes + genericTypes
+
             return PlaceSearchResult(id: placeId, name: name, address: vicinity,
                                      latitude: lat, longitude: lng,
-                                     provider: .google, foursquareCategoryId: nil,
-                                     categoryIds: types)
+                                     provider: .google,
+                                     categoryIds: orderedTypes)
         }
     }
 
@@ -417,7 +468,7 @@ class PlaceSearchService {
         var components = URLComponents(string: "https://places-api.foursquare.com/places/search")!
         components.queryItems = [
             URLQueryItem(name: "ll", value: "\(coordinate.latitude),\(coordinate.longitude)"),
-            URLQueryItem(name: "radius", value: query != nil ? "5000" : "200"),
+            URLQueryItem(name: "radius", value: query != nil ? "\(SettingsManager.shared.placeSearchKeywordRadius)" : "\(SettingsManager.shared.placeSearchDefaultRadius)"),
             URLQueryItem(name: "limit", value: "\(limit)")
         ]
         if let query = query {
@@ -472,7 +523,7 @@ class PlaceSearchService {
 
             return PlaceSearchResult(id: fsqId, name: name, address: address,
                                      latitude: lat, longitude: lng,
-                                     provider: .foursquare, foursquareCategoryId: categoryId,
+                                     provider: .foursquare,
                                      categoryIds: allCategoryIds)
         }
     }
@@ -480,11 +531,13 @@ class PlaceSearchService {
     // MARK: - Yelp
 
     private func searchYelp(coordinate: CLLocationCoordinate2D, apiKey: String, query: String? = nil, limit: Int) async throws -> [PlaceSearchResult] {
+        let requestedRadius = query != nil ? SettingsManager.shared.placeSearchKeywordRadius : SettingsManager.shared.placeSearchDefaultRadius
+        let clampedRadius = min(max(requestedRadius, 1), 40000)
         var components = URLComponents(string: "https://api.yelp.com/v3/businesses/search")!
         components.queryItems = [
             URLQueryItem(name: "latitude", value: "\(coordinate.latitude)"),
             URLQueryItem(name: "longitude", value: "\(coordinate.longitude)"),
-            URLQueryItem(name: "radius", value: query != nil ? "5000" : "200"),
+            URLQueryItem(name: "radius", value: "\(clampedRadius)"),
             URLQueryItem(name: "limit", value: "\(limit)")
         ]
         if let query = query {
@@ -501,6 +554,10 @@ class PlaceSearchService {
         log(.yelp, "HTTP status: \(httpResponse?.statusCode ?? -1), body size: \(data.count) bytes", verbosity: 4)
 
         let json = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        if let errorDict = json?["error"] as? [String: Any] {
+            let desc = errorDict["description"] as? String ?? errorDict["code"] as? String ?? "unknown error"
+            throw PlaceSearchError.apiError("Yelp: \(desc)")
+        }
         guard let businesses = json?["businesses"] as? [[String: Any]] else {
             log(.yelp, "No 'businesses' array. Keys: \(json?.keys.joined(separator: ", ") ?? "nil")", verbosity: 2)
             return []
@@ -529,7 +586,7 @@ class PlaceSearchService {
 
             return PlaceSearchResult(id: yelpId, name: name, address: address,
                                      latitude: lat, longitude: lng,
-                                     provider: .yelp, foursquareCategoryId: nil,
+                                     provider: .yelp,
                                      categoryIds: categoryAliases)
         }
     }
@@ -558,7 +615,7 @@ class PlaceSearchService {
             ]
         }
 
-        log(.mapbox, "Request URL: \(components.url!.absoluteString.replacingOccurrences(of: apiKey, with: "***"))", verbosity: 4)
+        log(.mapbox, "Request URL: \(redactedURLString(from: components, secretQueryItemNames: ["access_token"]))", verbosity: 4)
 
         let (data, response) = try await URLSession.shared.data(from: components.url!)
         let httpResponse = response as? HTTPURLResponse
@@ -567,6 +624,9 @@ class PlaceSearchService {
         let json = try JSONSerialization.jsonObject(with: data) as? [String: Any]
         guard let features = json?["features"] as? [[String: Any]] else {
             log(.mapbox, "No 'features' array. Keys: \(json?.keys.joined(separator: ", ") ?? "nil")", verbosity: 2)
+            if let message = json?["message"] as? String {
+                throw PlaceSearchError.apiError("Mapbox: \(message)")
+            }
             return []
         }
         log(.mapbox, "Got \(features.count) results", verbosity: 4)
@@ -578,14 +638,14 @@ class PlaceSearchService {
 
             let geometry = item["geometry"] as? [String: Any]
             let coordinates = geometry?["coordinates"] as? [Double]
-            let lng = coordinates?.first ?? coordinate.longitude
-            let lat = coordinates?.last ?? coordinate.latitude
+            let lng = (coordinates?.count ?? 0) >= 2 ? coordinates![0] : coordinate.longitude
+            let lat = (coordinates?.count ?? 0) >= 2 ? coordinates![1] : coordinate.latitude
 
             let address = properties["full_address"] as? String ?? properties["address"] as? String
             let poiCategoryIds = properties["poi_category_ids"] as? [String] ?? []
             return PlaceSearchResult(id: mapboxId, name: name, address: address,
                                      latitude: lat, longitude: lng,
-                                     provider: .mapbox, foursquareCategoryId: nil,
+                                     provider: .mapbox,
                                      categoryIds: poiCategoryIds)
         }
     }
@@ -593,15 +653,24 @@ class PlaceSearchService {
     // MARK: - OpenStreetMap (Overpass API)
 
     private func searchOpenStreetMap(coordinate: CLLocationCoordinate2D, query searchQuery: String? = nil, limit: Int) async throws -> [PlaceSearchResult] {
-        let radius = searchQuery != nil ? 5000 : 200
-        let nameFilter = searchQuery.map { "\"name\"~\"\($0)\",i" } ?? "\"name\""
+        let radius = searchQuery != nil ? SettingsManager.shared.placeSearchKeywordRadius : SettingsManager.shared.placeSearchDefaultRadius
+        let nameFilter: String
+        if let searchQuery {
+            let escaped = Self.escapedOverpassRegex(searchQuery)
+            nameFilter = "~\"^(name|name:en|int_name|alt_name|official_name|brand)$\"~\"\(escaped)\",i"
+        } else {
+            nameFilter = "\"name\""
+        }
+        let categoryKeyPattern = "^(amenity|shop|tourism|leisure|office|craft|natural|historic|railway|aeroway|public_transport|sport)$"
+        // Fetch a slightly larger candidate pool so we can sort by proximity before applying `limit`.
+        let fetchCap = min(max(limit * 4, 60), 200)
         let query = """
         [out:json][timeout:10];
         (
-          node(around:\(radius),\(coordinate.latitude),\(coordinate.longitude))[~"^(amenity|shop|tourism|leisure|office|craft)$"~"."][\(nameFilter)];
-          way(around:\(radius),\(coordinate.latitude),\(coordinate.longitude))[~"^(amenity|shop|tourism|leisure|office|craft)$"~"."][\(nameFilter)];
+          node(around:\(radius),\(coordinate.latitude),\(coordinate.longitude))[~"\(categoryKeyPattern)"~"."][\(nameFilter)];
+          way(around:\(radius),\(coordinate.latitude),\(coordinate.longitude))[~"\(categoryKeyPattern)"~"."][\(nameFilter)];
         );
-        out center body \(limit);
+        out center body \(fetchCap);
         """
 
         var components = URLComponents(string: "https://overpass-api.de/api/interpreter")!
@@ -613,7 +682,13 @@ class PlaceSearchService {
 
         let (data, response) = try await URLSession.shared.data(from: components.url!)
         let httpResponse = response as? HTTPURLResponse
-        log(.openStreetMap, "HTTP status: \(httpResponse?.statusCode ?? -1), body size: \(data.count) bytes", verbosity: 4)
+        let statusCode = httpResponse?.statusCode ?? -1
+        log(.openStreetMap, "HTTP status: \(statusCode), body size: \(data.count) bytes", verbosity: 4)
+
+        guard (200...299).contains(statusCode) else {
+            let snippet = truncateForLog(String(data: data, encoding: .utf8) ?? "", maxLength: 140)
+            throw PlaceSearchError.apiError("OpenStreetMap: HTTP \(statusCode)\(snippet.isEmpty ? "" : " - \(snippet)")")
+        }
 
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let elements = json["elements"] as? [[String: Any]] else {
@@ -622,9 +697,9 @@ class PlaceSearchService {
         }
         log(.openStreetMap, "Got \(elements.count) results", verbosity: 4)
 
-        return elements.prefix(limit).compactMap { element -> PlaceSearchResult? in
+        let parsed = elements.compactMap { element -> PlaceSearchResult? in
             guard let tags = element["tags"] as? [String: String],
-                  let name = tags["name"] else { return nil }
+                  let name = tags["name"] ?? tags["name:en"] ?? tags["int_name"] ?? tags["brand"] else { return nil }
 
             let osmId = element["id"] as? Int ?? 0
             let osmType = element["type"] as? String ?? "node"
@@ -644,7 +719,7 @@ class PlaceSearchService {
                 .joined(separator: " ")
 
             var osmCategoryTags: [String] = []
-            let categoryKeys = ["amenity", "shop", "tourism", "leisure", "office", "craft"]
+            let categoryKeys = ["amenity", "shop", "tourism", "leisure", "office", "craft", "natural", "historic", "railway", "aeroway", "public_transport", "sport"]
             for key in categoryKeys {
                 if let value = tags[key] {
                     osmCategoryTags.append("\(key)=\(value)")
@@ -658,10 +733,15 @@ class PlaceSearchService {
                 latitude: lat,
                 longitude: lon,
                 provider: .openStreetMap,
-                foursquareCategoryId: nil,
                 categoryIds: osmCategoryTags
             )
         }
+
+        return Array(
+            parsed
+                .sorted { coordinate.distance(to: $0.coordinate) < coordinate.distance(to: $1.coordinate) }
+                .prefix(limit)
+        )
     }
 
     // MARK: - HERE Places
@@ -680,17 +760,16 @@ class PlaceSearchService {
             components.queryItems?.append(URLQueryItem(name: "q", value: query))
         }
 
-        log(.here, "Request URL: \(components.url!.absoluteString.replacingOccurrences(of: apiKey, with: "***"))", verbosity: 4)
+        log(.here, "Request URL: \(redactedURLString(from: components, secretQueryItemNames: ["apiKey"]))", verbosity: 4)
 
         let (data, response) = try await URLSession.shared.data(from: components.url!)
         let httpResponse = response as? HTTPURLResponse
         log(.here, "HTTP status: \(httpResponse?.statusCode ?? -1), body size: \(data.count) bytes", verbosity: 4)
 
-        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let items = json["items"] as? [[String: Any]] else {
+        let json = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        guard let items = json?["items"] as? [[String: Any]] else {
             log(.here, "No 'items' array in response", verbosity: 2)
-            if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let message = json["title"] as? String ?? json["error_description"] as? String {
+            if let message = json?["title"] as? String ?? json?["error_description"] as? String ?? json?["cause"] as? String {
                 throw PlaceSearchError.apiError("HERE: \(message)")
             }
             return []
@@ -722,7 +801,6 @@ class PlaceSearchService {
                 latitude: lat,
                 longitude: lng,
                 provider: .here,
-                foursquareCategoryId: nil,
                 categoryIds: hereCategoryIds
             )
         }
@@ -732,7 +810,7 @@ class PlaceSearchService {
 
     private func searchApple(coordinate: CLLocationCoordinate2D, query: String? = nil, limit: Int) async throws -> [PlaceSearchResult] {
         let requestKind = query == nil ? "nearbyPOI" : "naturalLanguage"
-        let requestRadiusMeters = query == nil ? 1_000.0 : 10_000.0
+        let requestRadiusMeters = query == nil ? Double(SettingsManager.shared.placeSearchDefaultRadius) : Double(SettingsManager.shared.placeSearchKeywordRadius)
         log(
             .apple,
             "Searching. kind=\(requestKind), center=\(formatCoordinate(coordinate)), query=\(formatQuery(query)), radius=\(Int(requestRadiusMeters))m, limit=\(limit)",
@@ -743,7 +821,8 @@ class PlaceSearchService {
         if let query = query {
             let request = MKLocalSearch.Request()
             request.naturalLanguageQuery = query
-            request.region = MKCoordinateRegion(center: coordinate, latitudinalMeters: 10000, longitudinalMeters: 10000)
+            let regionDiameter = max(requestRadiusMeters * 2.0, 500.0)
+            request.region = MKCoordinateRegion(center: coordinate, latitudinalMeters: regionDiameter, longitudinalMeters: regionDiameter)
             request.pointOfInterestFilter = .includingAll
             search = MKLocalSearch(request: request)
         } else {
@@ -798,7 +877,18 @@ class PlaceSearchService {
 
             var appleCategoryIds: [String] = []
             if let category = item.pointOfInterestCategory {
-                appleCategoryIds.append(category.rawValue)
+                let raw = category.rawValue
+                appleCategoryIds.append(raw)
+                var cleaned = raw
+                if cleaned.hasPrefix("MKPOICategory") {
+                    cleaned = String(cleaned.dropFirst("MKPOICategory".count))
+                }
+                if let firstChar = cleaned.first {
+                    let normalized = firstChar.lowercased() + cleaned.dropFirst()
+                    if normalized != raw && !appleCategoryIds.contains(normalized) {
+                        appleCategoryIds.append(normalized)
+                    }
+                }
             }
 
             log(
@@ -809,7 +899,7 @@ class PlaceSearchService {
 
             return PlaceSearchResult(id: identifier, name: name, address: address,
                                      latitude: lat, longitude: lng,
-                                     provider: .apple, foursquareCategoryId: nil,
+                                     provider: .apple,
                                      categoryIds: appleCategoryIds)
         }
     }
@@ -821,7 +911,7 @@ class PlaceSearchService {
         components.queryItems = [
             URLQueryItem(name: "key", value: apiKey),
             URLQueryItem(name: "location", value: "\(coordinate.longitude),\(coordinate.latitude)"),
-            URLQueryItem(name: "radius", value: query != nil ? "5000" : "200"),
+            URLQueryItem(name: "radius", value: query != nil ? "\(SettingsManager.shared.placeSearchKeywordRadius)" : "\(SettingsManager.shared.placeSearchDefaultRadius)"),
             URLQueryItem(name: "offset", value: "\(limit)"),
             URLQueryItem(name: "extensions", value: "all")
         ]
@@ -829,7 +919,7 @@ class PlaceSearchService {
             components.queryItems?.append(URLQueryItem(name: "keywords", value: query))
         }
 
-        log(.gaode, "Request URL: \(components.url!.absoluteString.replacingOccurrences(of: apiKey, with: "***"))", verbosity: 4)
+        log(.gaode, "Request URL: \(redactedURLString(from: components, secretQueryItemNames: ["key"]))", verbosity: 4)
 
         let (data, response) = try await URLSession.shared.data(from: components.url!)
         let httpResponse = response as? HTTPURLResponse
@@ -862,11 +952,16 @@ class PlaceSearchService {
                   let lng = Double(coords[0]),
                   let lat = Double(coords[1]) else { return nil }
 
-            let address = poi["address"] as? String
+            let rawAddress = poi["address"] as? String
+            let address = (rawAddress?.isEmpty == false) ? rawAddress : nil
 
             var gaodeCategoryIds: [String] = []
             if let typecode = poi["typecode"] as? String {
-                gaodeCategoryIds.append(typecode)
+                let splitCodes = typecode
+                    .components(separatedBy: CharacterSet(charactersIn: "|;,"))
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                gaodeCategoryIds.append(contentsOf: splitCodes)
             }
 
             return PlaceSearchResult(
@@ -876,7 +971,6 @@ class PlaceSearchService {
                 latitude: lat,
                 longitude: lng,
                 provider: .gaode,
-                foursquareCategoryId: nil,
                 categoryIds: gaodeCategoryIds
             )
         }
@@ -896,3 +990,102 @@ enum PlaceSearchError: LocalizedError {
         }
     }
 }
+
+enum AddressLookupService {
+    static func reverseGeocode(coordinate: CLLocationCoordinate2D) async -> String? {
+        guard CLLocationCoordinate2DIsValid(coordinate),
+              coordinate.latitude != 0 || coordinate.longitude != 0 else {
+            return nil
+        }
+        
+        let geocoder = CLGeocoder()
+        let location = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
+        
+        do {
+            let placemarks = try await geocoder.reverseGeocodeLocation(location)
+            guard let placemark = placemarks.first else { return nil }
+            
+            if let postalAddress = placemark.postalAddress {
+                let formatter = CNPostalAddressFormatter()
+                formatter.style = .mailingAddress
+                let formatted = formatter.string(from: postalAddress)
+                let singleLine = formatted
+                    .components(separatedBy: .newlines)
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                    .filter { !$0.isEmpty }
+                    .joined(separator: ", ")
+                if !singleLine.isEmpty {
+                    return singleLine
+                }
+            }
+            
+            var parts: [String] = []
+            if let subThoroughfare = placemark.subThoroughfare, let thoroughfare = placemark.thoroughfare {
+                parts.append("\(subThoroughfare) \(thoroughfare)")
+            } else if let thoroughfare = placemark.thoroughfare {
+                parts.append(thoroughfare)
+            }
+            
+            if let locality = placemark.locality {
+                parts.append(locality)
+            } else if let subLocality = placemark.subLocality {
+                parts.append(subLocality)
+            }
+            
+            if let adminArea = placemark.administrativeArea {
+                parts.append(adminArea)
+            }
+            if let postalCode = placemark.postalCode {
+                parts.append(postalCode)
+            }
+            if let country = placemark.country {
+                parts.append(country)
+            }
+            
+            return parts.isEmpty ? nil : parts.joined(separator: ", ")
+        } catch {
+            LogManager.shared.logData(context: "AddressLookupService", content: "Reverse geocoding failed for (\(coordinate.latitude), \(coordinate.longitude)): \(error.localizedDescription)", verbosity: 2)
+            return nil
+        }
+    }
+}
+
+extension String {
+    /// Matches a search query liberally across case, diacritics, and script transliteration
+    /// (so Roman/Latin input like "beijing" or "baotu" matches "北京南站" or "趵突泉").
+    func matchesLiberalSearch(_ query: String) -> Bool {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+
+        // Fast path: direct case- and diacritic-insensitive substring match.
+        if self.range(of: trimmed, options: [.caseInsensitive, .diacriticInsensitive]) != nil {
+            return true
+        }
+
+        // Transliterate both target and query to Latin without diacritics (Pinyin / Romaji / Cyrillic / Greek → ASCII-like).
+        let normalizedTarget = Self.latinFolded(self)
+        let normalizedQuery = Self.latinFolded(trimmed)
+        guard !normalizedQuery.isEmpty else { return false }
+
+        if normalizedTarget.contains(normalizedQuery) {
+            return true
+        }
+
+        // Also match with spaces/punctuation stripped so "beijing" matches "bei jing" and "baotuquan" matches "bao tu quan".
+        let compactTarget = Self.alphanumericCompact(normalizedTarget)
+        let compactQuery = Self.alphanumericCompact(normalizedQuery)
+        guard !compactQuery.isEmpty else { return false }
+        return compactTarget.contains(compactQuery)
+    }
+
+    private static func latinFolded(_ value: String) -> String {
+        let latin = value.applyingTransform(.toLatin, reverse: false) ?? value
+        let stripped = latin.applyingTransform(.stripDiacritics, reverse: false) ?? latin
+        return stripped.lowercased()
+    }
+
+    private static func alphanumericCompact(_ value: String) -> String {
+        String(value.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) })
+    }
+}
+

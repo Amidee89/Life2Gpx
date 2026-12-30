@@ -9,46 +9,102 @@ import SwiftUI
 
 struct ManagementView: View {
     @Environment(\.presentationMode) var presentationMode
+    var currentDate: Date = Date()
 
     var body: some View {
         NavigationView {
             List {
-                NavigationLink(destination: ManagePlacesView()) {
-                    Text("Manage places")
+                Section {
+                    NavigationLink(destination: SettingsView()) {
+                        Text("Settings")
+                    }
                 }
-                NavigationLink(destination: FindDuplicatesView()) {
-                    Text("Find duplicate places")
+                
+                Section(header: Text("Places")) {
+                    NavigationLink(destination: ManagePlacesView()) {
+                        Text("Manage places")
+                    }
+                    NavigationLink(destination: FindDuplicatesView()) {
+                        Text("Duplicates & overlaps")
+                    }
+                    NavigationLink(destination: APIKeysView()) {
+                        Text("Place data providers API keys")
+                    }
                 }
-                NavigationLink(destination: ImportPlacesView()) {
-                        Text("Import places")
+                
+                Section(header: Text("Customization")) {
+                    NavigationLink(destination: SettingsCategoryIconsView()) {
+                        Text("Category items")
+                    }
+                    NavigationLink(destination: SettingsTrackTypesView()) {
+                        Text("Track types")
+                    }
+                    NavigationLink(destination: SettingsActivityRulesView()) {
+                        Text("Track activity rules")
+                    }
+                    NavigationLink(destination: SettingsGPXFilesView()) {
+                        Text("GPX Files")
+                    }
                 }
-                .overlay(alignment: .trailing) {
-                    
+                
+                Section(header: Text("Data management")) {
+                    NavigationLink(destination: BackupBrowserView(initialDate: currentDate)) {
+                        Text("Backup browser")
+                    }
+                    NavigationLink(destination: DataCleanupView()) {
+                        Text("Data cleanup")
+                    }
+                    NavigationLink(destination: ImportSubmenuView()) {
+                        Text("Import data")
+                    }
                 }
-                NavigationLink(destination: APIKeysView()) {
-                    Text("API Keys")
-                }
-                NavigationLink(destination: CategoryIconsView()) {
-                    Text("Category Icons")
-                }
-                NavigationLink(destination: TrackTypesSettingsView()) {
-                    Text("Track Types")
-                }
-                Text("Edit activity rules")
-                Text("GPX Tidy up")
-                NavigationLink(destination: FileManagementView()) {
-                    Text("File management")
-                }
-                NavigationLink(destination: SettingsView()) {
-                    Text("Settings")
-                }
-                Text("Data import instructions")
             }
             .navigationTitle("Options")
             .navigationBarItems(trailing: Button("Done") {
                 presentationMode.wrappedValue.dismiss()
             })
         }
+    }
+}
+
+struct ImportSubmenuView: View {
+    var body: some View {
+        List {
+            Section {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Data import instructions")
+                        .font(.headline)
+                    Text("To start importing places, place Life2Gpx places.json files in the Import folder or the Place folder of an Arc backup in Import/Arc.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text("To import an Arc Backup (Places and Timeline), place your Arc Backups folder in Import/Arc or choose it directly from Files inside Import Arc Backups.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text("To import GPX files, place them in the app's main folder. The GPX import will sort them into year folders.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text("To restore app settings, track types, activity rules, or category icons, choose a previously saved Life2Gpx settings JSON file in Import settings.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            
+            Section {
+                NavigationLink(destination: ImportPlacesView()) {
+                    Text("Import places")
+                }
+                NavigationLink(destination: FileManagementView()) {
+                    Text("Import GPX")
+                }
+                NavigationLink(destination: ImportArcBackupView()) {
+                    Text("Import Arc Backups")
+                }
+                NavigationLink(destination: ImportSettingsView()) {
+                    Text("Import settings")
+                }
+            }
+        }
+        .navigationTitle("Import data")
     }
 }
 
@@ -80,6 +136,9 @@ struct FileManagementView: View {
                             parts.append("\(result.failed) file\(result.failed == 1 ? "" : "s") failed.")
                         }
                         organizeResultMessage = parts.joined(separator: " ")
+                    }
+                    if result.moved > 0 {
+                        NotificationCenter.default.post(name: .gpxDataDidChange, object: nil)
                     }
                     showOrganizeResult = true
                 }) {
@@ -214,138 +273,4 @@ struct APIKeysView: View {
 
 #Preview {
     ManagementView()
-}
-import SwiftUI
-import SymbolPicker
-
-struct TrackTypesSettingsView: View {
-    @ObservedObject var preferencesManager = PreferencesManager.shared
-    @State private var showingAddType = false
-    @State private var newTypeId = ""
-    @State private var newTypeName = ""
-    @State private var newTypeColor = Color.blue
-    @State private var newTypeIcon = "figure.walk"
-    
-    var body: some View {
-        List {
-            Section(header: Text("Track Types")) {
-                ForEach($preferencesManager.trackTypes) { $trackType in
-                    NavigationLink(destination: EditTrackTypeView(trackType: $trackType)) {
-                        HStack {
-                            PlaceIconView(icon: trackType.icon, fallbackColor: trackType.color)
-                                .frame(width: 30)
-                            Text(trackType.name)
-                            Spacer()
-                            if trackType.isDefault {
-                                Text("Default")
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                            }
-                        }
-                    }
-                }
-                .onDelete(perform: deleteTrackType)
-            }
-        }
-        .navigationTitle("Track Types")
-        .toolbar {
-            ToolbarItem(placement: .navigationBarTrailing) {
-                Button(action: { showingAddType = true }) {
-                    Image(systemName: "plus")
-                }
-            }
-        }
-        .sheet(isPresented: $showingAddType) {
-            NavigationView {
-                Form {
-                    Section("New Track Type") {
-                        TextField("ID (e.g. custom_walk)", text: $newTypeId)
-                            .autocapitalization(.none)
-                        TextField("Name", text: $newTypeName)
-                        ColorPicker("Color", selection: $newTypeColor)
-                        HStack {
-                            Text("Icon")
-                            Spacer()
-                            PlaceIconView(icon: newTypeIcon, fallbackColor: newTypeColor)
-                            NavigationLink("Change") {
-                                IconPickerView(selectedIcon: $newTypeIcon)
-                            }
-                        }
-                    }
-                }
-                .navigationTitle("Add Track Type")
-                .navigationBarItems(
-                    leading: Button("Cancel") { showingAddType = false },
-                    trailing: Button("Save") {
-                        let newType = TrackType(
-                            id: newTypeId.isEmpty ? UUID().uuidString : newTypeId,
-                            name: newTypeName.isEmpty ? "New Type" : newTypeName,
-                            colorHex: newTypeColor.toHex() ?? "#000000",
-                            icon: newTypeIcon.isEmpty ? "questionmark" : newTypeIcon,
-                            isDefault: false
-                        )
-                        preferencesManager.trackTypes.append(newType)
-                        showingAddType = false
-                        
-                        // Reset fields
-                        newTypeId = ""
-                        newTypeName = ""
-                        newTypeColor = .blue
-                        newTypeIcon = "figure.walk"
-                    }
-                    .disabled(newTypeName.isEmpty)
-                )
-            }
-        }
-    }
-    
-    private func deleteTrackType(at offsets: IndexSet) {
-        // Prevent deleting default types
-        let itemsToDelete = offsets.map { preferencesManager.trackTypes[$0] }
-        if itemsToDelete.contains(where: { $0.isDefault }) {
-            // Optional: show an alert here
-            return
-        }
-        preferencesManager.trackTypes.remove(atOffsets: offsets)
-    }
-}
-
-struct EditTrackTypeView: View {
-    @Binding var trackType: TrackType
-    @State private var color: Color
-    
-    init(trackType: Binding<TrackType>) {
-        self._trackType = trackType
-        self._color = State(initialValue: trackType.wrappedValue.color)
-    }
-    
-    var body: some View {
-        Form {
-            Section("Edit Track Type") {
-                TextField("Name", text: $trackType.name)
-                ColorPicker("Color", selection: $color)
-                    .onChange(of: color) { _, newColor in
-                        if let hex = newColor.toHex() {
-                            trackType.colorHex = hex
-                        }
-                    }
-                HStack {
-                    Text("Icon")
-                    Spacer()
-                    PlaceIconView(icon: trackType.icon, fallbackColor: color)
-                    NavigationLink("Change") {
-                        IconPickerView(selectedIcon: $trackType.icon)
-                    }
-                }
-            }
-            if trackType.isDefault {
-                Section {
-                    Text("This is a default track type. You can edit its appearance, but you cannot delete it or change its ID.")
-                        .font(.footnote)
-                        .foregroundColor(.secondary)
-                }
-            }
-        }
-        .navigationTitle(trackType.name)
-    }
 }

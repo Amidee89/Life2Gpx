@@ -13,21 +13,21 @@ struct RangeSlider: View {
             // Avoid division by zero if bounds are identical
             let safeTotalTime = totalTime > 0 ? totalTime : 1.0
             
-            // X positions
-            let startFraction = CGFloat(range.lowerBound.timeIntervalSince(bounds.lowerBound) / safeTotalTime)
-            let endFraction = CGFloat(range.upperBound.timeIntervalSince(bounds.lowerBound) / safeTotalTime)
+            let safeWidth = max(width, 1)
+            let startFraction = min(max(0, CGFloat(range.lowerBound.timeIntervalSince(bounds.lowerBound) / safeTotalTime)), 1)
+            let endFraction = min(max(0, CGFloat(range.upperBound.timeIntervalSince(bounds.lowerBound) / safeTotalTime)), 1)
             
-            let startX = startFraction * width
-            let endX = endFraction * width
+            let startX = startFraction * safeWidth
+            let endX = endFraction * safeWidth
             let midY = geometry.size.height / 2.0
             
             ZStack(alignment: .topLeading) {
                 // Background track
                 Rectangle()
                     .fill(Color.gray.opacity(0.3))
-                    .frame(width: width, height: 6)
+                    .frame(width: safeWidth, height: 6)
                     .cornerRadius(3)
-                    .position(x: width / 2.0, y: midY)
+                    .position(x: safeWidth / 2.0, y: midY)
                 
                 // Active track
                 Rectangle()
@@ -45,6 +45,7 @@ struct RangeSlider: View {
                     .gesture(
                         DragGesture(minimumDistance: 0, coordinateSpace: .named("SliderSpace"))
                             .onChanged { value in
+                                guard width > 0 else { return }
                                 let newFraction = min(max(0, value.location.x / width), 1)
                                 let newTime = bounds.lowerBound.addingTimeInterval(safeTotalTime * Double(newFraction))
                                 if newTime < range.upperBound {
@@ -64,6 +65,7 @@ struct RangeSlider: View {
                     .gesture(
                         DragGesture(minimumDistance: 0, coordinateSpace: .named("SliderSpace"))
                             .onChanged { value in
+                                guard width > 0 else { return }
                                 let newFraction = min(max(0, value.location.x / width), 1)
                                 let newTime = bounds.lowerBound.addingTimeInterval(safeTotalTime * Double(newFraction))
                                 if newTime > range.lowerBound {
@@ -80,10 +82,15 @@ struct RangeSlider: View {
     }
 }
 
+private struct IndexedResourceEvent: Identifiable {
+    let id = UUID()
+    let event: ResourceEvent
+}
+
 struct ResourceUsageView: View {
     @State private var availableFiles: [URL] = []
     @State private var selectedFileURL: URL?
-    @State private var events: [ResourceEvent] = []
+    @State private var events: [IndexedResourceEvent] = []
     @State private var isLoading: Bool = false
     
     @State private var availableContexts: [String] = []
@@ -100,7 +107,8 @@ struct ResourceUsageView: View {
     
     init(previewEvents: [ResourceEvent]? = nil) {
         if let previewEvents = previewEvents {
-            self._events = State(initialValue: previewEvents)
+            let sorted = previewEvents.sorted { $0.timestamp < $1.timestamp }
+            self._events = State(initialValue: sorted.map { IndexedResourceEvent(event: $0) })
             self._availableFiles = State(initialValue: [URL(fileURLWithPath: "/preview.jsonl")])
             self._selectedFileURL = State(initialValue: URL(fileURLWithPath: "/preview.jsonl"))
             
@@ -114,7 +122,7 @@ struct ResourceUsageView: View {
     }
     
     private var fullDayDomain: ClosedRange<Date>? {
-        guard let first = events.first?.timestamp, let last = events.last?.timestamp, first < last else {
+        guard let first = events.first?.event.timestamp, let last = events.last?.event.timestamp, first < last else {
             return nil
         }
         return first...last
@@ -124,12 +132,18 @@ struct ResourceUsageView: View {
         if let range = selectedStatsRange {
             return range
         }
-        return fullDayDomain
+        if let full = fullDayDomain {
+            return full
+        }
+        if let single = events.first?.event.timestamp {
+            return single.addingTimeInterval(-30)...single.addingTimeInterval(30)
+        }
+        return nil
     }
     
-    private var chartEvents: [ResourceEvent] {
+    private var chartEvents: [IndexedResourceEvent] {
         if let range = selectedStatsRange {
-            return events.filter { range.contains($0.timestamp) }
+            return events.filter { range.contains($0.event.timestamp) }
         }
         return events
     }
@@ -139,9 +153,10 @@ struct ResourceUsageView: View {
         
         let filteredEvents = chartEvents
         
-        for event in filteredEvents {
-            let time = event.executionTimeSeconds ?? 0
-            let cpuUsage = event.cpuUsagePercentage ?? 0
+        for item in filteredEvents {
+            let event = item.event
+            let time = max(0, event.executionTimeSeconds ?? 0)
+            let cpuUsage = max(0, event.cpuUsagePercentage ?? 0)
             
             // cpuUsage is out of 100%. CPU Time is seconds spent at 100% equivalent.
             let cpuTime = time * (cpuUsage / 100.0)
@@ -175,8 +190,15 @@ struct ResourceUsageView: View {
                 .pickerStyle(.menu)
                 .padding()
                 .onChange(of: selectedFileURL) { _, newURL in
+                    selectedStatsRange = nil
+                    selectedTimeMemory = nil
+                    selectedTimeExecution = nil
+                    selectedTimeThermal = nil
+                    selectedTimeCPU = nil
                     if let url = newURL {
                         loadEvents(from: url)
+                    } else {
+                        events = []
                     }
                 }
                 
@@ -268,7 +290,8 @@ struct ResourceUsageView: View {
                                     .padding(.horizontal)
                                 
                                 Chart {
-                                    ForEach(chartEvents, id: \.timestamp) { event in
+                                    ForEach(chartEvents) { item in
+                                        let event = item.event
                                         LineMark(
                                             x: .value("Time", event.timestamp),
                                             y: .value("Memory", event.memoryResidentMB)
@@ -311,17 +334,19 @@ struct ResourceUsageView: View {
                             }
                             
                             // CPU CHART
-                            if events.contains(where: { $0.cpuUsagePercentage != nil }) {
+                            if events.contains(where: { ($0.event.cpuUsagePercentage ?? -1) >= 0 }) {
                                 VStack(alignment: .leading) {
                                     Text("CPU Usage (%)")
                                         .font(.headline)
                                         .padding(.horizontal)
                                     
                                     Chart {
-                                        ForEach(chartEvents.filter { $0.cpuUsagePercentage != nil }, id: \.timestamp) { event in
+                                        ForEach(chartEvents.filter { ($0.event.cpuUsagePercentage ?? -1) >= 0 }) { item in
+                                            let event = item.event
+                                            let cpu = max(0, event.cpuUsagePercentage ?? 0)
                                             LineMark(
                                                 x: .value("Time", event.timestamp),
-                                                y: .value("CPU", event.cpuUsagePercentage!)
+                                                y: .value("CPU", cpu)
                                             )
                                             .foregroundStyle(.pink)
                                             
@@ -329,7 +354,7 @@ struct ResourceUsageView: View {
                                                 RuleMark(x: .value("Time", selected))
                                                     .foregroundStyle(Color.gray.opacity(0.3))
                                                     .annotation(position: .top) {
-                                                        Text("\(String(format: "%.1f", event.cpuUsagePercentage!))%")
+                                                        Text("\(String(format: "%.1f", cpu))%")
                                                             .font(.caption).bold()
                                                             .padding(4)
                                                             .background(Color(.systemBackground).opacity(0.8))
@@ -373,8 +398,9 @@ struct ResourceUsageView: View {
                                     .padding(.bottom, 8)
                                     
                                     Chart {
-                                        let filteredEvents = chartEvents.filter { $0.executionTimeSeconds != nil && enabledContexts.contains($0.context) }
-                                        ForEach(filteredEvents, id: \.timestamp) { event in
+                                        let filteredEvents = chartEvents.filter { $0.event.executionTimeSeconds != nil && enabledContexts.contains($0.event.context) }
+                                        ForEach(filteredEvents) { item in
+                                            let event = item.event
                                             LineMark(
                                                 x: .value("Time", event.timestamp),
                                                 y: .value("Execution Time", event.executionTimeSeconds!),
@@ -427,7 +453,8 @@ struct ResourceUsageView: View {
                                     .padding(.horizontal)
                                 
                                 Chart {
-                                    ForEach(chartEvents, id: \.timestamp) { event in
+                                    ForEach(chartEvents) { item in
+                                        let event = item.event
                                         LineMark(
                                             x: .value("Time", event.timestamp),
                                             y: .value("Thermal", thermalStateValue(event.thermalState))
@@ -497,9 +524,10 @@ struct ResourceUsageView: View {
         let jsonlFiles = contents.filter { $0.pathExtension == "jsonl" }
         availableFiles = jsonlFiles.sorted { $0.lastPathComponent > $1.lastPathComponent }
         
-        if let first = availableFiles.first {
-            selectedFileURL = first
-            loadEvents(from: first)
+        if selectedFileURL == nil || !availableFiles.contains(selectedFileURL!) {
+            selectedFileURL = availableFiles.first
+        } else if let current = selectedFileURL {
+            loadEvents(from: current)
         }
     }
     
@@ -522,13 +550,16 @@ struct ResourceUsageView: View {
                 }
             }
             
+            let indexed = loadedEvents
+                .sorted { $0.timestamp < $1.timestamp }
+                .map { IndexedResourceEvent(event: $0) }
+            let contexts = Set(indexed.compactMap { $0.event.executionTimeSeconds != nil ? $0.event.context : nil })
+
             DispatchQueue.main.async {
-                self.events = loadedEvents.sorted { $0.timestamp < $1.timestamp }
-                
-                let contexts = Set(self.events.compactMap { $0.executionTimeSeconds != nil ? $0.context : nil })
+                guard self.selectedFileURL == url else { return }
+                self.events = indexed
                 self.availableContexts = Array(contexts).sorted()
                 self.enabledContexts = contexts
-                
                 self.isLoading = false
             }
         }

@@ -1,7 +1,7 @@
 import SwiftUI
 import SymbolPicker
 
-struct CategoryIconsView: View {
+struct SettingsCategoryIconsView: View {
     @ObservedObject private var mapper = CategorySymbolMapper.shared
     @State private var editingMapping: CategoryMapping?
     @State private var showingResetConfirmation = false
@@ -101,6 +101,7 @@ struct EditCategoryIconSheet: View {
     @State private var sfSymbol: String
     @State private var emoji: String
     @State private var activeTab: IconTab = .symbols
+    @State private var showingSymbolPicker = false
 
     enum IconTab {
         case symbols, emoji
@@ -128,10 +129,27 @@ struct EditCategoryIconSheet: View {
 
                 switch activeTab {
                 case .symbols:
-                    SymbolPicker(symbol: $sfSymbol)
+                    VStack(spacing: 16) {
+                        Button(action: { showingSymbolPicker = true }) {
+                            Label("Choose SF Symbol", systemImage: "magnifyingglass")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .padding(.horizontal)
+                        .padding(.top, 20)
+
+                        Text("Current symbol: \(sfSymbol)")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+
+                        Spacer()
+                    }
                 case .emoji:
                     emojiInput
                 }
+            }
+            .sheet(isPresented: $showingSymbolPicker) {
+                SymbolPicker(symbol: $sfSymbol)
             }
             .navigationTitle(mapping.label)
             .navigationBarTitleDisplayMode(.inline)
@@ -195,8 +213,11 @@ struct EditCategoryIconSheet: View {
                     .multilineTextAlignment(.center)
                     .onChange(of: emoji) { _, newValue in
                         let filtered = newValue.filter { $0.isEmoji }
-                        if let first = filtered.first {
-                            emoji = String(first)
+                        if let last = filtered.last {
+                            let chosen = String(last)
+                            if emoji != chosen {
+                                emoji = chosen
+                            }
                         } else if !newValue.isEmpty {
                             emoji = ""
                         }
@@ -218,6 +239,6 @@ struct EditCategoryIconSheet: View {
 
 #Preview {
     NavigationView {
-        CategoryIconsView()
+        SettingsCategoryIconsView()
     }
 }

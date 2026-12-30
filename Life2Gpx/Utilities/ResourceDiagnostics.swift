@@ -6,6 +6,17 @@ import Network
 let diagnosticsLog = OSLog(subsystem: "com.life2gpx.diagnostics", category: "performance")
 let diagnosticsSignposter = OSSignposter(logHandle: diagnosticsLog)
 
+private enum Constants {
+    static let maxDiagnosticEvents = 180
+    static let logTailMaxBytes: UInt64 = 750_000
+    static let recentLogsLimit = 4
+    
+    static let memoryWatchdogSampleInterval: TimeInterval = 10
+    static let memoryWatchdogTrendWindow = 5
+    static let memoryWatchdogWarningThresholdMB: Double = 100
+    static let memoryWatchdogCriticalThresholdMB: Double = 50
+}
+
 enum ResourceDiagnostics {
 
     static func residentMB() -> Double {
@@ -35,23 +46,10 @@ enum ResourceDiagnostics {
     }
 
     static func cpuUsagePercentage() -> Double {
-        var kernReturn: kern_return_t
-        var taskInfoCount: mach_msg_type_number_t
-
-        var taskInfo = task_basic_info()
-        taskInfoCount = mach_msg_type_number_t(MemoryLayout<task_basic_info>.size / MemoryLayout<integer_t>.size)
-
-        let taskInfoResult = withUnsafeMutablePointer(to: &taskInfo) {
-            $0.withMemoryRebound(to: integer_t.self, capacity: Int(taskInfoCount)) {
-                task_info(mach_task_self_, task_flavor_t(TASK_BASIC_INFO), $0, &taskInfoCount)
-            }
-        }
-        guard taskInfoResult == KERN_SUCCESS else { return -1 }
-
         var threadList: thread_act_array_t?
         var threadCount: mach_msg_type_number_t = 0
 
-        kernReturn = task_threads(mach_task_self_, &threadList, &threadCount)
+        let kernReturn = task_threads(mach_task_self_, &threadList, &threadCount)
         guard kernReturn == KERN_SUCCESS, let threads = threadList else { return -1 }
 
         var totalUsageOfCPU: Double = 0.0
@@ -72,6 +70,8 @@ enum ResourceDiagnostics {
                     totalUsageOfCPU += (Double(threadInfo.cpu_usage) / Double(TH_USAGE_SCALE)) * 100.0
                 }
             }
+
+            mach_port_deallocate(mach_task_self_, threads[i])
         }
 
         vm_deallocate(mach_task_self_, vm_address_t(bitPattern: threads), vm_size_t(Int(threadCount) * MemoryLayout<thread_t>.stride))
@@ -84,7 +84,7 @@ enum ResourceDiagnostics {
             section: "Memory",
             detail: "\(context): \(detail) \(memorySnapshot())"
         )
-        FileManagerUtil.logData(
+        LogManager.shared.logData(
             context: context,
             content: "\(detail) \(memorySnapshot())",
             verbosity: verbosity
@@ -115,7 +115,7 @@ enum ResourceDiagnostics {
             section: "Runtime",
             detail: "\(context): \(detail) \(runtimeSnapshot())"
         )
-        FileManagerUtil.logData(
+        LogManager.shared.logData(
             context: context,
             content: "\(detail) \(runtimeSnapshot())",
             verbosity: verbosity
@@ -157,7 +157,7 @@ final class DiagnosticsStateStore {
     private let lock = NSLock()
     private var sections: [String: String] = [:]
     private var events: [String] = []
-    private let maxEvents = 180
+    private let maxEvents = Constants.maxDiagnosticEvents
     private let timestampFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
@@ -208,8 +208,34 @@ final class DiagnosticsStateStore {
 }
 
 enum ResourceLogDumpBuilder {
-    static func writeReport(trigger: String = "manual settings button") throws -> URL {
-        FileManagerUtil.logData(
+    struct DeviceSnapshot: Sendable {
+        let model: String
+        let systemName: String
+        let systemVersion: String
+        let screenWidth: Int
+        let screenHeight: Int
+        let screenScale: CGFloat
+
+        @MainActor
+        static func captureOnMainActor() -> DeviceSnapshot {
+            let device = UIDevice.current
+            let screen = UIScreen.main
+            return DeviceSnapshot(
+                model: device.model,
+                systemName: device.systemName,
+                systemVersion: device.systemVersion,
+                screenWidth: Int(screen.bounds.width),
+                screenHeight: Int(screen.bounds.height),
+                screenScale: screen.scale
+            )
+        }
+    }
+
+    static func writeReport(
+        trigger: String = "manual settings button",
+        deviceSnapshot: DeviceSnapshot? = nil
+    ) throws -> URL {
+        LogManager.shared.logData(
             context: "Diagnostics",
             content: "Resource log report requested. trigger=\(trigger)",
             verbosity: 1
@@ -220,11 +246,12 @@ enum ResourceLogDumpBuilder {
         try FileManager.default.createDirectory(at: reportsDirectory, withIntermediateDirectories: true)
 
         let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
         let reportURL = reportsDirectory.appendingPathComponent("Life2Gpx-resource-dump-\(formatter.string(from: Date())).txt")
-        try buildReport(trigger: trigger).write(to: reportURL, atomically: true, encoding: .utf8)
+        try buildReport(trigger: trigger, deviceSnapshot: deviceSnapshot).write(to: reportURL, atomically: true, encoding: .utf8)
 
-        FileManagerUtil.logData(
+        LogManager.shared.logData(
             context: "Diagnostics",
             content: "Resource log report written to \(reportURL.path)",
             verbosity: 1
@@ -232,12 +259,10 @@ enum ResourceLogDumpBuilder {
         return reportURL
     }
 
-    private static func buildReport(trigger: String) -> String {
+    private static func buildReport(trigger: String, deviceSnapshot: DeviceSnapshot?) -> String {
         var lines: [String] = []
         let bundle = Bundle.main
-        let device = UIDevice.current
         let processInfo = ProcessInfo.processInfo
-        let screen = UIScreen.main
 
         lines.append("Life2Gpx Resource Log Report")
         lines.append("Generated: \(Date())")
@@ -252,11 +277,18 @@ enum ResourceLogDumpBuilder {
         lines.append("")
 
         lines.append("Device")
-        lines.append("model=\(device.model) system=\(device.systemName) \(device.systemVersion)")
-        lines.append("physicalMemoryMB=\(processInfo.physicalMemory / 1_048_576)")
-        lines.append("processorCount=\(processInfo.processorCount) activeProcessorCount=\(processInfo.activeProcessorCount)")
-        lines.append("lowPowerMode=\(processInfo.isLowPowerModeEnabled) thermal=\(thermalStateDescription(processInfo.thermalState))")
-        lines.append("screenBounds=\(Int(screen.bounds.width))x\(Int(screen.bounds.height)) scale=\(screen.scale)")
+        if let deviceSnapshot {
+            lines.append("model=\(deviceSnapshot.model) system=\(deviceSnapshot.systemName) \(deviceSnapshot.systemVersion)")
+            lines.append("physicalMemoryMB=\(processInfo.physicalMemory / 1_048_576)")
+            lines.append("processorCount=\(processInfo.processorCount) activeProcessorCount=\(processInfo.activeProcessorCount)")
+            lines.append("lowPowerMode=\(processInfo.isLowPowerModeEnabled) thermal=\(thermalStateDescription(processInfo.thermalState))")
+            lines.append("screenBounds=\(deviceSnapshot.screenWidth)x\(deviceSnapshot.screenHeight) scale=\(deviceSnapshot.screenScale)")
+        } else {
+            lines.append("osVersion=\(processInfo.operatingSystemVersionString)")
+            lines.append("physicalMemoryMB=\(processInfo.physicalMemory / 1_048_576)")
+            lines.append("processorCount=\(processInfo.processorCount) activeProcessorCount=\(processInfo.activeProcessorCount)")
+            lines.append("lowPowerMode=\(processInfo.isLowPowerModeEnabled) thermal=\(thermalStateDescription(processInfo.thermalState))")
+        }
         lines.append("")
 
         lines.append("Runtime")
@@ -305,7 +337,7 @@ enum ResourceLogDumpBuilder {
         return lines.joined(separator: "\n")
     }
 
-    private static func recentLogURLs(limit: Int = 4) -> [URL] {
+    private static func recentLogURLs(limit: Int = Constants.recentLogsLimit) -> [URL] {
         let documentsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let logsDirectory = documentsURL.appendingPathComponent("Logs/App")
         guard let contents = try? FileManager.default.contentsOfDirectory(
@@ -325,7 +357,7 @@ enum ResourceLogDumpBuilder {
             .map { $0 }
     }
 
-    private static func recentResourceURLs(limit: Int = 4) -> [URL] {
+    private static func recentResourceURLs(limit: Int = Constants.recentLogsLimit) -> [URL] {
         let documentsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let resourcesDirectory = documentsURL.appendingPathComponent("Logs/Resources")
         guard let contents = try? FileManager.default.contentsOfDirectory(
@@ -352,20 +384,31 @@ enum ResourceLogDumpBuilder {
         return "\(url.lastPathComponent) size=\(size) modified=\(modified)"
     }
 
-    private static func logTail(_ url: URL, maxBytes: UInt64 = 750_000) -> String {
+    private static func logTail(_ url: URL, maxBytes: UInt64 = Constants.logTailMaxBytes) -> String {
         guard let handle = try? FileHandle(forReadingFrom: url) else {
             return "(could not open log)"
         }
-        defer { handle.closeFile() }
+        defer { try? handle.close() }
 
         let attributes = (try? FileManager.default.attributesOfItem(atPath: url.path)) ?? [:]
         let size = (attributes[.size] as? NSNumber)?.uint64Value ?? 0
-        if size > maxBytes {
-            handle.seek(toFileOffset: size - maxBytes)
+        let truncated = size > maxBytes
+        if truncated {
+            try? handle.seek(toOffset: size - maxBytes)
         }
-        let data = handle.readDataToEndOfFile()
-        let prefix = size > maxBytes ? "(log truncated to final \(maxBytes) bytes)\n" : ""
-        return prefix + (String(data: data, encoding: .utf8) ?? "(log is not valid UTF-8)")
+        guard let rawData = try? handle.readToEnd() ?? Data() else {
+            return "(could not read log)"
+        }
+        // When truncated mid-line/mid-UTF8 sequence, advance past the first newline so decoding starts cleanly.
+        let data: Data
+        if truncated, let newlineIdx = rawData.firstIndex(of: UInt8(ascii: "\n")) {
+            let nextIdx = rawData.index(after: newlineIdx)
+            data = nextIdx < rawData.endIndex ? Data(rawData[nextIdx...]) : rawData
+        } else {
+            data = rawData
+        }
+        let prefix = truncated ? "(log truncated to final \(maxBytes) bytes)\n" : ""
+        return prefix + String(decoding: data, as: UTF8.self)
     }
 
     private static func thermalStateDescription(_ state: ProcessInfo.ThermalState) -> String {
@@ -409,7 +452,7 @@ final class NetworkDiagnostics {
         }
         monitor.start(queue: queue)
 
-        FileManagerUtil.logData(
+        LogManager.shared.logData(
             context: "NetworkDiagnostics",
             content: "NWPathMonitor started. Initial path: \(snapshot())",
             verbosity: 4
@@ -437,7 +480,7 @@ final class NetworkDiagnostics {
         lock.unlock()
 
         let verbosity = previousSnapshot == "not-started" || previousSnapshot != newSnapshot ? 4 : 5
-        FileManagerUtil.logData(
+        LogManager.shared.logData(
             context: "NetworkDiagnostics",
             content: "Path update: \(newSnapshot)",
             verbosity: verbosity
@@ -523,34 +566,39 @@ final class NetworkDiagnostics {
 final class MemoryWatchdog {
     static let shared = MemoryWatchdog()
 
+    private let watchdogQueue = DispatchQueue(label: "com.life2gpx.memorywatchdog", qos: .utility)
     private var timer: DispatchSourceTimer?
     private var samples: [Double] = []
-    private let sampleInterval: TimeInterval = 10
-    private let trendWindow = 5
-    private let warningThresholdMB: Double = 100
-    private let criticalThresholdMB: Double = 50
+    private let sampleInterval: TimeInterval = Constants.memoryWatchdogSampleInterval
+    private let trendWindow = Constants.memoryWatchdogTrendWindow
+    private let warningThresholdMB: Double = Constants.memoryWatchdogWarningThresholdMB
+    private let criticalThresholdMB: Double = Constants.memoryWatchdogCriticalThresholdMB
 
     private init() {}
 
     func start() {
-        guard timer == nil else { return }
-        let source = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
-        source.schedule(deadline: .now() + sampleInterval, repeating: sampleInterval)
-        source.setEventHandler { [weak self] in
-            self?.sample()
+        watchdogQueue.async { [weak self] in
+            guard let self = self, self.timer == nil else { return }
+            let source = DispatchSource.makeTimerSource(queue: self.watchdogQueue)
+            source.schedule(deadline: .now() + self.sampleInterval, repeating: self.sampleInterval)
+            source.setEventHandler { [weak self] in
+                self?.sample()
+            }
+            source.resume()
+            self.timer = source
+            LogManager.shared.logData(
+                context: "MemoryWatchdog",
+                content: "Started. Sampling every \(Int(self.sampleInterval))s. Warning at <\(Int(self.warningThresholdMB))MB, critical at <\(Int(self.criticalThresholdMB))MB available.",
+                verbosity: 4
+            )
         }
-        source.resume()
-        timer = source
-        FileManagerUtil.logData(
-            context: "MemoryWatchdog",
-            content: "Started. Sampling every \(Int(sampleInterval))s. Warning at <\(Int(warningThresholdMB))MB, critical at <\(Int(criticalThresholdMB))MB available.",
-            verbosity: 4
-        )
     }
 
     func stop() {
-        timer?.cancel()
-        timer = nil
+        watchdogQueue.async { [weak self] in
+            self?.timer?.cancel()
+            self?.timer = nil
+        }
     }
 
     private func sample() {
@@ -561,22 +609,22 @@ final class MemoryWatchdog {
             samples.removeFirst(samples.count - trendWindow)
         }
 
-        let declining = samples.count == trendWindow && samples == samples.sorted(by: >)
+        let declining = samples.count == trendWindow && zip(samples, samples.dropFirst()).allSatisfy { $0 > $1 }
 
         if available < criticalThresholdMB {
-            FileManagerUtil.logData(
+            LogManager.shared.logData(
                 context: "MemoryWatchdog",
                 content: "🚨 CRITICAL: available=\(String(format: "%.0f", available))MB resident=\(String(format: "%.0f", resident))MB — app likely to be terminated soon. Declining trend: \(declining)",
-                verbosity: 4
+                verbosity: 1
             )
         } else if available < warningThresholdMB {
-            FileManagerUtil.logData(
+            LogManager.shared.logData(
                 context: "MemoryWatchdog",
                 content: "⚠️ WARNING: available=\(String(format: "%.0f", available))MB resident=\(String(format: "%.0f", resident))MB — memory pressure building. Declining trend: \(declining)",
-                verbosity: 4
+                verbosity: 2
             )
         } else if declining {
-            FileManagerUtil.logData(
+            LogManager.shared.logData(
                 context: "MemoryWatchdog",
                 content: "Memory declining for \(trendWindow) consecutive samples: available=\(String(format: "%.0f", available))MB resident=\(String(format: "%.0f", resident))MB",
                 verbosity: 4
@@ -602,51 +650,22 @@ struct ResourceEvent: Codable {
 final class ResourceTracker {
     static let shared = ResourceTracker()
 
-    private let queue = DispatchQueue(label: "com.life2gpx.resourcetracker")
+    private let queue = DispatchQueue(label: "com.life2gpx.resourcetracker", qos: .utility)
     private var isBatteryMonitoringStarted = false
 
-    private init() {}
+    private static let fileDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter
+    }()
 
-    private func startBatteryMonitoringIfNeeded() {
-        guard !isBatteryMonitoringStarted else { return }
-        if Thread.isMainThread {
-            UIDevice.current.isBatteryMonitoringEnabled = true
-        } else {
-            DispatchQueue.main.sync {
-                UIDevice.current.isBatteryMonitoringEnabled = true
-            }
-        }
-        isBatteryMonitoringStarted = true
-    }
+    private init() {}
 
     func logResourceEvent(context: String, executionTime: TimeInterval? = nil, extraInfo: [String: String]? = nil) {
         guard SettingsManager.shared.trackResourceUsage else { return }
 
-        startBatteryMonitoringIfNeeded()
-
-        let device = UIDevice.current
-        var batteryLevel: Float = 0
-        var batteryStateRaw = 0
-        
-        if Thread.isMainThread {
-            batteryLevel = device.batteryLevel
-            batteryStateRaw = device.batteryState.rawValue
-        } else {
-            DispatchQueue.main.sync {
-                batteryLevel = device.batteryLevel
-                batteryStateRaw = device.batteryState.rawValue
-            }
-        }
-        
-        let batteryState: String
-        switch UIDevice.BatteryState(rawValue: batteryStateRaw) ?? .unknown {
-        case .unknown: batteryState = "unknown"
-        case .unplugged: batteryState = "unplugged"
-        case .charging: batteryState = "charging"
-        case .full: batteryState = "full"
-        @unknown default: batteryState = "unknown"
-        }
-
+        let eventTimestamp = Date()
         let processInfo = ProcessInfo.processInfo
         let thermalState: String
         switch processInfo.thermalState {
@@ -659,34 +678,49 @@ final class ResourceTracker {
 
         let resident = ResourceDiagnostics.residentMB()
         let available = ResourceDiagnostics.availableMB()
-        
-        var isBackground = false
-        if Thread.isMainThread {
-            isBackground = UIApplication.shared.applicationState == .background
-        } else {
-            DispatchQueue.main.sync {
-                isBackground = UIApplication.shared.applicationState == .background
+        let cpuUsage = ResourceDiagnostics.cpuUsagePercentage()
+
+        let captureUIStateAndWrite: () -> Void = { [weak self] in
+            guard let self = self else { return }
+            let device = UIDevice.current
+            if !self.isBatteryMonitoringStarted {
+                device.isBatteryMonitoringEnabled = true
+                self.isBatteryMonitoringStarted = true
+            }
+            let batteryLevel = device.batteryLevel
+            let batteryState: String
+            switch device.batteryState {
+            case .unknown: batteryState = "unknown"
+            case .unplugged: batteryState = "unplugged"
+            case .charging: batteryState = "charging"
+            case .full: batteryState = "full"
+            @unknown default: batteryState = "unknown"
+            }
+            let isBackground = UIApplication.shared.applicationState == .background
+
+            let event = ResourceEvent(
+                timestamp: eventTimestamp,
+                context: context,
+                batteryLevel: batteryLevel,
+                batteryState: batteryState,
+                thermalState: thermalState,
+                memoryResidentMB: resident,
+                memoryAvailableMB: available,
+                executionTimeSeconds: executionTime,
+                isBackground: isBackground,
+                cpuUsagePercentage: cpuUsage,
+                extraInfo: extraInfo
+            )
+
+            self.queue.async {
+                self.writeEvent(event)
             }
         }
 
-        let cpuUsage = ResourceDiagnostics.cpuUsagePercentage()
-
-        let event = ResourceEvent(
-            timestamp: Date(),
-            context: context,
-            batteryLevel: batteryLevel,
-            batteryState: batteryState,
-            thermalState: thermalState,
-            memoryResidentMB: resident,
-            memoryAvailableMB: available,
-            executionTimeSeconds: executionTime,
-            isBackground: isBackground,
-            cpuUsagePercentage: cpuUsage,
-            extraInfo: extraInfo
-        )
-
-        queue.async {
-            self.writeEvent(event)
+        if Thread.isMainThread {
+            captureUIStateAndWrite()
+        } else {
+            DispatchQueue.main.async(execute: captureUIStateAndWrite)
         }
     }
 
@@ -699,9 +733,9 @@ final class ResourceTracker {
                 try FileManager.default.createDirectory(at: resourcesDirectory, withIntermediateDirectories: true)
             }
             
-            let formatter = DateFormatter()
-            formatter.dateFormat = "yyyy-MM-dd"
-            let fileName = formatter.string(from: Date()) + "-resources.jsonl"
+            let formatter = Self.fileDateFormatter
+            formatter.timeZone = Calendar.autoupdatingCurrent.timeZone
+            let fileName = formatter.string(from: event.timestamp) + "-resources.jsonl"
             let fileURL = resourcesDirectory.appendingPathComponent(fileName)
             
             let encoder = JSONEncoder()
@@ -712,17 +746,17 @@ final class ResourceTracker {
                 let line = jsonString + "\n"
                 if FileManager.default.fileExists(atPath: fileURL.path) {
                     let fileHandle = try FileHandle(forWritingTo: fileURL)
-                    fileHandle.seekToEndOfFile()
+                    defer { try? fileHandle.close() }
+                    _ = try fileHandle.seekToEnd()
                     if let lineData = line.data(using: .utf8) {
-                        fileHandle.write(lineData)
+                        try fileHandle.write(contentsOf: lineData)
                     }
-                    fileHandle.closeFile()
                 } else {
                     try line.write(to: fileURL, atomically: true, encoding: .utf8)
                 }
             }
         } catch {
-            FileManagerUtil.logData(context: "ResourceTracker", content: "Failed to write resource event: \(error)", verbosity: 2)
+            LogManager.shared.logData(context: "ResourceTracker", content: "Failed to write resource event: \(error)", verbosity: 2)
         }
     }
 }

@@ -59,7 +59,11 @@ struct IconPickerView: View {
             }
         }
         .onAppear {
-            if !selectedIcon.isEmpty && !selectedIcon.isEmojiIcon {
+            if selectedIcon.isEmojiIcon {
+                activeTab = .emoji
+                typedEmoji = selectedIcon.firstEmojiCharacter
+            } else if !selectedIcon.isEmpty {
+                activeTab = .symbols
                 sfSymbolBinding = selectedIcon
             }
         }
@@ -78,8 +82,11 @@ private struct EmojiPickerContent: View {
                     .textFieldStyle(.roundedBorder)
                     .onChange(of: typedEmoji) { _, newValue in
                         let filtered = newValue.filter { $0.isEmoji }
-                        if let first = filtered.first {
-                            typedEmoji = String(first)
+                        if let last = filtered.last {
+                            let chosen = String(last)
+                            if typedEmoji != chosen {
+                                typedEmoji = chosen
+                            }
                         } else if !newValue.isEmpty {
                             typedEmoji = ""
                         }
@@ -245,7 +252,7 @@ enum EmojiCategory: String, CaseIterable, Identifiable {
                 "🎊", "🎉", "🎈", "🏮", "🎏", "🎐", "🧧", "🪔",
                 "🛋", "🪑", "🚪", "🛏", "🛁", "🪥", "🧹", "🧺",
                 "🧻", "🪣", "🧴", "🧼", "🪤", "🔫", "🕯", "💡",
-                "🔦", "🏮", "📖", "📚", "🔖", "🪪", "🎓", "✈️"
+                "🔦", "📖", "📚", "🔖", "🪪", "🎓", "✈️"
             ]
         case .flags:
             return [
@@ -279,7 +286,7 @@ enum EmojiCategory: String, CaseIterable, Identifiable {
                 "😌", "😔", "😪", "🤤", "😴", "😷", "🤒", "🤕",
                 "🤢", "🤮", "🥵", "🥶", "🥴", "😵", "🤯", "🤠",
                 "🥳", "🥸", "😎", "🤓", "🧐", "😕", "🫤", "😟",
-                "🙁", "😮", "😯", "😲", "😳", "🥺", "🥹", "😦",
+                "🙁", "😮", "😯", "😲", "😳", "🥺", "😦",
                 "😧", "😨", "😰", "😥", "😢", "😭", "😱", "😖",
                 "😣", "😞", "😓", "😩", "😫", "🥱", "😤", "😡",
                 "🤬", "😈", "👿", "💀", "☠️", "💩", "🤡", "👹",
