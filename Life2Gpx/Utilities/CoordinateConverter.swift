@@ -154,12 +154,34 @@ struct CoordinateConverter {
   }
 
   static func pointInPolygon(lat: Double, lng: Double, polygon: [(Double, Double)]) -> Bool {
+    guard polygon.count >= 3 else { return false }
+
+    // Unwrap consecutive polygon vertices so polygons straddling ±180° stay geometrically continuous.
+    var unwrapped: [(Double, Double)] = []
+    unwrapped.reserveCapacity(polygon.count)
+    var prevLon = polygon[0].1
+    unwrapped.append((polygon[0].0, prevLon))
+    var lonSum = prevLon
+    for idx in 1..<polygon.count {
+      let step = MapGeometryUtils.shortestLongitudeDelta(from: prevLon, to: polygon[idx].1)
+      let nextLon = prevLon + step
+      unwrapped.append((polygon[idx].0, nextLon))
+      lonSum += nextLon
+      prevLon = nextLon
+    }
+
+    // Align test longitude to the unwrapped polygon's longitude cycle.
+    let meanLon = lonSum / Double(unwrapped.count)
+    var testLng = lng
+    while testLng - meanLon > 180.0 { testLng -= 360.0 }
+    while testLng - meanLon < -180.0 { testLng += 360.0 }
+
     var inside = false
-    var j = polygon.count - 1
-    for i in 0..<polygon.count {
-      let (yi, xi) = polygon[i]
-      let (yj, xj) = polygon[j]
-      if (yi > lat) != (yj > lat), lng < (xj - xi) * (lat - yi) / (yj - yi) + xi {
+    var j = unwrapped.count - 1
+    for i in 0..<unwrapped.count {
+      let (yi, xi) = unwrapped[i]
+      let (yj, xj) = unwrapped[j]
+      if (yi > lat) != (yj > lat), testLng < (xj - xi) * (lat - yi) / (yj - yi) + xi {
         inside.toggle()
       }
       j = i

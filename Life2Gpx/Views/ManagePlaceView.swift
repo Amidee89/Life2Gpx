@@ -10,6 +10,7 @@ import MapKit
 import CoreLocation
 
 struct ManagePlacesView: View {
+    @Environment(\.dismiss) private var dismiss
     @EnvironmentObject var locationManager: LocationManager
     @StateObject private var viewModel: ManagePlacesViewModel
     
@@ -26,6 +27,11 @@ struct ManagePlacesView: View {
     @State private var isEditingPlace = false
     @State private var isCreatingPlace = false
     @State private var showingDuplicatesSheet = false
+    @State private var showSharePlacesPopover = false
+    @State private var pendingSharePlacesURL: URL?
+    @State private var sharePlacesItem: ExportedFileShareItem?
+    @State private var sharePlacesErrorMessage: String?
+    @State private var showSharePlacesError = false
     @State private var placeToDelete: Place?
     @State private var showDeleteConfirmation = false
 
@@ -71,18 +77,9 @@ struct ManagePlacesView: View {
             return searchedPlaces
         }
         
-        let deltaLat = region.span.latitudeDelta * 0.55
-        let deltaLon = region.span.longitudeDelta * 0.55
-        let minLat = region.center.latitude - deltaLat
-        let maxLat = region.center.latitude + deltaLat
-        let minLon = region.center.longitude - deltaLon
-        let maxLon = region.center.longitude + deltaLon
-        
         return searchedPlaces.filter { place in
             let displayCoord = CoordinateConverter.forMapDisplay(place.coordinate)
-            let lat = displayCoord.latitude
-            let lon = displayCoord.longitude
-            return lat >= minLat && lat <= maxLat && lon >= minLon && lon <= maxLon
+            return MapGeometryUtils.regionContains(region, coordinate: displayCoord, marginMultiplier: 0.55)
         }
     }
     
@@ -160,7 +157,48 @@ struct ManagePlacesView: View {
         }
         .navigationTitle("Places")
         .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(true)
         .toolbar {
+            ToolbarItemGroup(placement: .navigationBarLeading) {
+                Button(action: {
+                    dismiss()
+                }) {
+                    Image(systemName: "chevron.backward")
+                }
+                .accessibilityLabel("Back")
+
+                Button(action: {
+                    showSharePlacesPopover = true
+                }) {
+                    Image(systemName: "square.and.arrow.up")
+                }
+                .disabled(viewModel.places.isEmpty)
+                .accessibilityLabel("Share places")
+                .popover(isPresented: $showSharePlacesPopover, arrowEdge: .top) {
+                    SharePlacesPopoverView(
+                        totalPlacesCount: viewModel.places.count,
+                        selectedPlace: selectedPlace,
+                        onShareAll: { anonymize in
+                            prepareSharePlaces(viewModel.places, anonymize: anonymize, stem: "Life2Gpx-AllPlaces")
+                            showSharePlacesPopover = false
+                        },
+                        onShareSelected: { place, anonymize in
+                            let stem = anonymize ? "Life2Gpx-Place" : "Life2Gpx-\(place.name)"
+                            prepareSharePlaces([place], anonymize: anonymize, stem: stem)
+                            showSharePlacesPopover = false
+                        }
+                    )
+                    .onDisappear {
+                        if let url = pendingSharePlacesURL {
+                            pendingSharePlacesURL = nil
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                                self.sharePlacesItem = ExportedFileShareItem(url: url)
+                            }
+                        }
+                    }
+                }
+            }
+
             ToolbarItemGroup(placement: .navigationBarTrailing) {
                 Button(action: {
                     showingDuplicatesSheet = true
@@ -194,6 +232,14 @@ struct ManagePlacesView: View {
             .onDisappear {
                 reloadPlacesAndConflicts()
             }
+        }
+        .sheet(item: $sharePlacesItem) { item in
+            TimelinePhotoActivityView(items: [item.url])
+        }
+        .alert("Could Not Share Places", isPresented: $showSharePlacesError) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(sharePlacesErrorMessage ?? "Unknown error")
         }
         .sheet(isPresented: $isEditingPlace) {
             if let selectedPlace {
@@ -251,8 +297,19 @@ struct ManagePlacesView: View {
             isEditingPlace = false
             isCreatingPlace = false
             showingDuplicatesSheet = false
+            showSharePlacesPopover = false
             selectedPlace = nil
             reloadPlacesAndConflicts()
+        }
+    }
+
+    private func prepareSharePlaces(_ places: [Place], anonymize: Bool, stem: String) {
+        do {
+            pendingSharePlacesURL = try ShareExportService.shared.exportPlaces(places, anonymize: anonymize, fileNameStem: stem)
+        } catch {
+            pendingSharePlacesURL = nil
+            self.sharePlacesErrorMessage = error.localizedDescription
+            self.showSharePlacesError = true
         }
     }
     

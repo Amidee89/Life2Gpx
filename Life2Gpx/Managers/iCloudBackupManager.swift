@@ -181,6 +181,8 @@ final class iCloudBackupManager: ObservableObject, @unchecked Sendable {
             return false
         }
         
+        SettingsBackupManager.shared.syncSettingsSnapshotNow()
+
         let foldersToSync = ["Gpx", "Preferences", "Places", "Backups"]
         self.totalSyncedFiles = 0
         self.totalSkippedFiles = 0

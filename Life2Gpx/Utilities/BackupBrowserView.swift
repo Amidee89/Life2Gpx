@@ -21,13 +21,20 @@ enum BackupBrowserSourceFilter: String, CaseIterable, Identifiable {
 }
 
 struct BackupBrowserView: View {
+    let initialDate: Date
+
     @State private var localDayKeys: Set<String> = []
     @State private var iCloudDayKeys: Set<String> = []
     @State private var isInitialIndexLoading = true
     @State private var sourceFilter: BackupBrowserSourceFilter = .all
 
-    @State private var selectedDate: Date = Date()
+    @State private var selectedDate: Date
     @State private var showCalendarPicker = false
+
+    init(initialDate: Date = Date()) {
+        self.initialDate = initialDate
+        _selectedDate = State(initialValue: initialDate)
+    }
 
     /// Loaded lazily ONLY for the currently active day!
     @State private var dayEntries: [BackupEntry] = []
@@ -71,44 +78,33 @@ struct BackupBrowserView: View {
     }
 
     private var activeDayKey: String? {
-        if availableDayKeys.contains(selectedDayKey) {
-            return selectedDayKey
-        }
-        return chronologicalDayKeys.last
+        selectedDayKey
     }
 
     private var activeDayDate: Date {
-        if let key = activeDayKey, let d = BackupBrowserService.dateForDayKey(key) {
-            return d
-        }
-        return selectedDate
-    }
-
-    private var activeChronologicalIndex: Int? {
-        guard let key = activeDayKey else { return nil }
-        return chronologicalDayKeys.firstIndex(of: key)
+        selectedDate
     }
 
     private var previousBackupDayDate: Date? {
-        guard let idx = activeChronologicalIndex, idx > 0 else { return nil }
-        return BackupBrowserService.dateForDayKey(chronologicalDayKeys[idx - 1])
+        guard let prevKey = chronologicalDayKeys.last(where: { $0 < selectedDayKey }) else { return nil }
+        return BackupBrowserService.dateForDayKey(prevKey)
     }
 
     private var nextBackupDayDate: Date? {
-        guard let idx = activeChronologicalIndex, idx + 1 < chronologicalDayKeys.count else { return nil }
-        return BackupBrowserService.dateForDayKey(chronologicalDayKeys[idx + 1])
+        guard let nextKey = chronologicalDayKeys.first(where: { $0 > selectedDayKey }) else { return nil }
+        return BackupBrowserService.dateForDayKey(nextKey)
     }
 
     private var minBackupDate: Date {
         if let first = chronologicalDayKeys.first, let d = BackupBrowserService.dateForDayKey(first) {
-            return d
+            return min(d, selectedDate)
         }
         return selectedDate
     }
 
     private var maxBackupDate: Date {
         if let last = chronologicalDayKeys.last, let d = BackupBrowserService.dateForDayKey(last) {
-            return d
+            return max(d, selectedDate)
         }
         return selectedDate
     }
@@ -685,18 +681,15 @@ struct BackupBrowserView: View {
 
     private func loadInitialLocalIndexAndCurrentDay() {
         isInitialIndexLoading = true
-        let todayKey = AvailableDaysCalendarPolicy.dayKey(for: Date())
+        let initialKey = AvailableDaysCalendarPolicy.dayKey(for: initialDate)
 
-        // Phase 1: Instant local folder-name index (zero stat calls!) + load ONLY the initial day
+        // Phase 1: Instant local folder-name index (zero stat calls!) + load ONLY the currently visualized day
         Task.detached(priority: .userInitiated) {
             let localKeys = BackupBrowserService.scanLocalBackupDayKeys()
-            let initialKey: String? = localKeys.contains(todayKey) ? todayKey : localKeys.first
 
             await MainActor.run {
                 self.localDayKeys = Set(localKeys)
-                if let initialKey, let d = BackupBrowserService.dateForDayKey(initialKey) {
-                    self.selectedDate = d
-                }
+                self.selectedDate = self.initialDate
                 self.isInitialIndexLoading = false
                 self.loadActiveDayEntriesAndCompare()
             }
@@ -705,10 +698,8 @@ struct BackupBrowserView: View {
             let remoteKeys = BackupBrowserService.scanICloudBackupDayKeys()
             await MainActor.run {
                 self.iCloudDayKeys = Set(remoteKeys)
-                // If there were no local backups at all, jump to latest iCloud day now
-                if self.localDayKeys.isEmpty, let latestRemote = remoteKeys.first,
-                   let d = BackupBrowserService.dateForDayKey(latestRemote) {
-                    self.selectedDate = d
+                // If the currently visualized day has iCloud backups (or just discovered), refresh its comparison
+                if self.selectedDayKey == initialKey && remoteKeys.contains(initialKey) {
                     self.loadActiveDayEntriesAndCompare()
                 }
             }

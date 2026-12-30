@@ -172,14 +172,14 @@ struct SplitItemView: View {
             }
             .onAppear {
                 if timelineObject.type == .track, let track = timelineObject.track {
-                    let coordinates = track.segments.flatMap { $0.points }.compactMap { point -> CLLocationCoordinate2D? in
+                    let coordinates = CoordinateConverter.forMapDisplay(track.segments.flatMap { $0.points }.compactMap { point -> CLLocationCoordinate2D? in
                         if let lat = point.latitude, let lon = point.longitude {
                             return CLLocationCoordinate2D(latitude: lat, longitude: lon)
                         }
                         return nil
-                    }
-                    if !coordinates.isEmpty {
-                        cameraPosition = .automatic // Map will automatically frame all points
+                    })
+                    if let region = MapGeometryUtils.boundingRegion(for: coordinates, paddingFactor: 1.3) {
+                        cameraPosition = .region(region)
                     }
                 }
             }
@@ -347,8 +347,11 @@ struct SplitItemView: View {
                         let coords = CoordinateConverter.forMapDisplay(segment.points.compactMap {
                             $0.latitude != nil && $0.longitude != nil ? CLLocationCoordinate2D(latitude: $0.latitude!, longitude: $0.longitude!) : nil
                         })
-                        MapPolyline(coordinates: coords)
-                            .stroke(.blue, style: StrokeStyle(lineWidth: 4, lineCap: .round, lineJoin: .round))
+                        let chunks = MapGeometryUtils.splitAntimeridianPolyline(coords)
+                        ForEach(Array(chunks.enumerated()), id: \.offset) { _, chunk in
+                            MapPolyline(coordinates: chunk)
+                                .stroke(.blue, style: StrokeStyle(lineWidth: 4, lineCap: .round, lineJoin: .round))
+                        }
                     }
                     
                     // Track 2
@@ -356,8 +359,11 @@ struct SplitItemView: View {
                         let coords = CoordinateConverter.forMapDisplay(segment.points.compactMap {
                             $0.latitude != nil && $0.longitude != nil ? CLLocationCoordinate2D(latitude: $0.latitude!, longitude: $0.longitude!) : nil
                         })
-                        MapPolyline(coordinates: coords)
-                            .stroke(.green, style: StrokeStyle(lineWidth: 4, lineCap: .round, lineJoin: .round))
+                        let chunks = MapGeometryUtils.splitAntimeridianPolyline(coords)
+                        ForEach(Array(chunks.enumerated()), id: \.offset) { _, chunk in
+                            MapPolyline(coordinates: chunk)
+                                .stroke(.green, style: StrokeStyle(lineWidth: 4, lineCap: .round, lineJoin: .round))
+                        }
                     }
                 }
                 .frame(height: 250)

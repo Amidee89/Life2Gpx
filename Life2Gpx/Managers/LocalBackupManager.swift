@@ -186,6 +186,7 @@ class LocalBackupManager {
             guard let self = self else { return }
             self._enforceAllRetentionPoliciesSync(forType: "Gpx", fileExtension: "gpx")
             self._enforceAllRetentionPoliciesSync(forType: "Places", fileExtension: "json")
+            self._enforceAllRetentionPoliciesSync(forType: "Settings", fileExtension: "json")
         }
     }
     

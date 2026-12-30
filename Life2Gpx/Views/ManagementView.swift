@@ -9,6 +9,7 @@ import SwiftUI
 
 struct ManagementView: View {
     @Environment(\.presentationMode) var presentationMode
+    var currentDate: Date = Date()
 
     var body: some View {
         NavigationView {
@@ -47,8 +48,11 @@ struct ManagementView: View {
                 }
                 
                 Section(header: Text("Data management")) {
-                    NavigationLink(destination: BackupBrowserView()) {
+                    NavigationLink(destination: BackupBrowserView(initialDate: currentDate)) {
                         Text("Backup browser")
+                    }
+                    NavigationLink(destination: DataCleanupView()) {
+                        Text("Data cleanup")
                     }
                     NavigationLink(destination: ImportSubmenuView()) {
                         Text("Import data")
@@ -79,6 +83,9 @@ struct ImportSubmenuView: View {
                     Text("To import GPX files, place them in the app's main folder. The GPX import will sort them into year folders.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    Text("To restore app settings, track types, activity rules, or category icons, choose a previously saved Life2Gpx settings JSON file in Import settings.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             }
             
@@ -91,6 +98,9 @@ struct ImportSubmenuView: View {
                 }
                 NavigationLink(destination: ImportArcBackupView()) {
                     Text("Import Arc Backups")
+                }
+                NavigationLink(destination: ImportSettingsView()) {
+                    Text("Import settings")
                 }
             }
         }

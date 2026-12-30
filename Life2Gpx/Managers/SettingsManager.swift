@@ -153,7 +153,7 @@ enum AutoMergeVisitPositionMode: String, CaseIterable, Identifiable {
     }
 }
 
-struct GPXExportSettings: Equatable, RawRepresentable {
+struct GPXExportSettings: Equatable, Codable, RawRepresentable {
     var waypoints: GPXExportFields
     var tracks: GPXExportFields
     var trackpoints: GPXExportFields
@@ -271,6 +271,9 @@ class SettingsManager {
     private let gpxConflictResolutionKey = "gpxConflictResolution"
     private let timelinePictureDisplayModeKey = "timelinePictureDisplayMode"
     private let timelineShowNumberOfPointsKey = "timelineShowNumberOfPoints"
+    private let showTimelineOverlapWarningsKey = "showTimelineOverlapWarnings"
+    private let proposeAddMidnightPlaceKey = "proposeAddMidnightPlace"
+    private let hasCompletedOnboardingKey = "hasCompletedOnboarding"
     private let mapCoordinateSystemModeKey = "mapCoordinateSystemMode"
     private let suggestApplyToOtherPlacesKey = "suggestApplyToOtherPlaces"
     private let mergeVisitAddStepsKey = "mergeVisitAddSteps"
@@ -313,6 +316,8 @@ class SettingsManager {
     private let localBackupRetentionDaysKey = "localBackupRetentionDays"
     private let localBackupRetentionVersionsKey = "localBackupRetentionVersions"
     private let localBackupAlwaysRetainOriginalKey = "localBackupAlwaysRetainOriginal"
+    private let settingsJsonBackupEnabledKey = "settingsJsonBackupEnabled"
+    private let lastSettingsBackupDateKey = "lastSettingsBackupDate"
     private let logRetentionDaysKey = "logRetentionDays"
     private let logSizeLimitMBKey = "logSizeLimitMB"
     private let gpxExportSettingsKey = "gpxExportSettings"
@@ -361,12 +366,15 @@ class SettingsManager {
             gpxConflictResolutionKey: "keepExisting",
             timelinePictureDisplayModeKey: TimelinePictureDisplayMode.large.rawValue,
             timelineShowNumberOfPointsKey: false,
+            showTimelineOverlapWarningsKey: true,
+            proposeAddMidnightPlaceKey: true,
+            hasCompletedOnboardingKey: false,
             mapCoordinateSystemModeKey: MapCoordinateSystemMode.auto.rawValue,
             suggestApplyToOtherPlacesKey: true,
             mergeVisitAddStepsKey: true,
             autoReverseLookupUnknownVisitsKey: true,
             sendNotificationOnUnknownPlaceKey: true,
-            notifyOfSavedUnknownTrackTypesKey: true,
+            notifyOfSavedUnknownTrackTypesKey: false,
             dailyActivityRecapEnabledKey: false,
             dailyUnknownItemsRecapEnabledKey: false,
             unknownPlaceNotificationValueKey: 10,
@@ -397,6 +405,7 @@ class SettingsManager {
             localBackupRetentionDaysKey: -1,
             localBackupRetentionVersionsKey: -1,
             localBackupAlwaysRetainOriginalKey: true,
+            settingsJsonBackupEnabledKey: true,
             logRetentionDaysKey: -1,
             logSizeLimitMBKey: 10,
             gpxExportSettingsKey: GPXExportSettings().rawValue,
@@ -604,6 +613,21 @@ class SettingsManager {
     var autoMergeConsecutiveSamePlaceVisits: Bool {
         get { defaults.bool(forKey: autoMergeConsecutiveSamePlaceVisitsKey) }
         set { defaults.set(newValue, forKey: autoMergeConsecutiveSamePlaceVisitsKey) }
+    }
+
+    var showTimelineOverlapWarnings: Bool {
+        get { defaults.bool(forKey: showTimelineOverlapWarningsKey) }
+        set { defaults.set(newValue, forKey: showTimelineOverlapWarningsKey) }
+    }
+
+    var proposeAddMidnightPlace: Bool {
+        get { defaults.bool(forKey: proposeAddMidnightPlaceKey) }
+        set { defaults.set(newValue, forKey: proposeAddMidnightPlaceKey) }
+    }
+
+    var hasCompletedOnboarding: Bool {
+        get { defaults.bool(forKey: hasCompletedOnboardingKey) }
+        set { defaults.set(newValue, forKey: hasCompletedOnboardingKey) }
     }
 
     var autoMergeVisitPositionMode: AutoMergeVisitPositionMode {
@@ -1002,6 +1026,16 @@ class SettingsManager {
         set { defaults.set(newValue, forKey: localBackupAlwaysRetainOriginalKey) }
     }
 
+    var settingsJsonBackupEnabled: Bool {
+        get { return defaults.bool(forKey: settingsJsonBackupEnabledKey) }
+        set { defaults.set(newValue, forKey: settingsJsonBackupEnabledKey) }
+    }
+
+    var lastSettingsBackupDate: Date? {
+        get { return defaults.object(forKey: lastSettingsBackupDateKey) as? Date }
+        set { defaults.set(newValue, forKey: lastSettingsBackupDateKey) }
+    }
+
     var logRetentionDays: Int {
         get {
             // Provide a default of -1 if it was registered but let's just return what defaults gives.
@@ -1074,6 +1108,7 @@ class SettingsManager {
         if trimmed.isEmpty {
             deleteKeychainValue(account: provider.settingsKey)
             defaults.removeObject(forKey: provider.settingsKey)
+            SettingsBackupManager.shared.scheduleAutoBackupIfNeeded()
             return
         }
         if saveKeychainValue(trimmed, account: provider.settingsKey) {
@@ -1082,6 +1117,7 @@ class SettingsManager {
             // Fallback for environments lacking Keychain entitlements (e.g. unsigned test runner).
             defaults.set(trimmed, forKey: provider.settingsKey)
         }
+        SettingsBackupManager.shared.scheduleAutoBackupIfNeeded()
     }
 
     private func readKeychainValue(account: String) -> String? {
@@ -1316,6 +1352,7 @@ class PreferencesManager: ObservableObject {
         if let data = try? encoder.encode(trackTypes) {
             do {
                 try data.write(to: trackTypesURL, options: .atomic)
+                SettingsBackupManager.shared.scheduleAutoBackupIfNeeded()
             } catch {
                 print("Failed to save tracktypes: \(error)")
             }

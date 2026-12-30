@@ -68,6 +68,7 @@ class ActivityRulesManager: ObservableObject {
         if let data = try? encoder.encode(workoutSplitRule) {
             do {
                 try data.write(to: workoutSplitRuleURL, options: .atomic)
+                SettingsBackupManager.shared.scheduleAutoBackupIfNeeded()
             } catch {
                 print("Failed to save workoutsplitrule: \(error)")
             }
@@ -169,6 +170,7 @@ class ActivityRulesManager: ObservableObject {
         if let data = try? encoder.encode(rules) {
             do {
                 try data.write(to: rulesURL, options: .atomic)
+                SettingsBackupManager.shared.scheduleAutoBackupIfNeeded()
             } catch {
                 print("Failed to save activityrules: \(error)")
             }
@@ -203,6 +205,7 @@ class ActivityRulesManager: ObservableObject {
         if let data = try? encoder.encode(splitRules) {
             do {
                 try data.write(to: splitRulesURL, options: .atomic)
+                SettingsBackupManager.shared.scheduleAutoBackupIfNeeded()
             } catch {
                 print("Failed to save splitrules: \(error)")
             }
@@ -759,7 +762,7 @@ class ActivityRulesManager: ObservableObject {
             return percent >= requiredPercent
             
         case .totalDistance:
-            let distance = calculateTotalDistance(points: allPoints)
+            let distance = calculateTotalDistance(track: track)
             return compare(value: distance, condition: condition)
             
         case .totalSteps:
@@ -767,7 +770,7 @@ class ActivityRulesManager: ObservableObject {
             return compare(value: Double(steps), condition: condition)
             
         case .totalElevation:
-            let elevation = calculateTotalElevation(points: allPoints)
+            let elevation = calculateTotalElevation(track: track)
             return compare(value: elevation, condition: condition)
             
         case .distanceFromPlace:
@@ -845,17 +848,24 @@ class ActivityRulesManager: ObservableObject {
         }
         
         if speeds.isEmpty {
-            // Fallback to calculating from distance and time
-            let allPoints = track.segments.flatMap { $0.points }
-            guard allPoints.count > 1,
-                  let startTime = allPoints.first?.time,
-                  let endTime = allPoints.last?.time else { return 0 }
-            
-            let duration = endTime.timeIntervalSince(startTime)
-            guard duration > 0 else { return 0 }
-            
-            let distance = calculateTotalDistance(points: allPoints)
-            return (distance / duration) * 3.6 // km/h
+            // Segment-aware fallback: compute distance & duration within each <trkseg> without counting inter-segment gaps
+            let distance = calculateTotalDistance(track: track)
+            var activeDuration: TimeInterval = 0
+            for segment in track.segments {
+                let times = segment.points.compactMap(\.time)
+                if let segStart = times.min(), let segEnd = times.max(), segEnd > segStart {
+                    activeDuration += segEnd.timeIntervalSince(segStart)
+                }
+            }
+            if activeDuration <= 0 {
+                let allPoints = track.segments.flatMap { $0.points }
+                guard allPoints.count > 1,
+                      let startTime = allPoints.first?.time,
+                      let endTime = allPoints.last?.time else { return 0 }
+                activeDuration = endTime.timeIntervalSince(startTime)
+            }
+            guard activeDuration > 0 else { return 0 }
+            return (distance / activeDuration) * 3.6 // km/h
         }
         
         if type == .average {
@@ -871,6 +881,14 @@ class ActivityRulesManager: ObservableObject {
         }
     }
     
+    private func calculateTotalDistance(track: GPXTrack) -> Double {
+        track.segments.reduce(0.0) { $0 + calculateTotalDistance(points: $1.points) }
+    }
+
+    private func calculateTotalElevation(track: GPXTrack) -> Double {
+        track.segments.reduce(0.0) { $0 + calculateTotalElevation(points: $1.points) }
+    }
+
     private func calculateTotalDistance(points: [GPXTrackPoint]) -> Double {
         guard points.count > 1 else { return 0 }
         var distance: Double = 0

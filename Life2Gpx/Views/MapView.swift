@@ -51,29 +51,23 @@ struct MapView: View {
 
     private func distanceToSegment(p: CLLocationCoordinate2D, a: CLLocationCoordinate2D, b: CLLocationCoordinate2D) -> Double {
         let latRad = (a.latitude + b.latitude) / 2.0 * .pi / 180.0
-        let cosLat = cos(latRad)
-        
-        let ax = a.longitude * cosLat
-        let ay = a.latitude
-        let bx = b.longitude * cosLat
-        let by = b.latitude
-        let px = p.longitude * cosLat
-        let py = p.latitude
-        
-        let dx = bx - ax
-        let dy = by - ay
-        
+        let cosLat = max(0.05, cos(latRad))
+
+        // Unwrap longitudes relative to `a` so segments crossing ±180° compute true shortest-arc distance.
+        let dx = MapGeometryUtils.shortestLongitudeDelta(from: a.longitude, to: b.longitude) * cosLat
+        let dy = b.latitude - a.latitude
+        let px = MapGeometryUtils.shortestLongitudeDelta(from: a.longitude, to: p.longitude) * cosLat
+        let py = p.latitude - a.latitude
+
         let segmentLengthSquared = dx * dx + dy * dy
-        if segmentLengthSquared == 0 {
+        if segmentLengthSquared <= 1e-12 {
             return p.distance(to: a)
         }
-        
-        let t = max(0, min(1, ((px - ax) * dx + (py - ay) * dy) / segmentLengthSquared))
-        
-        let closestX = ax + t * dx
-        let closestY = ay + t * dy
-        
-        let closestCoord = CLLocationCoordinate2D(latitude: closestY, longitude: closestX / (cosLat != 0 ? cosLat : 1.0))
+
+        let t = max(0, min(1, (px * dx + py * dy) / segmentLengthSquared))
+        let closestLat = a.latitude + t * dy
+        let closestLon = MapGeometryUtils.wrapLongitude(a.longitude + (t * dx) / cosLat)
+        let closestCoord = CLLocationCoordinate2D(latitude: closestLat, longitude: closestLon)
         return p.distance(to: closestCoord)
     }
 
@@ -198,58 +192,77 @@ struct MapView: View {
                 }
                 ForEach(timelineObjects.filter { $0.type == .track && !isSelected($0.id) }, id: \.id) { trackObject in
                     ForEach(trackObject.identifiableCoordinates, id: \.id) { identifiableCoordinates in
-                        MapPolyline(coordinates: CoordinateConverter.forMapDisplay(identifiableCoordinates.coordinates))
-                            .stroke(PreferencesManager.shared.color(for: trackObject.trackType),
-                                   style: StrokeStyle(lineWidth: 8, lineCap: .round, lineJoin: .miter, miterLimit: 1))
+                        let splitChunks = MapGeometryUtils.splitAntimeridianPolyline(
+                            CoordinateConverter.forMapDisplay(identifiableCoordinates.coordinates)
+                        )
+                        ForEach(Array(splitChunks.enumerated()), id: \.offset) { _, chunk in
+                            MapPolyline(coordinates: chunk)
+                                .stroke(PreferencesManager.shared.color(for: trackObject.trackType),
+                                       style: StrokeStyle(lineWidth: 8, lineCap: .round, lineJoin: .miter, miterLimit: 1))
+                        }
                     }
                     if let ext = trackObject.extensionToPrevious {
-                        MapPolyline(coordinates: CoordinateConverter.forMapDisplay(ext))
-                            .stroke(PreferencesManager.shared.color(for: trackObject.trackType).opacity(0.5),
-                                   style: StrokeStyle(lineWidth: 8, lineCap: .round, lineJoin: .miter, miterLimit: 1))
+                        let splitExt = MapGeometryUtils.splitAntimeridianPolyline(CoordinateConverter.forMapDisplay(ext))
+                        ForEach(Array(splitExt.enumerated()), id: \.offset) { _, chunk in
+                            MapPolyline(coordinates: chunk)
+                                .stroke(PreferencesManager.shared.color(for: trackObject.trackType).opacity(0.5),
+                                       style: StrokeStyle(lineWidth: 8, lineCap: .round, lineJoin: .miter, miterLimit: 1))
+                        }
                     }
                     if let ext = trackObject.extensionToNext {
-                        MapPolyline(coordinates: CoordinateConverter.forMapDisplay(ext))
-                            .stroke(PreferencesManager.shared.color(for: trackObject.trackType).opacity(0.5),
-                                   style: StrokeStyle(lineWidth: 8, lineCap: .round, lineJoin: .miter, miterLimit: 1))
+                        let splitExt = MapGeometryUtils.splitAntimeridianPolyline(CoordinateConverter.forMapDisplay(ext))
+                        ForEach(Array(splitExt.enumerated()), id: \.offset) { _, chunk in
+                            MapPolyline(coordinates: chunk)
+                                .stroke(PreferencesManager.shared.color(for: trackObject.trackType).opacity(0.5),
+                                       style: StrokeStyle(lineWidth: 8, lineCap: .round, lineJoin: .miter, miterLimit: 1))
+                        }
                     }
                 }
                 ForEach(timelineObjects.filter { $0.type == .track && isSelected($0.id) }, id: \.id) { selectedObject in
                     ForEach(selectedObject.identifiableCoordinates, id: \.id) { identifiableCoordinates in
-                        let displayCoords = CoordinateConverter.forMapDisplay(identifiableCoordinates.coordinates)
-                        MapPolyline(coordinates: displayCoords)
-                            .stroke(.white,
-                                    style: StrokeStyle(lineWidth: 11, lineCap: .round, lineJoin: .miter, miterLimit: 1))
-                        MapPolyline(coordinates: displayCoords)
-                            .stroke(.black,
-                                    style: StrokeStyle(lineWidth: 8, lineCap: .round, lineJoin: .miter, miterLimit: 1))
-                        MapPolyline(coordinates: displayCoords)
-                            .stroke(PreferencesManager.shared.color(for: selectedObject.trackType),
-                                   style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .miter, miterLimit: 1))
+                        let splitChunks = MapGeometryUtils.splitAntimeridianPolyline(
+                            CoordinateConverter.forMapDisplay(identifiableCoordinates.coordinates)
+                        )
+                        ForEach(Array(splitChunks.enumerated()), id: \.offset) { _, displayCoords in
+                            MapPolyline(coordinates: displayCoords)
+                                .stroke(.white,
+                                        style: StrokeStyle(lineWidth: 11, lineCap: .round, lineJoin: .miter, miterLimit: 1))
+                            MapPolyline(coordinates: displayCoords)
+                                .stroke(.black,
+                                        style: StrokeStyle(lineWidth: 8, lineCap: .round, lineJoin: .miter, miterLimit: 1))
+                            MapPolyline(coordinates: displayCoords)
+                                .stroke(PreferencesManager.shared.color(for: selectedObject.trackType),
+                                       style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .miter, miterLimit: 1))
+                        }
                     }
                     
                     if let ext = selectedObject.extensionToPrevious {
-                        let displayExt = CoordinateConverter.forMapDisplay(ext)
-                        MapPolyline(coordinates: displayExt)
-                            .stroke(.white.opacity(0.5),
-                                    style: StrokeStyle(lineWidth: 11, lineCap: .round, lineJoin: .miter, miterLimit: 1))
-                        MapPolyline(coordinates: displayExt)
-                            .stroke(.black.opacity(0.5),
-                                    style: StrokeStyle(lineWidth: 8, lineCap: .round, lineJoin: .miter, miterLimit: 1))
-                        MapPolyline(coordinates: displayExt)
-                            .stroke(PreferencesManager.shared.color(for: selectedObject.trackType).opacity(0.5),
-                                   style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .miter, miterLimit: 1))
+                        let splitExt = MapGeometryUtils.splitAntimeridianPolyline(CoordinateConverter.forMapDisplay(ext))
+                        ForEach(Array(splitExt.enumerated()), id: \.offset) { _, displayExt in
+                            MapPolyline(coordinates: displayExt)
+                                .stroke(.white.opacity(0.5),
+                                        style: StrokeStyle(lineWidth: 11, lineCap: .round, lineJoin: .miter, miterLimit: 1))
+                            MapPolyline(coordinates: displayExt)
+                                .stroke(.black.opacity(0.5),
+                                        style: StrokeStyle(lineWidth: 8, lineCap: .round, lineJoin: .miter, miterLimit: 1))
+                            MapPolyline(coordinates: displayExt)
+                                .stroke(PreferencesManager.shared.color(for: selectedObject.trackType).opacity(0.5),
+                                       style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .miter, miterLimit: 1))
+                        }
                     }
                     if let ext = selectedObject.extensionToNext {
-                        let displayExt = CoordinateConverter.forMapDisplay(ext)
-                        MapPolyline(coordinates: displayExt)
-                            .stroke(.white.opacity(0.5),
-                                    style: StrokeStyle(lineWidth: 11, lineCap: .round, lineJoin: .miter, miterLimit: 1))
-                        MapPolyline(coordinates: displayExt)
-                            .stroke(.black.opacity(0.5),
-                                    style: StrokeStyle(lineWidth: 8, lineCap: .round, lineJoin: .miter, miterLimit: 1))
-                        MapPolyline(coordinates: displayExt)
-                            .stroke(PreferencesManager.shared.color(for: selectedObject.trackType).opacity(0.5),
-                                   style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .miter, miterLimit: 1))
+                        let splitExt = MapGeometryUtils.splitAntimeridianPolyline(CoordinateConverter.forMapDisplay(ext))
+                        ForEach(Array(splitExt.enumerated()), id: \.offset) { _, displayExt in
+                            MapPolyline(coordinates: displayExt)
+                                .stroke(.white.opacity(0.5),
+                                        style: StrokeStyle(lineWidth: 11, lineCap: .round, lineJoin: .miter, miterLimit: 1))
+                            MapPolyline(coordinates: displayExt)
+                                .stroke(.black.opacity(0.5),
+                                        style: StrokeStyle(lineWidth: 8, lineCap: .round, lineJoin: .miter, miterLimit: 1))
+                            MapPolyline(coordinates: displayExt)
+                                .stroke(PreferencesManager.shared.color(for: selectedObject.trackType).opacity(0.5),
+                                       style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .miter, miterLimit: 1))
+                        }
                     }
                 }
         

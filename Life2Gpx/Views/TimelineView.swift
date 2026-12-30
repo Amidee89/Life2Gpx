@@ -901,11 +901,19 @@ struct TimelineView: View {
     var onRecenter: () -> Void
     var isEditMode: Bool = false
     @Binding var selectedEditItems: Set<UUID>
+    var highlightedObjectID: UUID? = nil
 
     @State private var expandedGroupKeys: Set<String> = []
     @State private var photoSheet: TimelinePhotoSheet?
     @State private var editingTimelineObject: TimelineObject?
     @State private var showingEditSheet = false
+    @State private var midnightEditContext: MidnightEditContext?
+
+    private struct MidnightEditContext: Identifiable {
+        let id = UUID()
+        let timelineObject: TimelineObject
+        let fileDate: Date
+    }
 
     private var normalizedSelectedDate: Date {
         Calendar.current.startOfDay(for: selectedDate)
@@ -928,6 +936,7 @@ struct TimelineView: View {
                     isEditMode: isEditMode,
                     selectedEditItems: $selectedEditItems,
                     expandedGroupKeys: $expandedGroupKeys,
+                    highlightedObjectID: highlightedObjectID,
                     photoStore: photoStore,
                     scenePhase: scenePhase,
                     onRefreshDay: {
@@ -952,7 +961,13 @@ struct TimelineView: View {
                     onOpenPhotoViewer: { photos, initialID in
                         photoSheet = TimelinePhotoSheet(photos: photos, initialPhotoID: initialID)
                     },
-                    onEditVisit: onEditVisit
+                    onEditVisit: onEditVisit,
+                    onEditMidnightProposal: { proposal, targetDate in
+                        midnightEditContext = MidnightEditContext(
+                            timelineObject: proposal.draftTimelineObject,
+                            fileDate: targetDate
+                        )
+                    }
                 )
             )
         }
@@ -1011,6 +1026,22 @@ struct TimelineView: View {
                 }
             }
         }
+        .sheet(item: $midnightEditContext, onDismiss: {
+            midnightEditContext = nil
+        }) { context in
+            EditVisitView(
+                timelineObject: context.timelineObject,
+                fileDate: context.fileDate,
+                navigationTitleText: "Add Midnight Visit",
+                onSave: { _, _ in },
+                customSaveAction: { newWaypoint, _, _ in
+                    GPXManager.shared.addWaypoint(newWaypoint, forDate: context.fileDate) { _ in
+                        dataStore.invalidate(for: context.fileDate)
+                        onRefresh()
+                    }
+                }
+            )
+        }
         .fullScreenCover(item: $photoSheet) { sheet in
             TimelinePhotoViewer(
                 photos: sheet.photos,
@@ -1054,6 +1085,7 @@ struct TimelineDayView: View {
     let isEditMode: Bool
     @Binding var selectedEditItems: Set<UUID>
     @Binding var expandedGroupKeys: Set<String>
+    var highlightedObjectID: UUID? = nil
     let photoStore: TimelinePhotoStore
     let scenePhase: ScenePhase
     let onRefreshDay: () -> Void
@@ -1062,12 +1094,18 @@ struct TimelineDayView: View {
     let onEditObject: (TimelineObject) -> Void
     let onOpenPhotoViewer: ([TimelinePhoto], String) -> Void
     let onEditVisit: ((TimelineObject, Place?, Bool) -> Void)?
+    let onEditMidnightProposal: ((MidnightPlaceProposal, Date) -> Void)?
 
     @State private var activeScrollID: String? = nil
     @State private var scrolledDateKey: String? = nil
     @State private var pendingScrollTarget: String? = nil
     @State private var lastTappedEditItemID: String? = nil
     @State private var visibleIDs: Set<String> = []
+    @State private var activeOverlapPopoverKey: String? = nil
+    @State private var isSplittingOverlapTrack: Bool = false
+    @State private var midnightProposal: MidnightPlaceProposal? = nil
+    @State private var dismissedMidnightDays: Set<String> = []
+    @State private var isAddingMidnightPlace: Bool = false
 
     @AppStorage("timelinePictureDisplayMode") private var timelinePictureDisplayModeRaw: String = SettingsManager.shared.timelinePictureDisplayMode.rawValue
     @AppStorage("activitySummaryVisibility") private var activitySummaryVisibilityRaw: String = SettingsManager.shared.activitySummaryVisibility.rawValue
@@ -1076,6 +1114,8 @@ struct TimelineDayView: View {
     @AppStorage("updatePlaceInformationMode") private var updatePlaceInformationModeRaw: String = SettingsManager.shared.updatePlaceInformationMode.rawValue
     @AppStorage("matchUnknownPlacesMode") private var matchUnknownPlacesModeRaw: String = SettingsManager.shared.matchUnknownPlacesMode.rawValue
     @AppStorage("timelineShowNumberOfPoints") private var timelineShowNumberOfPoints: Bool = SettingsManager.shared.timelineShowNumberOfPoints
+    @AppStorage("showTimelineOverlapWarnings") private var showTimelineOverlapWarnings: Bool = SettingsManager.shared.showTimelineOverlapWarnings
+    @AppStorage("proposeAddMidnightPlace") private var proposeAddMidnightPlace: Bool = SettingsManager.shared.proposeAddMidnightPlace
 
     @State private var useOriginalTimeZoneForDay: Bool = false
     @State private var dayHasDifferentTimeZone: Bool = false
@@ -1284,6 +1324,9 @@ struct TimelineDayView: View {
 
     var body: some View {
         let photoIntervalsByObjectID = isSelectedDay && timelinePictureDisplayMode != .none ? makePhotoIntervalsByObjectID() : [:]
+        let overlapsByItemID: [UUID: TimelineOverlapSummary] = showTimelineOverlapWarnings
+            ? TimelineOverlapDetector.detectOverlaps(in: timelineObjects, timeZone: displayTimeZone)
+            : [:]
 
         ScrollViewReader { proxy in
             VStack(spacing: 0) {
@@ -1332,8 +1375,21 @@ struct TimelineDayView: View {
                                 .listRowSeparator(.hidden)
                                 .id("ActivitySummaryID")
                         }
+                        if proposeAddMidnightPlace,
+                           !isEditMode,
+                           !dismissedMidnightDays.contains(dayKey),
+                           let proposal = midnightProposal {
+                            midnightProposalCard(for: proposal)
+                                .listRowBackground(Color.clear)
+                                .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
+                                .listRowSeparator(.hidden)
+                        }
                         ForEach(displayItems) { displayItem in
-                            rowView(for: displayItem, photoIntervals: photoIntervalsByObjectID)
+                            rowView(
+                                for: displayItem,
+                                photoIntervals: photoIntervalsByObjectID,
+                                overlapsByItemID: overlapsByItemID
+                            )
                         }
                     }
                     .listStyle(PlainListStyle())
@@ -1344,19 +1400,42 @@ struct TimelineDayView: View {
             }
             .onAppear {
                 LogManager.shared.logData(context: "TimelineScroll", content: "[onAppear] TimelineDayView appeared for day \(dayKey)", verbosity: 4)
-                applyScrollPositionForCurrentDay()
+                if let highlightID = highlightedObjectID {
+                    scrollToHighlightedItem(highlightID, with: proxy, animated: false)
+                } else {
+                    applyScrollPositionForCurrentDay()
+                }
                 updateTimeZoneInfo()
+                evaluateMidnightProposal()
             }
             .onChange(of: isSelectedDay) { _, newSelected in
                 if newSelected {
-                    applyScrollPositionForCurrentDay()
+                    if let highlightID = highlightedObjectID {
+                        scrollToHighlightedItem(highlightID, with: proxy, animated: false)
+                    } else {
+                        applyScrollPositionForCurrentDay()
+                    }
                     updateTimeZoneInfo()
+                    evaluateMidnightProposal()
                 }
             }
             .onChange(of: timelineObjects.map { $0.id }) { oldIds, newIds in
                 LogManager.shared.logData(context: "TimelineScroll", content: "[onChange timelineObjects] Day \(dayKey) count: \(oldIds.count) -> \(newIds.count)", verbosity: 4)
-                applyScrollPositionForCurrentDay()
+                if let highlightID = highlightedObjectID {
+                    scrollToHighlightedItem(highlightID, with: proxy, animated: false)
+                } else {
+                    applyScrollPositionForCurrentDay()
+                }
                 updateTimeZoneInfo()
+                evaluateMidnightProposal()
+            }
+            .onChange(of: highlightedObjectID) { _, newHighlightID in
+                if let newHighlightID {
+                    scrollToHighlightedItem(newHighlightID, with: proxy, animated: true)
+                }
+            }
+            .onChange(of: proposeAddMidnightPlace) { _, _ in
+                evaluateMidnightProposal()
             }
             .onChange(of: timelineLocalTimeModeRaw) { _, _ in
                 updateTimeZoneInfo()
@@ -1413,14 +1492,23 @@ struct TimelineDayView: View {
     // MARK: - Row View
 
     @ViewBuilder
-    private func rowView(for displayItem: TimelineDisplayItem, photoIntervals: [UUID: DateInterval]) -> some View {
+    private func rowView(
+        for displayItem: TimelineDisplayItem,
+        photoIntervals: [UUID: DateInterval],
+        overlapsByItemID: [UUID: TimelineOverlapSummary]
+    ) -> some View {
         switch displayItem {
         case .single(let item):
             HStack(spacing: 0) {
                 if isEditMode {
                     editModeSelectionCircle(for: item)
                 }
-                itemRow(item: item, showEdit: !isEditMode, photoInterval: photoIntervals[item.id])
+                itemRow(
+                    item: item,
+                    showEdit: !isEditMode,
+                    photoInterval: photoIntervals[item.id],
+                    overlapSummary: overlapsByItemID[item.id]
+                )
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             .contentShape(Rectangle())
@@ -1440,7 +1528,9 @@ struct TimelineDayView: View {
             .listRowBackground(
                 isEditMode
                     ? (selectedEditItems.contains(item.id) ? Color.blue.opacity(0.15) : Color.clear)
-                    : (item.id == selectedTimelineObjectID || item.selected ? Color.blue.opacity(0.3) : Color.clear)
+                    : (item.id == highlightedObjectID
+                       ? Color.orange.opacity(0.28)
+                       : (item.id == selectedTimelineObjectID || item.selected ? Color.blue.opacity(0.3) : Color.clear))
             )
             .id(displayItem.id)
             .onAppear {
@@ -1457,7 +1547,13 @@ struct TimelineDayView: View {
                 if isEditMode {
                     editModeGroupSelectionCircle(for: items)
                 }
-                groupHeaderRow(groupKey: stableKey, source: source, items: items, isExpanded: isExpanded)
+                groupHeaderRow(
+                    groupKey: stableKey,
+                    source: source,
+                    items: items,
+                    isExpanded: isExpanded,
+                    overlapsByItemID: overlapsByItemID
+                )
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             .contentShape(Rectangle())
@@ -1486,7 +1582,9 @@ struct TimelineDayView: View {
             .listRowBackground(
                 isEditMode
                     ? (items.contains(where: { selectedEditItems.contains($0.id) }) ? Color.blue.opacity(0.15) : Color.clear)
-                    : (items.contains(where: { $0.selected }) ? Color.blue.opacity(0.3) : Color.clear)
+                    : (!isExpanded && highlightedObjectID != nil && items.contains(where: { $0.id == highlightedObjectID })
+                       ? Color.orange.opacity(0.28)
+                       : (items.contains(where: { $0.selected }) ? Color.blue.opacity(0.3) : Color.clear))
             )
             .id(displayItem.id)
             .onAppear {
@@ -1503,7 +1601,12 @@ struct TimelineDayView: View {
                 if isEditMode {
                     editModeSelectionCircle(for: item)
                 }
-                itemRow(item: item, showEdit: !isEditMode, photoInterval: photoIntervals[item.id])
+                itemRow(
+                    item: item,
+                    showEdit: !isEditMode,
+                    photoInterval: photoIntervals[item.id],
+                    overlapSummary: overlapsByItemID[item.id]
+                )
             }
             .padding(.leading, 12)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
@@ -1524,7 +1627,9 @@ struct TimelineDayView: View {
             .listRowBackground(
                 isEditMode
                     ? (selectedEditItems.contains(item.id) ? Color.blue.opacity(0.15) : Color(.secondarySystemBackground))
-                    : (item.id == selectedTimelineObjectID || item.selected ? Color.blue.opacity(0.3) : Color(.secondarySystemBackground))
+                    : (item.id == highlightedObjectID
+                       ? Color.orange.opacity(0.28)
+                       : (item.id == selectedTimelineObjectID || item.selected ? Color.blue.opacity(0.3) : Color(.secondarySystemBackground)))
             )
             .id(displayItem.id)
             .onAppear {
@@ -1541,7 +1646,12 @@ struct TimelineDayView: View {
     // MARK: - Item Row
 
     @ViewBuilder
-    private func itemRow(item: TimelineObject, showEdit: Bool, photoInterval: DateInterval?) -> some View {
+    private func itemRow(
+        item: TimelineObject,
+        showEdit: Bool,
+        photoInterval: DateInterval?,
+        overlapSummary: TimelineOverlapSummary?
+    ) -> some View {
         let photoKey = photoInterval.map { photoCacheKey(for: item, interval: $0) }
 
         VStack(alignment: .leading, spacing: 8) {
@@ -1682,6 +1792,15 @@ struct TimelineDayView: View {
 
                 Spacer()
 
+                if let overlapSummary {
+                    overlapWarningButton(
+                        popoverKey: "item-\(item.id.uuidString)",
+                        headline: overlapSummary.headline,
+                        details: overlapSummary.details,
+                        splitFixes: overlapSummary.splitTrackFixes
+                    )
+                }
+
                 if isSelectedDay && timelinePictureDisplayMode == .small,
                    let photoInterval,
                    let photoKey {
@@ -1770,8 +1889,33 @@ struct TimelineDayView: View {
         groupKey: String,
         source: TimelineGroupSource,
         items: [TimelineObject],
-        isExpanded: Bool
+        isExpanded: Bool,
+        overlapsByItemID: [UUID: TimelineOverlapSummary]
     ) -> some View {
+        let groupOverlapDetails: [TimelineOverlapDetail] = {
+            var seen = Set<String>()
+            var collected: [TimelineOverlapDetail] = []
+            for child in items {
+                if let summary = overlapsByItemID[child.id] {
+                    for detail in summary.details where seen.insert(detail.id).inserted {
+                        collected.append(detail)
+                    }
+                }
+            }
+            return collected
+        }()
+        let groupSplitFixes: [SplitTrackAtVisitsFix] = {
+            var seen = Set<String>()
+            var collected: [SplitTrackAtVisitsFix] = []
+            for child in items {
+                if let summary = overlapsByItemID[child.id] {
+                    for fix in summary.splitTrackFixes where seen.insert(fix.id).inserted {
+                        collected.append(fix)
+                    }
+                }
+            }
+            return collected.sorted { $0.trackStartTimestamp < $1.trackStartTimestamp }
+        }()
         let totalMeters = items.reduce(0) { $0 + $1.meters }
         let totalSteps = items.reduce(0) { $0 + $1.steps }
         let titleText: String = {
@@ -1836,6 +1980,15 @@ struct TimelineDayView: View {
 
             Spacer(minLength: 4)
 
+            if !groupOverlapDetails.isEmpty && !isExpanded {
+                overlapWarningButton(
+                    popoverKey: "group-\(groupKey)",
+                    headline: "Group Contains Overlapping Items",
+                    details: groupOverlapDetails,
+                    splitFixes: groupSplitFixes
+                )
+            }
+
             Button(action: {
                 withAnimation {
                     if expandedGroupKeys.contains(groupKey) {
@@ -1852,6 +2005,326 @@ struct TimelineDayView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(BorderlessButtonStyle())
+        }
+    }
+
+    // MARK: - Highlight Scroll Helper
+
+    private func scrollToHighlightedItem(_ targetID: UUID, with proxy: ScrollViewProxy, animated: Bool) {
+        // If target is inside a collapsed group, expand that group so the item itself is visible & centered.
+        var expandedNow = false
+        for item in displayItems {
+            if case .groupHeader(let stableKey, _, _, let members, let isExpanded) = item,
+               !isExpanded,
+               members.contains(where: { $0.id == targetID }) {
+                expandedGroupKeys.insert(stableKey)
+                expandedNow = true
+            }
+        }
+
+        func performScroll() {
+            let currentDisplayItems = displayItems
+            guard let matched = currentDisplayItems.first(where: { item in
+                switch item {
+                case .single(let obj):
+                    return obj.id == targetID
+                case .groupChild(let obj):
+                    return obj.id == targetID
+                case .groupHeader(_, _, _, let members, let isExpanded):
+                    return !isExpanded && members.contains(where: { $0.id == targetID })
+                }
+            }) else { return }
+
+            if animated {
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    proxy.scrollTo(matched.id, anchor: .center)
+                }
+            } else {
+                proxy.scrollTo(matched.id, anchor: .center)
+            }
+        }
+
+        DispatchQueue.main.async {
+            performScroll()
+        }
+        // Re-apply after initial sheet/List layout (or group expansion) settles so deep items always scroll into view.
+        DispatchQueue.main.asyncAfter(deadline: .now() + (expandedNow ? 0.18 : 0.12)) {
+            performScroll()
+        }
+    }
+
+    // MARK: - Overlap Warning & Midnight Place Proposal Views
+
+    private func overlapWarningButton(
+        popoverKey: String,
+        headline: String,
+        details: [TimelineOverlapDetail],
+        splitFixes: [SplitTrackAtVisitsFix]
+    ) -> some View {
+        let isPresented = Binding<Bool>(
+            get: { activeOverlapPopoverKey == popoverKey },
+            set: { newValue in
+                if newValue {
+                    activeOverlapPopoverKey = popoverKey
+                } else if activeOverlapPopoverKey == popoverKey {
+                    activeOverlapPopoverKey = nil
+                }
+            }
+        )
+
+        return Button(action: {
+            activeOverlapPopoverKey = popoverKey
+        }) {
+            Image(systemName: "exclamationmark.circle.fill")
+                .font(.title3)
+                .foregroundColor(.red)
+                .padding(.horizontal, 2)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(BorderlessButtonStyle())
+        .accessibilityLabel("Temporal overlap warning")
+        .popover(isPresented: isPresented, arrowEdge: .trailing) {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundColor(.red)
+                    Text(headline)
+                        .font(.headline)
+                }
+
+                Divider()
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(details) { detail in
+                            HStack(alignment: .top, spacing: 8) {
+                                Text("•")
+                                    .foregroundColor(.red)
+                                    .bold()
+                                Text(detail.reason)
+                                    .font(.subheadline)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.vertical, 6)
+                            .padding(.horizontal, 10)
+                            .background(Color(.secondarySystemBackground))
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(maxHeight: details.count > 3 ? 250 : nil)
+
+                if !splitFixes.isEmpty {
+                    VStack(spacing: 8) {
+                        ForEach(splitFixes) { fix in
+                            Button(action: {
+                                guard !isSplittingOverlapTrack else { return }
+                                isSplittingOverlapTrack = true
+                                let targetDate = date
+                                Task {
+                                    let ok = await DataCleanupService.shared.splitTrackAtVisits(
+                                        trackStartTimestamp: fix.trackStartTimestamp,
+                                        forDate: targetDate
+                                    )
+                                    await MainActor.run {
+                                        isSplittingOverlapTrack = false
+                                        activeOverlapPopoverKey = nil
+                                        if ok {
+                                            onRefreshDay()
+                                            NotificationCenter.default.post(name: .gpxDataDidChange, object: nil)
+                                        }
+                                    }
+                                }
+                            }) {
+                                HStack(spacing: 6) {
+                                    if isSplittingOverlapTrack {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                            .tint(.white)
+                                    } else {
+                                        Image(systemName: "scissors")
+                                    }
+                                    Text("Split \(fix.trackLabel) at \(fix.visitCount) Visit\(fix.visitCount == 1 ? "" : "s")")
+                                        .font(.subheadline.weight(.semibold))
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.85)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .padding(.horizontal, 12)
+                                .background(Color.accentColor)
+                                .foregroundColor(.white)
+                                .clipShape(RoundedRectangle(cornerRadius: 10))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isSplittingOverlapTrack)
+                        }
+                    }
+                }
+
+                Text(splitFixes.isEmpty
+                     ? "You can resolve overlaps by editing item timestamps, splitting, or merging items."
+                     : "Splits the track cleanly at each visit without losing GPS points (a local backup is saved first).")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 20)
+            .frame(minWidth: 280, idealWidth: 315, maxWidth: 330, alignment: .leading)
+            .presentationCompactAdaptation(.popover)
+        }
+    }
+
+    private func midnightProposalCard(for proposal: MidnightPlaceProposal) -> some View {
+        let firstTimeText = formatDateToHoursMinutes(proposal.firstItemStartDate, timeZone: proposal.timeZone)
+
+        return HStack(spacing: 10) {
+            ZStack {
+                Circle()
+                    .fill(Color.indigo.opacity(0.14))
+                    .frame(width: 34, height: 34)
+                if let icon = proposal.suggestedIcon, !icon.isEmpty {
+                    PlaceIconView(icon: icon, fallbackColor: .indigo)
+                } else {
+                    Image(systemName: "moon.stars.fill")
+                        .font(.subheadline)
+                        .foregroundColor(.indigo)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Missing midnight place")
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.primary)
+
+                if proposal.hasPreviousDayPlace {
+                    let placeLabel = proposal.suggestedPlaceName ?? "previous day's last visit"
+                    Text("Day starts at \(firstTimeText). Add \"\(placeLabel)\" at 00:00?")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text("Day starts at \(firstTimeText). Add a midnight visit at 00:00?")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            if proposal.hasPreviousDayPlace {
+                Button(action: {
+                    guard !isAddingMidnightPlace else { return }
+                    isAddingMidnightPlace = true
+                    GPXManager.shared.addWaypoint(proposal.suggestedWaypoint, forDate: date) { _ in
+                        isAddingMidnightPlace = false
+                        midnightProposal = nil
+                        onRefreshDay()
+                    }
+                }) {
+                    Text("Add")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.indigo)
+                        .foregroundColor(.white)
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(BorderlessButtonStyle())
+                .disabled(isAddingMidnightPlace)
+
+                Button(action: {
+                    onEditMidnightProposal?(proposal, date)
+                }) {
+                    Text("Edit")
+                        .font(.caption.weight(.medium))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .background(Color(.tertiarySystemFill))
+                        .foregroundColor(.primary)
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(BorderlessButtonStyle())
+            } else {
+                Button(action: {
+                    onEditMidnightProposal?(proposal, date)
+                }) {
+                    Text("Add…")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.indigo)
+                        .foregroundColor(.white)
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(BorderlessButtonStyle())
+            }
+
+            Button(action: {
+                withAnimation {
+                    dismissedMidnightDays.insert(dayKey)
+                    midnightProposal = nil
+                }
+            }) {
+                Image(systemName: "xmark")
+                    .font(.caption2.bold())
+                    .foregroundColor(.secondary)
+                    .padding(6)
+                    .background(Color(.tertiarySystemFill))
+                    .clipShape(Circle())
+            }
+            .buttonStyle(BorderlessButtonStyle())
+            .accessibilityLabel("Dismiss midnight place proposal")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(Color.indigo.opacity(0.08))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(Color.indigo.opacity(0.2), lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func evaluateMidnightProposal() {
+        guard proposeAddMidnightPlace,
+              isSelectedDay,
+              !timelineObjects.isEmpty,
+              !dismissedMidnightDays.contains(dayKey) else {
+            midnightProposal = nil
+            return
+        }
+
+        let currentObjects = timelineObjects
+        let targetDate = date
+        let targetKey = dayKey
+
+        guard let prevDay = Calendar.autoupdatingCurrent.date(byAdding: .day, value: -1, to: targetDate) else {
+            midnightProposal = MidnightPlaceProposalHelper.buildProposal(
+                for: targetDate,
+                timelineObjects: currentObjects,
+                previousDayWaypoints: [],
+                places: PlaceManager.shared.getAllPlaces()
+            )
+            return
+        }
+
+        GPXManager.shared.loadFileOffMain(forDate: prevDay) { prevWaypoints, _ in
+            let proposal = MidnightPlaceProposalHelper.buildProposal(
+                for: targetDate,
+                timelineObjects: currentObjects,
+                previousDayWaypoints: prevWaypoints,
+                places: PlaceManager.shared.getAllPlaces()
+            )
+            DispatchQueue.main.async {
+                guard self.dayKey == targetKey else { return }
+                self.midnightProposal = proposal
+            }
         }
     }
 

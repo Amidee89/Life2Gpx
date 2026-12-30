@@ -26,6 +26,7 @@ struct Life2GpxApp: App {
         _ = FileManagerUtil.shared
         _ = PlaceManager.shared
         LocalBackupManager.shared.enforceAllRetentionPolicies()
+        SettingsBackupManager.shared.startObservingChanges()
         CoordinateConverter.restoreLastKnownDeviceLocation(from: CLLocationManager().location?.coordinate)
         LogManager.shared.logData(context: "AppLifecycle", content: "App Initialized.", verbosity: 2)
     }
@@ -83,6 +84,7 @@ struct Life2GpxApp: App {
                 defaults.set(currentTime, forKey: "LastActiveTime")
                 LogManager.shared.logData(context: "AppLifecycle", content: "Saved LastActiveTime: \(currentTime)", verbosity: 3)
                 appDelegate.scheduleBackupTask()
+                SettingsBackupManager.shared.syncSettingsSnapshotIfNeeded()
                 NotificationManager.shared.refreshDailyRecapNotifications()
             @unknown default:
                 LogManager.shared.logData(context: "AppLifecycle", content: "Scene entered unknown state.", verbosity: 2)
@@ -127,4 +129,5 @@ struct Life2GpxApp: App {
 extension Notification.Name {
     static let loadTodayData = Notification.Name("loadTodayData")
     static let gpxDataDidChange = Notification.Name("gpxDataDidChange")
+    static let placesDidChange = Notification.Name("placesDidChange")
 }

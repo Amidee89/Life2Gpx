@@ -180,6 +180,7 @@ class CategorySymbolMapper: ObservableObject {
 
         if userOverrides.isEmpty {
             try? FileManager.default.removeItem(at: userOverridesURL)
+            SettingsBackupManager.shared.scheduleAutoBackupIfNeeded()
             return
         }
 
@@ -188,10 +189,31 @@ class CategorySymbolMapper: ObservableObject {
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             let data = try encoder.encode(userOverrides)
             try data.write(to: userOverridesURL, options: .atomic)
+            SettingsBackupManager.shared.scheduleAutoBackupIfNeeded()
             print("[CategorySymbolMapper] Saved \(userOverrides.count) user icon overrides to \(userOverridesURL.path)")
         } catch {
             print("[CategorySymbolMapper] Failed to save overrides: \(error)")
         }
+    }
+
+    func exportUserOverrides() -> [String: CategoryIconOverride] {
+        return userOverrides
+    }
+
+    func applyUserOverrides(_ overrides: [String: CategoryIconOverride]) {
+        var sanitized: [String: CategoryIconOverride] = [:]
+        for (id, override) in overrides {
+            if let def = defaultMappingsById[id], def != override {
+                sanitized[id] = override
+            } else if defaultMappingsById[id] == nil {
+                sanitized[id] = override
+            }
+        }
+        userOverrides = sanitized
+        let bundleMappings = loadBundleMappings()
+        mappings = Self.mergeOverrides(userOverrides, onto: bundleMappings)
+        buildIndexes()
+        saveUserOverrides()
     }
 
     func resetToDefaults() {
@@ -205,6 +227,7 @@ class CategorySymbolMapper: ObservableObject {
         )
         mappings = bundleMappings
         buildIndexes()
+        SettingsBackupManager.shared.scheduleAutoBackupIfNeeded()
     }
 
     func updateMapping(id: String, sfSymbol: String? = nil, emoji: String? = nil) {

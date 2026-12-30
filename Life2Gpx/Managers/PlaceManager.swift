@@ -97,8 +97,8 @@ class PlaceManager {
         return BoundingRect(
             minLat: max(-90.0, min(90.0, minLat)),
             maxLat: max(-90.0, min(90.0, maxLat)),
-            minLon: max(-180.0, min(180.0, minLon)),
-            maxLon: max(-180.0, min(180.0, maxLon))
+            minLon: minLon,
+            maxLon: maxLon
         )
     }
 
@@ -134,18 +134,17 @@ class PlaceManager {
 
         let minRow = Int(floor(lowLat / gridCellSize))
         let maxRow = Int(floor(highLat / gridCellSize))
-        let minCol = Int(floor(lowLon / gridCellSize))
-        let maxCol = Int(floor(highLon / gridCellSize))
+        let lonIndices = MapGeometryUtils.longitudeGridIndices(minLon: lowLon, maxLon: highLon, cellSize: gridCellSize)
 
-        guard minRow <= maxRow, minCol <= maxCol else { return [] }
+        guard minRow <= maxRow, !lonIndices.isEmpty else { return [] }
         // Guard against pathological OOM spans (e.g., invalid giant radius)
-        guard (maxRow - minRow + 1) * (maxCol - minCol + 1) <= 10_000 else {
-            return [gridCellFor(coordinate: CLLocationCoordinate2D(latitude: (lowLat + highLat) / 2, longitude: (lowLon + highLon) / 2))]
+        guard (maxRow - minRow + 1) * lonIndices.count <= 10_000 else {
+            return [gridCellFor(coordinate: CLLocationCoordinate2D(latitude: (lowLat + highLat) / 2, longitude: MapGeometryUtils.wrapLongitude((lowLon + highLon) / 2)))]
         }
         
         var cells: [GridCell] = []
         for row in minRow...maxRow {
-            for col in minCol...maxCol {
+            for col in lonIndices {
                 cells.append(GridCell(row: row, col: col))
             }
         }
@@ -268,6 +267,7 @@ class PlaceManager {
         do {
             try savePlacesLocked()
             buildGridIndexLocked()
+            postPlacesDidChange(placeIds: [merged.placeId, secondary.placeId])
             return merged
         } catch {
             places = snapshot
@@ -330,10 +330,22 @@ class PlaceManager {
             do {
                 try savePlacesLocked()
                 buildGridIndexLocked()
+                postPlacesDidChange(placeIds: [original.placeId, finalEdited.placeId])
             } catch {
                 places[index] = previous
                 throw error
             }
+        }
+    }
+
+    private func postPlacesDidChange(placeIds: [String]? = nil) {
+        let uniqueIds = placeIds.map { Array(Set($0.filter { !$0.isEmpty })) }
+        DispatchQueue.main.async {
+            var info: [AnyHashable: Any] = [:]
+            if let uniqueIds, !uniqueIds.isEmpty {
+                info["placeIds"] = uniqueIds
+            }
+            NotificationCenter.default.post(name: .placesDidChange, object: nil, userInfo: info.isEmpty ? nil : info)
         }
     }
     
@@ -370,6 +382,7 @@ class PlaceManager {
         do {
             try savePlacesLocked()
             buildGridIndexLocked()
+            postPlacesDidChange(placeIds: [place.placeId])
         } catch {
             places = snapshot
             throw error
@@ -392,6 +405,7 @@ class PlaceManager {
             do {
                 try savePlacesLocked()
                 buildGridIndexLocked()
+                postPlacesDidChange(placeIds: [finalPlace.placeId])
             } catch {
                 places.removeLast()
                 throw error
@@ -410,6 +424,7 @@ class PlaceManager {
         do {
             try savePlacesLocked()
             buildGridIndexLocked()
+            postPlacesDidChange()
         } catch {
             places = snapshot
             throw error
@@ -421,6 +436,7 @@ class PlaceManager {
         defer { lock.unlock() }
         try savePlacesLocked()
         buildGridIndexLocked()
+        postPlacesDidChange()
     }
 
     func findClosePlaces(to coordinate: CLLocationCoordinate2D, limit: Int = SettingsManager.shared.findClosePlacesLimit) -> [Place] {

@@ -118,19 +118,45 @@ func loadTimelineForDate(_ selectedDate: Date, completion: @escaping ([TimelineO
         for track in gpxTracks {
             var steps = 0
             var totalDistanceMeters: Double = 0
-            let allTrackPoints = track.segments.flatMap { $0.points }
-            var trackCoordinates = allTrackPoints.compactMap { pt -> CLLocationCoordinate2D? in
-                guard let lat = pt.latitude, let lon = pt.longitude else { return nil }
-                return CLLocationCoordinate2D(latitude: lat, longitude: lon)
+            var activeDurationSeconds: TimeInterval = 0
+            var segmentCoordinateGroups: [[CLLocationCoordinate2D]] = []
+            var allValidTrackPoints: [GPXTrackPoint] = []
+            var waypoints: [GPXWaypoint] = []
+
+            for trackSegment in track.segments {
+                let segCoords = trackSegment.points.compactMap { pt -> CLLocationCoordinate2D? in
+                    guard let lat = pt.latitude, let lon = pt.longitude else { return nil }
+                    return CLLocationCoordinate2D(latitude: lat, longitude: lon)
+                }
+                if !segCoords.isEmpty {
+                    segmentCoordinateGroups.append(segCoords)
+                }
+
+                for (index, trackPoint) in trackSegment.points.enumerated() {
+                    if trackPoint.latitude != nil && trackPoint.longitude != nil {
+                        allValidTrackPoints.append(trackPoint)
+                    }
+                    if index < trackSegment.points.count - 1 {
+                        totalDistanceMeters += calculateDistance(from: trackPoint, to: trackSegment.points[index + 1])
+                    }
+                    steps += Int(trackPoint.extensions?["Steps"].text ?? "0") ?? 0
+                    waypoints.append(trackPoint)
+                }
+
+                let segTimes = trackSegment.points.compactMap(\.time)
+                if let segStart = segTimes.min(), let segEnd = segTimes.max(), segEnd > segStart {
+                    activeDurationSeconds += segEnd.timeIntervalSince(segStart)
+                }
             }
-            let numberOfPoints = trackCoordinates.count
-            guard numberOfPoints > 0 else { continue }
+
+            let numberOfPoints = allValidTrackPoints.count
+            guard numberOfPoints > 0, !segmentCoordinateGroups.isEmpty else { continue }
 
             var extensionToPrevious: [CLLocationCoordinate2D]? = nil
             var extensionToNext: [CLLocationCoordinate2D]? = nil
             let connectMode = SettingsManager.shared.visuallyConnectTracksMode
 
-            if let firstTrackPoint = allTrackPoints.first,
+            if let firstTrackPoint = allValidTrackPoints.first,
                let firstLat = firstTrackPoint.latitude,
                let firstLon = firstTrackPoint.longitude {
                 if let closestPreviousPoint = findClosestPoint(to: firstTrackPoint, inSorted: allCoordinates, before: true),
@@ -139,14 +165,14 @@ func loadTimelineForDate(_ selectedDate: Date, completion: @escaping ([TimelineO
                     let prevCoord = CLLocationCoordinate2D(latitude: prevLat, longitude: prevLon)
                     let firstCoord = CLLocationCoordinate2D(latitude: firstLat, longitude: firstLon)
                     if connectMode == .solid {
-                        trackCoordinates.insert(prevCoord, at: 0)
+                        segmentCoordinateGroups[0].insert(prevCoord, at: 0)
                     } else if connectMode == .transparent {
                         extensionToPrevious = [prevCoord, firstCoord]
                     }
                 }
             }
 
-            if let lastTrackPoint = allTrackPoints.last,
+            if let lastTrackPoint = allValidTrackPoints.last,
                let lastLat = lastTrackPoint.latitude,
                let lastLon = lastTrackPoint.longitude {
                 if let closestNextPoint = findClosestPoint(to: lastTrackPoint, inSorted: allCoordinates, before: false),
@@ -155,32 +181,23 @@ func loadTimelineForDate(_ selectedDate: Date, completion: @escaping ([TimelineO
                     let lastCoord = CLLocationCoordinate2D(latitude: lastLat, longitude: lastLon)
                     let nextCoord = CLLocationCoordinate2D(latitude: nextLat, longitude: nextLon)
                     if connectMode == .solid {
-                        trackCoordinates.append(nextCoord)
+                        segmentCoordinateGroups[segmentCoordinateGroups.count - 1].append(nextCoord)
                     } else if connectMode == .transparent {
                         extensionToNext = [lastCoord, nextCoord]
                     }
                 }
             }
 
-            let trackStartDate = allTrackPoints.compactMap(\.time).min()
-            let trackEndDate = allTrackPoints.compactMap(\.time).max() ?? trackStartDate
-            var waypoints: [GPXWaypoint] = []
-            for trackSegment in track.segments {
-                for (index, trackPoint) in trackSegment.points.enumerated() {
-                    if index < trackSegment.points.count - 1 {
-                        totalDistanceMeters += calculateDistance(from: trackPoint, to: trackSegment.points[index + 1])
-                    }
-                    steps += Int(trackPoint.extensions?["Steps"].text ?? "0") ?? 0
-                    waypoints.append(trackPoint)
+            let trackStartDate = allValidTrackPoints.compactMap(\.time).min()
+            let trackEndDate = allValidTrackPoints.compactMap(\.time).max() ?? trackStartDate
+            let fallbackDurationSeconds: TimeInterval = {
+                if let start = trackStartDate, let end = trackEndDate {
+                    return max(0, end.timeIntervalSince(start))
                 }
-            }
-            let durationHours: Double
-            if let start = trackStartDate, let end = trackEndDate {
-                durationHours = end.timeIntervalSince(start) / 3600.0
-            } else {
-                durationHours = 0
-            }
-            let rawSpeed = durationHours > 0 ? (totalDistanceMeters / 1000.0) / durationHours : 0
+                return 0
+            }()
+            let effectiveDurationHours = (activeDurationSeconds > 0 ? activeDurationSeconds : fallbackDurationSeconds) / 3600.0
+            let rawSpeed = effectiveDurationHours > 0 ? (totalDistanceMeters / 1000.0) / effectiveDurationHours : 0
             let averageSpeed = rawSpeed.isFinite ? rawSpeed : 0
             let groupInfo = GPXUtils.groupInfo(for: track)
             let rootGroup = groupInfo.flatMap { rootGroups[$0.id] }
@@ -195,7 +212,7 @@ func loadTimelineForDate(_ selectedDate: Date, completion: @escaping ([TimelineO
                 meters: Int(totalDistanceMeters),
                 numberOfPoints: numberOfPoints,
                 averageSpeed: averageSpeed,
-                coordinates: [IdentifiableCoordinates(coordinates: trackCoordinates)],
+                coordinates: segmentCoordinateGroups.map { IdentifiableCoordinates(coordinates: $0) },
                 extensionToPrevious: extensionToPrevious,
                 extensionToNext: extensionToNext,
                 points: waypoints,

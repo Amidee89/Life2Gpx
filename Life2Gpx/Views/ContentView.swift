@@ -27,11 +27,16 @@ struct ContentView: View {
     @State private var selectedTimelineObjectID: UUID?
     @State private var selectedGroupIDs: Set<UUID> = []
     @State private var showSettings = false
+    @State private var showOnboarding = !SettingsManager.shared.hasCompletedOnboarding
+    @AppStorage("disableTracking") private var disableTracking: Bool = SettingsManager.shared.disableTracking
     @State private var showOrganizePrompt = false
     @State private var rootGpxCount = 0
     @State private var groupingMinutes: Double = 0
     @State private var showGroupingSlider = false
     @State private var currentGpxShareURL: URL?
+    @State private var showSharePopover = false
+    @State private var pendingShareURLs: [URL]?
+    @State private var activeShareBundle: ShareActivityItemsBundle?
     @AppStorage("mapPanelHeightProportion") private var mapPanelHeightProportion: Double = -1.0
     @State private var mapPanelHeight: CGFloat?
     @State private var mapPanelDragOffset: CGFloat?
@@ -236,17 +241,38 @@ struct ContentView: View {
                             .disabled(isEditMode)
                             .opacity(isEditMode ? 0.4 : 1)
                             
+                            let canShareAnyData = currentGpxShareURL != nil || !availableDayKeys.isEmpty
                             Button(action: {
-                                shareCurrentGpx()
+                                showSharePopover = true
                             }) {
                                 Image(systemName: "square.and.arrow.up")
                                     .frame(minWidth: 32, minHeight: 32)
                                     .contentShape(Rectangle())
-                                    .foregroundColor(currentGpxShareURL == nil ? .gray : .blue)
+                                    .foregroundColor(!canShareAnyData ? .gray : .blue)
                             }
-                            .disabled(currentGpxShareURL == nil || isEditMode)
+                            .disabled(!canShareAnyData || isEditMode)
                             .opacity(isEditMode ? 0.4 : 1)
-                            .accessibilityLabel(currentGpxShareURL == nil ? "Share GPX unavailable" : "Share GPX")
+                            .accessibilityLabel(canShareAnyData ? "Share timeline" : "Share unavailable")
+                            .popover(isPresented: $showSharePopover, arrowEdge: .top) {
+                                ShareTimelinePopoverView(
+                                    selectedDate: selectedDate,
+                                    minDate: minDate,
+                                    maxDate: maxDate,
+                                    hasCurrentDayData: currentGpxShareURL != nil,
+                                    onExportCompleted: { exportedURLs in
+                                        pendingShareURLs = exportedURLs
+                                        showSharePopover = false
+                                    }
+                                )
+                                .onDisappear {
+                                    if let urls = pendingShareURLs, !urls.isEmpty {
+                                        pendingShareURLs = nil
+                                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                                            activeShareBundle = ShareActivityItemsBundle(urls: urls)
+                                        }
+                                    }
+                                }
+                            }
                             Spacer(minLength: 0)
                         }
                         .padding(.horizontal, 8)
@@ -582,6 +608,19 @@ struct ContentView: View {
                                 finishMapPanelHeightDrag(at: value.location.y, in: geometry)
                             }
                     )
+
+                if !disableTracking && !locationManager.hasBasicLocationPermission {
+                    MissingLocationPermissionBanner(status: locationManager.authorizationStatus) {
+                        if locationManager.authorizationStatus == .notDetermined {
+                            locationManager.requestWhenInUseAuthorization()
+                        } else if let url = URL(string: UIApplication.openSettingsURLString) {
+                            UIApplication.shared.open(url)
+                        }
+                    }
+                    .padding(.top, safeAreaTop + 6)
+                    .zIndex(2)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                }
             }
             .coordinateSpace(name: mapTimelineSplitCoordinateSpace)
             .onReceive(locationManager.$dataHasBeenUpdated) { needsRefresh in
@@ -671,6 +710,16 @@ struct ContentView: View {
         }
         .onChange(of: scenePhase) { oldPhase, newPhase in
             logContentSnapshot("ContentView scene phase \(oldPhase) -> \(newPhase)")
+            if newPhase == .active {
+                locationManager.refreshAuthorizationStatus()
+            }
+        }
+        .fullScreenCover(isPresented: $showOnboarding) {
+            OnboardingView(onFinish: {
+                showOnboarding = false
+                locationManager.refreshAuthorizationStatus()
+            })
+            .environmentObject(locationManager)
         }
         .onReceive(NotificationCenter.default.publisher(for: .gpxDataDidChange)) { _ in
             TimelineDataStore.shared.invalidateAll()
@@ -680,8 +729,12 @@ struct ContentView: View {
             TimelineDataStore.shared.invalidateAll()
             refreshData()
         }) {
-            ManagementView()
+            ManagementView(currentDate: selectedDate)
                 .environmentObject(locationManager)
+        }
+        .onChange(of: selectedEditItems) { _, newSelection in
+            guard isEditMode else { return }
+            syncEditSelectionToMap(newSelection)
         }
         .sheet(item: $bulkApplyContext) { context in
             BulkApplyPlaceView(context: context) { selectedObjects in
@@ -725,6 +778,9 @@ struct ContentView: View {
             Button("Cancel", role: .cancel) { }
         } message: {
             Text("This will permanently delete the selected items. A backup will be created first.")
+        }
+        .sheet(item: $activeShareBundle) { bundle in
+            TimelinePhotoActivityView(items: bundle.urls)
         }
         .sheet(isPresented: $showCalendarPicker) {
             AvailableDaysCalendarSheet(
@@ -1003,18 +1059,41 @@ struct ContentView: View {
     private func recenterOn(coordinates: [CLLocationCoordinate2D], mapSize: CGSize) {
         guard !coordinates.isEmpty else { return }
         let displayCoords = CoordinateConverter.forMapDisplay(coordinates)
-        let centerLat = (displayCoords.map { $0.latitude }.max()! + displayCoords.map { $0.latitude }.min()!) / 2
-        let centerLon = (displayCoords.map { $0.longitude }.max()! + displayCoords.map { $0.longitude }.min()!) / 2
-        let centerCoordinate = CLLocationCoordinate2D(latitude: centerLat, longitude: centerLon)
+
+        if MapGeometryUtils.isHugeGlobalRange(for: displayCoords),
+           let mapRect = MapGeometryUtils.boundingMapRect(for: displayCoords, paddingFactor: 1.25) {
+            cameraPosition = MapCameraPosition.rect(mapRect)
+            LogManager.shared.logData(
+                context: "ContentView",
+                content: "Map recentered using global MKMapRect. coordinateCount=\(coordinates.count), mapSize=\(sizeDescription(mapSize))",
+                verbosity: 5
+            )
+            return
+        }
+
+        guard let baseRegion = MapGeometryUtils.boundingRegion(
+            for: displayCoords,
+            paddingFactor: 1.0,
+            minLatitudeDelta: 0.001,
+            minLongitudeDelta: 0.001,
+            singlePointLatitudeDelta: 0.005,
+            singlePointLongitudeDelta: 0.005
+        ) else { return }
+
         let span = calculateSpan(for: displayCoords, mapSize: mapSize, buttonInset: mapButtonInset)
-        
-        cameraPosition = MapCameraPosition.region(MKCoordinateRegion(center: centerCoordinate, span: span))
+        let safeLatDelta = min(MapGeometryUtils.maxSafeLatitudeDelta, max(0.001, span.latitudeDelta))
+        let safeLonDelta = min(MapGeometryUtils.maxSafeLongitudeDelta, max(0.001, span.longitudeDelta))
+        let maxCenterLat = max(0.0, 90.0 - (safeLatDelta / 2.0) - 0.1)
+        let safeCenterLat = min(maxCenterLat, max(-maxCenterLat, baseRegion.center.latitude))
+        let centerCoordinate = CLLocationCoordinate2D(latitude: safeCenterLat, longitude: baseRegion.center.longitude)
+        let safeSpan = MKCoordinateSpan(latitudeDelta: safeLatDelta, longitudeDelta: safeLonDelta)
+
+        cameraPosition = MapCameraPosition.region(MKCoordinateRegion(center: centerCoordinate, span: safeSpan))
         LogManager.shared.logData(
             context: "ContentView",
-            content: "Map recentered. coordinateCount=\(coordinates.count), center=(\(centerCoordinate.latitude),\(centerCoordinate.longitude)), span=(\(span.latitudeDelta),\(span.longitudeDelta)), mapSize=\(sizeDescription(mapSize))",
+            content: "Map recentered. coordinateCount=\(coordinates.count), center=(\(centerCoordinate.latitude),\(centerCoordinate.longitude)), span=(\(safeSpan.latitudeDelta),\(safeSpan.longitudeDelta)), mapSize=\(sizeDescription(mapSize))",
             verbosity: 5
         )
-        
     }
 
     
@@ -1148,35 +1227,6 @@ struct ContentView: View {
         centerAllData()
     }
     
-    private func shareCurrentGpx() {
-        guard let currentGpxShareURL else {
-            return
-        }
-
-        presentShareSheet(for: currentGpxShareURL)
-    }
-
-    private func presentShareSheet(for fileURL: URL) {
-        guard let presenter = topViewController() else {
-            return
-        }
-
-        let controller = UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
-
-        if let popover = controller.popoverPresentationController {
-            popover.sourceView = presenter.view
-            popover.sourceRect = CGRect(
-                x: presenter.view.bounds.midX,
-                y: presenter.view.bounds.midY,
-                width: 1,
-                height: 1
-            )
-            popover.permittedArrowDirections = []
-        }
-
-        presenter.present(controller, animated: true)
-    }
-
     private func checkForRootGpxFiles() {
         guard SettingsManager.shared.askToOrganizeGpxFiles else { return }
         let files = FileManagerUtil.shared.gpxFilesInRoot()
@@ -1301,6 +1351,9 @@ struct ContentView: View {
                 selectedEditItems.removeAll()
                 selectedTimelineObjectID = nil
                 selectedGroupIDs = []
+                for idx in timelineObjects.indices {
+                    timelineObjects[idx].selected = false
+                }
             }
         }
     }
@@ -1308,6 +1361,33 @@ struct ContentView: View {
     private func exitEditMode() {
         isEditMode = false
         selectedEditItems.removeAll()
+        selectedTimelineObjectID = nil
+        selectedGroupIDs = []
+        for idx in timelineObjects.indices {
+            timelineObjects[idx].selected = false
+        }
+    }
+
+    private func syncEditSelectionToMap(_ selection: Set<UUID>) {
+        selectedTimelineObjectID = nil
+        selectedGroupIDs = selection
+        for idx in timelineObjects.indices {
+            timelineObjects[idx].selected = selection.contains(timelineObjects[idx].id)
+        }
+
+        if selection.isEmpty {
+            centerAllData()
+            return
+        }
+
+        let allCoordinates = timelineObjects
+            .filter { selection.contains($0.id) }
+            .flatMap { $0.identifiableCoordinates.flatMap { $0.coordinates } }
+        if !allCoordinates.isEmpty {
+            withAnimation(.easeInOut(duration: 0.4)) {
+                recenterOn(coordinates: allCoordinates, mapSize: lastMapSize)
+            }
+        }
     }
 
     private func performBulkDelete() {
@@ -1565,37 +1645,6 @@ private struct MapTimelineHandleView: View {
     }
 }
 
-private func topViewController(base: UIViewController? = nil) -> UIViewController? {
-    let rootController: UIViewController? = {
-        if let base = base {
-            return base
-        }
-
-        let windowScene = UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .first { $0.activationState == .foregroundActive || $0.activationState == .foregroundInactive }
-
-        return windowScene?
-            .windows
-            .first(where: \.isKeyWindow)?
-            .rootViewController
-    }()
-
-    if let navigationController = rootController as? UINavigationController {
-        return topViewController(base: navigationController.visibleViewController)
-    }
-
-    if let tabBarController = rootController as? UITabBarController {
-        return topViewController(base: tabBarController.selectedViewController)
-    }
-
-    if let presentedViewController = rootController?.presentedViewController {
-        return topViewController(base: presentedViewController)
-    }
-
-    return rootController
-}
-
 public func formatDateToHoursMinutes(_ date: Date, timeZone: TimeZone = .current) -> String {
     let formatter = DateFormatter()
     formatter.dateFormat = "HH:mm"
@@ -1604,15 +1653,19 @@ public func formatDateToHoursMinutes(_ date: Date, timeZone: TimeZone = .current
 }
 
 public func calculateSpan(for coordinates: [CLLocationCoordinate2D], mapSize: CGSize = .zero, buttonInset: CGFloat = 0) -> MKCoordinateSpan {
-    guard !coordinates.isEmpty else { return MKCoordinateSpan(latitudeDelta: 0.05, longitudeDelta: 0.05) }
+    guard let baseRegion = MapGeometryUtils.boundingRegion(
+        for: coordinates,
+        paddingFactor: 1.0,
+        minLatitudeDelta: 0.001,
+        minLongitudeDelta: 0.001,
+        singlePointLatitudeDelta: 0.005,
+        singlePointLongitudeDelta: 0.005
+    ) else {
+        return MKCoordinateSpan(latitudeDelta: 0.05, longitudeDelta: 0.05)
+    }
 
-    let maxLat = coordinates.map { $0.latitude }.max()!
-    let minLat = coordinates.map { $0.latitude }.min()!
-    let maxLon = coordinates.map { $0.longitude }.max()!
-    let minLon = coordinates.map { $0.longitude }.min()!
-
-    let rawLatDelta = max(maxLat - minLat, 0.001)
-    let rawLonDelta = max(maxLon - minLon, 0.001)
+    let rawLatDelta = max(baseRegion.span.latitudeDelta, 0.001)
+    let rawLonDelta = max(baseRegion.span.longitudeDelta, 0.001)
 
     // If we know the map size, scale to account for button insets on all edges
     if mapSize.width > 0, mapSize.height > 0, buttonInset > 0 {
@@ -1644,15 +1697,15 @@ public func calculateSpan(for coordinates: [CLLocationCoordinate2D], mapSize: CG
         let lonScale = mapSize.width / usableWidth
         let latScale = mapSize.height / usableHeight
         return MKCoordinateSpan(
-            latitudeDelta: min(180.0, rawLatDelta * latScale * mapAutoZoomPaddingFactor),
-            longitudeDelta: min(360.0, rawLonDelta * lonScale * mapAutoZoomPaddingFactor)
+            latitudeDelta: min(MapGeometryUtils.maxSafeLatitudeDelta, rawLatDelta * latScale * mapAutoZoomPaddingFactor),
+            longitudeDelta: min(MapGeometryUtils.maxSafeLongitudeDelta, rawLonDelta * lonScale * mapAutoZoomPaddingFactor)
         )
     }
 
     // Fallback: uniform padding
     return MKCoordinateSpan(
-        latitudeDelta: min(180.0, rawLatDelta * mapSelectionPaddingFactor),
-        longitudeDelta: min(360.0, rawLonDelta * mapSelectionPaddingFactor)
+        latitudeDelta: min(MapGeometryUtils.maxSafeLatitudeDelta, rawLatDelta * mapSelectionPaddingFactor),
+        longitudeDelta: min(MapGeometryUtils.maxSafeLongitudeDelta, rawLonDelta * mapSelectionPaddingFactor)
     )
 }
 

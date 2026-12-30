@@ -1,5 +1,6 @@
 import SwiftUI
 import CoreLocation
+import UniformTypeIdentifiers
 
 private let importBatchSize = 50
 
@@ -106,6 +107,8 @@ struct ImportPlacesView: View {
     @State private var overwriteExistingMetadata = false
     @State private var duplicateDistanceThreshold: Double = 20
     @State private var mergeMetadata = true
+    @State private var showingFileImporter = false
+    @State private var importedFileBanner: String?
     
     enum RadiusHandlingOption: String, CaseIterable, Sendable {
         case smaller = "Keep Smaller"
@@ -130,6 +133,21 @@ struct ImportPlacesView: View {
                         Text(error)
                             .foregroundStyle(.red)
                     }
+                }
+
+                Section {
+                    Button(action: {
+                        showingFileImporter = true
+                    }) {
+                        Label("Select Places JSON from Files…", systemImage: "doc.badge.plus")
+                    }
+                    if let importedFileBanner {
+                        Text(importedFileBanner)
+                            .font(.caption)
+                            .foregroundStyle(.green)
+                    }
+                } footer: {
+                    Text("Import places JSON files shared from Life2Gpx directly from Files, AirDrop, or Downloads.")
                 }
                 
                 if arcBackupCount == 0 && life2GpxFileCount.files == 0 {
@@ -226,6 +244,77 @@ struct ImportPlacesView: View {
                 await scanForImportFiles()
             }
         }
+        .fileImporter(
+            isPresented: $showingFileImporter,
+            allowedContentTypes: [.json],
+            allowsMultipleSelection: true
+        ) { result in
+            switch result {
+            case .success(let urls):
+                stagePickedPlaceFiles(urls)
+            case .failure(let error):
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func stagePickedPlaceFiles(_ urls: [URL]) {
+        let fileManager = FileManager.default
+        let docs = fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let importFolder = docs.appendingPathComponent("Import", isDirectory: true)
+        try? fileManager.createDirectory(at: importFolder, withIntermediateDirectories: true)
+
+        var stagedFiles = 0
+        var stagedPlaces = 0
+        var firstError: String?
+
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+
+        for url in urls {
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer {
+                if accessed { url.stopAccessingSecurityScopedResource() }
+            }
+
+            do {
+                let data = try Data(contentsOf: url)
+                let decodedPlaces: [Place]
+                if let array = try? decoder.decode([Place].self, from: data) {
+                    decodedPlaces = array
+                } else if let single = try? decoder.decode(Place.self, from: data) {
+                    decodedPlaces = [single]
+                } else {
+                    throw NSError(
+                        domain: "ImportPlacesView",
+                        code: 1,
+                        userInfo: [NSLocalizedDescriptionKey: "\"\(url.lastPathComponent)\" is not a valid Life2Gpx Places JSON file."]
+                    )
+                }
+
+                let normalizedData = try DataAnonymizer.encodePlacesJSON(decodedPlaces)
+                var destURL = importFolder.appendingPathComponent(url.lastPathComponent)
+                if fileManager.fileExists(atPath: destURL.path) {
+                    let base = destURL.deletingPathExtension().lastPathComponent
+                    destURL = importFolder.appendingPathComponent("\(base)-\(Int(Date().timeIntervalSince1970)).json")
+                }
+                try normalizedData.write(to: destURL, options: .atomic)
+                stagedFiles += 1
+                stagedPlaces += decodedPlaces.count
+            } catch {
+                if firstError == nil { firstError = error.localizedDescription }
+            }
+        }
+
+        if stagedFiles > 0 {
+            errorMessage = nil
+            importedFileBanner = "Added \(stagedFiles) file\(stagedFiles == 1 ? "" : "s") (\(stagedPlaces) place\(stagedPlaces == 1 ? "" : "s")) to Import. Tap \"Import Life2Gpx Files\" below to import."
+            Task {
+                await scanForImportFiles()
+            }
+        } else if let firstError {
+            errorMessage = firstError
+        }
     }
     
     private var clampedDistanceThreshold: Double {
@@ -319,6 +408,7 @@ struct ImportPlacesView: View {
                                                            options: [.skipsHiddenFiles])
         
         let jsonFiles = fileUrls.filter { $0.pathExtension.lowercased() == "json" }
+        var validPlaceFileCount = 0
         var totalPlaces = 0
         
         for fileUrl in jsonFiles {
@@ -326,12 +416,13 @@ struct ImportPlacesView: View {
                 let decoder = JSONDecoder()
                 decoder.keyDecodingStrategy = .convertFromSnakeCase
                 if let places = try? decoder.decode([Place].self, from: data) {
+                    validPlaceFileCount += 1
                     totalPlaces += places.count
                 }
             }
         }
         
-        return (jsonFiles.count, totalPlaces)
+        return (validPlaceFileCount, totalPlaces)
     }
     
     private func createImportOptions() -> ImportOptions {

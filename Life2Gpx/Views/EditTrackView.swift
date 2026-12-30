@@ -487,17 +487,11 @@ struct EditTrackView: View {
             .errorBanner(isPresented: $showLocalSaveError, message: localSaveErrorMessage)
             .onAppear {
                 let coordinates = CoordinateConverter.forMapDisplay(workingCopy.identifiableCoordinates.flatMap { $0.coordinates })
-                if !coordinates.isEmpty {
-                    let span = calculateSpan(for: coordinates)
-                    let minLat = coordinates.map(\.latitude).min()!
-                    let maxLat = coordinates.map(\.latitude).max()!
-                    let minLon = coordinates.map(\.longitude).min()!
-                    let maxLon = coordinates.map(\.longitude).max()!
-                    let center = CLLocationCoordinate2D(latitude: (minLat + maxLat) / 2, longitude: (minLon + maxLon) / 2)
-                    cameraPosition = .region(MKCoordinateRegion(
-                        center: center,
-                        span: span
-                    ))
+                if MapGeometryUtils.isHugeGlobalRange(for: coordinates),
+                   let mapRect = MapGeometryUtils.boundingMapRect(for: coordinates, paddingFactor: 1.25) {
+                    cameraPosition = .rect(mapRect)
+                } else if let region = MapGeometryUtils.boundingRegion(for: coordinates, paddingFactor: 1.2, minLatitudeDelta: 0.002, minLongitudeDelta: 0.002) {
+                    cameraPosition = .region(region)
                 }
             }
             .onChange(of: shouldUpdateCamera) {
@@ -773,15 +767,18 @@ struct EditTrackView: View {
                             point.latitude != nil && point.longitude != nil ?
                                 CLLocationCoordinate2D(latitude: point.latitude!, longitude: point.longitude!) : nil
                         })
-                        MapPolyline(coordinates: coordinates)
-                            .stroke(.white,
-                                   style: StrokeStyle(lineWidth: 11, lineCap: .round, lineJoin: .miter, miterLimit: 1))
-                        MapPolyline(coordinates: coordinates)
-                            .stroke(.black,
-                                   style: StrokeStyle(lineWidth: 8, lineCap: .round, lineJoin: .miter, miterLimit: 1))
-                        MapPolyline(coordinates: coordinates)
-                            .stroke(PreferencesManager.shared.color(for: workingCopy.trackType),
-                                   style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .miter, miterLimit: 1))
+                        let splitChunks = MapGeometryUtils.splitAntimeridianPolyline(coordinates)
+                        ForEach(Array(splitChunks.enumerated()), id: \.offset) { _, chunk in
+                            MapPolyline(coordinates: chunk)
+                                .stroke(.white,
+                                       style: StrokeStyle(lineWidth: 11, lineCap: .round, lineJoin: .miter, miterLimit: 1))
+                            MapPolyline(coordinates: chunk)
+                                .stroke(.black,
+                                       style: StrokeStyle(lineWidth: 8, lineCap: .round, lineJoin: .miter, miterLimit: 1))
+                            MapPolyline(coordinates: chunk)
+                                .stroke(PreferencesManager.shared.color(for: workingCopy.trackType),
+                                       style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .miter, miterLimit: 1))
+                        }
                         
                         ForEach(segment.points.indices, id: \.self) { index in
                             let point = segment.points[index]
@@ -893,29 +890,15 @@ struct EditTrackView: View {
     }
     
     private func calculateSpan(for coordinates: [CLLocationCoordinate2D], withPadding: Double = 1.0) -> MKCoordinateSpan {
-        guard !coordinates.isEmpty else { return MKCoordinateSpan(latitudeDelta: 0.01, longitudeDelta: 0.01) }
-        
-        var minLat = coordinates[0].latitude
-        var maxLat = coordinates[0].latitude
-        var minLon = coordinates[0].longitude
-        var maxLon = coordinates[0].longitude
-        
-        for coordinate in coordinates {
-            minLat = min(minLat, coordinate.latitude)
-            maxLat = max(maxLat, coordinate.latitude)
-            minLon = min(minLon, coordinate.longitude)
-            maxLon = max(maxLon, coordinate.longitude)
+        if let region = MapGeometryUtils.boundingRegion(
+            for: coordinates,
+            paddingFactor: withPadding,
+            minLatitudeDelta: 0.002,
+            minLongitudeDelta: 0.002
+        ) {
+            return region.span
         }
-        
-        let latDelta = (maxLat - minLat) * withPadding
-        let lonDelta = (maxLon - minLon) * withPadding
-        
-        let minDelta = 0.002 
-
-        return MKCoordinateSpan(
-            latitudeDelta: max(latDelta, minDelta),
-            longitudeDelta: max(lonDelta, minDelta)
-        )
+        return MKCoordinateSpan(latitudeDelta: 0.01, longitudeDelta: 0.01)
     }
     
     private func appendTrackPoint(at coordinate: CLLocationCoordinate2D) {

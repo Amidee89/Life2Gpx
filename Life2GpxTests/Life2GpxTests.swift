@@ -124,7 +124,15 @@ final class Life2GpxTests: XCTestCase {
     }
 
     func testNotifyOfSavedUnknownTrackTypesDefault() {
-        XCTAssertTrue(SettingsManager.shared.notifyOfSavedUnknownTrackTypes)
+        let key = "notifyOfSavedUnknownTrackTypes"
+        let existing = UserDefaults.standard.object(forKey: key)
+        UserDefaults.standard.removeObject(forKey: key)
+        defer {
+            if let existing {
+                UserDefaults.standard.set(existing, forKey: key)
+            }
+        }
+        XCTAssertFalse(SettingsManager.shared.notifyOfSavedUnknownTrackTypes)
     }
 
     func testNotificationManagerIsUnknownTrack() {
@@ -3710,6 +3718,732 @@ final class Life2GpxTests: XCTestCase {
         XCTAssertEqual(decoded.totalDistanceMetersToday, snap.totalDistanceMetersToday)
         XCTAssertEqual(decoded.topActivities, snap.topActivities)
         XCTAssertEqual(decoded.generatedAt.timeIntervalSince1970, snap.generatedAt.timeIntervalSince1970, accuracy: 0.001)
+    }
+
+    // MARK: - 1.0 Release Feature Tests
+
+    func testTimelineOverlapDetectorAndMidnightPlaceProposal() throws {
+        let base = try XCTUnwrap(ArcDateHelper.parseISO8601("2026-06-15T08:00:00Z"))
+        let utc = TimeZone(secondsFromGMT: 0)!
+
+        // 1. Overlapping tracks (08:00-08:30 and 08:20-08:45) + visit inside track (08:10) + duplicate visits (09:00)
+        let trk1 = TimelineObject(
+            type: .track,
+            startDate: base,
+            endDate: base.addingTimeInterval(1800),
+            trackType: "walking",
+            coordinates: []
+        )
+        let visitInside = TimelineObject(
+            type: .waypoint,
+            startDate: base.addingTimeInterval(600),
+            endDate: base.addingTimeInterval(1200),
+            name: "Cafe",
+            coordinates: []
+        )
+        let trk2 = TimelineObject(
+            type: .track,
+            startDate: base.addingTimeInterval(1200),
+            endDate: base.addingTimeInterval(2700),
+            trackType: "cycling",
+            coordinates: []
+        )
+        let dupA = TimelineObject(
+            type: .waypoint,
+            startDate: base.addingTimeInterval(3600),
+            endDate: base.addingTimeInterval(3600),
+            name: "Office A",
+            coordinates: []
+        )
+        let dupB = TimelineObject(
+            type: .waypoint,
+            startDate: base.addingTimeInterval(3600.2),
+            endDate: base.addingTimeInterval(4000),
+            name: "Office B",
+            coordinates: []
+        )
+        // Contiguous non-overlapping track right after dupB (should NOT flag)
+        let cleanTrack = TimelineObject(
+            type: .track,
+            startDate: base.addingTimeInterval(4000),
+            endDate: base.addingTimeInterval(4600),
+            trackType: "walking",
+            coordinates: []
+        )
+
+        let overlaps = TimelineOverlapDetector.detectOverlaps(
+            in: [trk1, visitInside, trk2, dupA, dupB, cleanTrack],
+            timeZone: utc
+        )
+        XCTAssertNotNil(overlaps[trk1.id], "Track 1 overlaps Track 2 and spans over Cafe")
+        XCTAssertNotNil(overlaps[trk2.id], "Track 2 overlaps Track 1")
+        XCTAssertNotNil(overlaps[visitInside.id], "Visit inside Track 1 must be flagged")
+        XCTAssertEqual(overlaps[trk1.id]?.splitTrackFixes.first?.visitCount, 1, "Spanning track popover must offer Split Track at 1 Visit")
+        XCTAssertEqual(overlaps[visitInside.id]?.splitTrackFixes.first?.visitCount, 1, "Spanned visit popover must also offer Split Track fix")
+        XCTAssertNotNil(overlaps[dupA.id], "Duplicate-timestamp visit A must be flagged")
+        XCTAssertNotNil(overlaps[dupB.id], "Duplicate-timestamp visit B must be flagged")
+        XCTAssertNil(overlaps[cleanTrack.id], "Non-overlapping track must not be flagged")
+
+        // 2. Midnight Place Proposal: day starts at 13:48 UTC, previous day ends at "Casa"
+        var utcCal = Calendar(identifier: .gregorian)
+        utcCal.timeZone = utc
+        let dayDate = try XCTUnwrap(ArcDateHelper.parseISO8601("2020-10-14T12:00:00Z"))
+        let firstLateStart = try XCTUnwrap(ArcDateHelper.parseISO8601("2020-10-14T13:48:00Z"))
+
+        let lateWP = GPXWaypoint(latitude: 46.695, longitude: 9.440)
+        lateWP.time = firstLateStart
+        lateWP.name = "Thusis"
+        GPXUtils.updateExtension(for: lateWP, with: [GPXExtensionKey.timezoneOffset.rawValue: "0"])
+        let lateObj = TimelineObject(
+            type: .waypoint,
+            startDate: firstLateStart,
+            endDate: firstLateStart,
+            name: "Thusis",
+            coordinates: [IdentifiableCoordinates(coordinates: [CLLocationCoordinate2D(latitude: 46.695, longitude: 9.440)])],
+            points: [lateWP]
+        )
+
+        let prevCasa = GPXWaypoint(latitude: 45.4642, longitude: 9.1900)
+        prevCasa.time = try XCTUnwrap(ArcDateHelper.parseISO8601("2020-10-13T20:15:00Z"))
+        prevCasa.name = "Casa"
+        GPXUtils.updateExtension(for: prevCasa, with: [
+            GPXExtensionKey.placeId.rawValue: "place-casa",
+            GPXExtensionKey.steps.rawValue: "987",
+            GPXExtensionKey.timezoneOffset.rawValue: "0",
+            GPXExtensionKey.groupId.rawValue: "old-grp"
+        ])
+        let casaPlace = Place(
+            placeId: "place-casa",
+            name: "Casa",
+            center: Center(latitude: 45.4642, longitude: 9.1900),
+            radius: 50,
+            secondsFromGMT: 0,
+            customIcon: "house.fill"
+        )
+
+        let proposal = try XCTUnwrap(MidnightPlaceProposalHelper.buildProposal(
+            for: dayDate,
+            timelineObjects: [lateObj],
+            previousDayWaypoints: [prevCasa],
+            places: [casaPlace],
+            calendar: utcCal
+        ))
+        XCTAssertTrue(proposal.hasPreviousDayPlace)
+        XCTAssertEqual(proposal.suggestedPlaceName, "Casa")
+        XCTAssertEqual(proposal.suggestedIcon, "house.fill")
+        XCTAssertEqual(proposal.suggestedWaypoint.extensions?[GPXExtensionKey.steps.rawValue].text, "0")
+        XCTAssertNil(GPXUtils.groupInfo(for: proposal.suggestedWaypoint), "Yesterday's GroupId must be stripped")
+        XCTAssertEqual(
+            proposal.midnightDate.timeIntervalSince1970,
+            try XCTUnwrap(ArcDateHelper.parseISO8601("2020-10-14T00:00:00Z")).timeIntervalSince1970,
+            accuracy: 1.0
+        )
+
+        // Day already anchored at 00:02 must NOT propose
+        let anchoredStart = try XCTUnwrap(ArcDateHelper.parseISO8601("2020-10-14T00:02:00Z"))
+        let anchoredObj = TimelineObject(type: .waypoint, startDate: anchoredStart, endDate: anchoredStart, name: "Casa", coordinates: [])
+        XCTAssertNil(MidnightPlaceProposalHelper.buildProposal(
+            for: dayDate,
+            timelineObjects: [anchoredObj, lateObj],
+            previousDayWaypoints: [prevCasa],
+            places: [casaPlace],
+            calendar: utcCal
+        ))
+    }
+
+    func testSettingsJSONBackupRoundTripPortableAPIKeysAndNoDeadlock() throws {
+        let settings = SettingsManager.shared
+        let originalRadius = settings.defaultNewPlaceRadius
+        let originalOverlapWarn = settings.showTimelineOverlapWarnings
+        let originalMidnight = settings.proposeAddMidnightPlace
+        let originalGoogleKey = settings.apiKey(for: .google)
+
+        defer {
+            settings.defaultNewPlaceRadius = originalRadius
+            settings.showTimelineOverlapWarnings = originalOverlapWarn
+            settings.proposeAddMidnightPlace = originalMidnight
+            settings.setApiKey(originalGoogleKey, for: .google)
+        }
+
+        let sentinelSecret = "PORTABLE_BACKUP_API_KEY_998877"
+        settings.setApiKey(sentinelSecret, for: .google)
+        settings.defaultNewPlaceRadius = 170
+        settings.showTimelineOverlapWarnings = false
+        settings.proposeAddMidnightPlace = false
+
+        // 1. Portable backup bundle INCLUDES API keys by default
+        let portableBundle = SettingsBackupManager.shared.buildCurrentBundle(settings: settings, includeAPIKeys: true)
+        let portableData = try SettingsBackupManager.shared.encodeBundle(portableBundle)
+        let portableJson = try XCTUnwrap(String(data: portableData, encoding: .utf8))
+        XCTAssertTrue(portableJson.contains(sentinelSecret), "Portable settings backup must include API keys")
+        XCTAssertEqual(portableBundle.apiKeys?[PlaceProvider.google.rawValue], sentinelSecret)
+
+        // 2. Redacted share bundle EXCLUDES API keys when includeAPIKeys == false
+        let redactedBundle = SettingsBackupManager.shared.buildCurrentBundle(settings: settings, includeAPIKeys: false)
+        let redactedData = try SettingsBackupManager.shared.encodeBundle(redactedBundle)
+        let redactedJson = try XCTUnwrap(String(data: redactedData, encoding: .utf8))
+        XCTAssertFalse(redactedJson.contains(sentinelSecret), "Redacted share export must exclude API keys")
+
+        // 3. Re-entrant/sync backup save must never deadlock on ioQueue
+        SettingsBackupManager.shared.syncSettingsSnapshotNow()
+
+        // 4. Mutate live settings + wipe API key, then restore portable bundle
+        settings.defaultNewPlaceRadius = 40
+        settings.showTimelineOverlapWarnings = true
+        settings.proposeAddMidnightPlace = true
+        settings.setApiKey("", for: .google)
+
+        let decoded = try SettingsBackupManager.shared.decodeBundle(from: portableData)
+        let importSelection = SettingsImportSelection(
+            appSettings: true,
+            gpxExportSettings: true,
+            trackTypes: false,
+            activityRules: false,
+            categoryIconOverrides: false,
+            apiKeys: true
+        )
+        _ = SettingsBackupManager.shared.applyBundle(decoded, selection: importSelection, settings: settings)
+
+        XCTAssertEqual(settings.defaultNewPlaceRadius, 170)
+        XCTAssertFalse(settings.showTimelineOverlapWarnings)
+        XCTAssertFalse(settings.proposeAddMidnightPlace)
+        XCTAssertEqual(settings.apiKey(for: .google), sentinelSecret, "Portable settings import must restore API keys")
+    }
+
+    func testDataAnonymizerGPXAndPlacesAndPDFGeneration() async throws {
+        let base = try XCTUnwrap(ArcDateHelper.parseISO8601("2026-05-10T08:00:00Z"))
+        let wp1 = GPXWaypoint(latitude: 45.4642, longitude: 9.1900)
+        wp1.time = base
+        wp1.name = "My Private Home"
+        wp1.comment = "Secret home note"
+        GPXUtils.updateExtension(for: wp1, with: [
+            GPXExtensionKey.placeId.rawValue: "home-uuid",
+            GPXExtensionKey.address.rawValue: "Via Roma 1, Milano",
+            GPXExtensionKey.googlePlacesId.rawValue: "ChIJ12345",
+            GPXExtensionKey.timezoneOffset.rawValue: "7200",
+            GPXExtensionKey.steps.rawValue: "120"
+        ])
+        GPXUtils.setGroup(id: "grp-1", name: "Morning Commute", for: wp1)
+
+        let trk = GPXTrack()
+        trk.type = "cycling"
+        trk.name = "Secret Route"
+        let seg = GPXTrackSegment()
+        let p1 = GPXTrackPoint(latitude: 45.4642, longitude: 9.1900)
+        p1.time = base.addingTimeInterval(600)
+        GPXUtils.updateExtension(for: p1, with: [GPXExtensionKey.timezoneOffset.rawValue: "7200"])
+        let p2 = GPXTrackPoint(latitude: 45.4750, longitude: 9.2050)
+        p2.time = base.addingTimeInterval(1200)
+        GPXUtils.updateExtension(for: p2, with: [GPXExtensionKey.timezoneOffset.rawValue: "7200"])
+        seg.add(trackpoints: [p1, p2])
+        trk.add(trackSegment: seg)
+        GPXUtils.setGroup(id: "grp-1", name: "Morning Commute", for: trk)
+
+        let rootGroups = ["grp-1": GPXGroupDefinition(id: "grp-1", name: "Morning Commute", icon: "bicycle")]
+
+        let vector = CoordinateShiftVector(deltaLat: -52.5, deltaLon: -145.25)
+        let anonymizer = DataAnonymizer(shiftVector: vector)
+        let anon = anonymizer.anonymizeGPX(waypoints: [wp1], tracks: [trk], rootGroups: rootGroups)
+
+        XCTAssertEqual(anon.waypoints.count, 1)
+        XCTAssertEqual(anon.waypoints[0].name, "Place 1")
+        XCTAssertNil(anon.waypoints[0].comment)
+        XCTAssertNil(anon.waypoints[0].extensions?[GPXExtensionKey.address.rawValue].text)
+        XCTAssertNil(anon.waypoints[0].extensions?[GPXExtensionKey.googlePlacesId.rawValue].text)
+        XCTAssertEqual(anon.waypoints[0].extensions?[GPXExtensionKey.timezoneOffset.rawValue].text, "0")
+        XCTAssertEqual(anon.waypoints[0].latitude ?? 0, 45.4642 - 52.5, accuracy: 1e-5)
+        XCTAssertEqual(anon.waypoints[0].longitude ?? 0, MapGeometryUtils.wrapLongitude(9.1900 - 145.25), accuracy: 1e-5)
+        XCTAssertEqual(anon.rootGroups["grp-1"]?.name, "Group 1")
+        XCTAssertNil(anon.tracks[0].name)
+        XCTAssertEqual(anon.tracks[0].type, "cycling")
+        XCTAssertEqual(anon.tracks[0].segments[0].points[0].extensions?[GPXExtensionKey.timezoneOffset.rawValue].text, "0")
+
+        // Places anonymization + ImportPlacesView JSON compatibility
+        let secretPlace = Place(
+            placeId: "secret-id",
+            name: "Secret HQ",
+            center: Center(latitude: 45.4642, longitude: 9.1900),
+            radius: 60,
+            streetAddress: "123 Secret St",
+            secondsFromGMT: 7200,
+            googlePlacesId: "ChIJ999",
+            perimeterPolygonPoints: [
+                Center(latitude: 45.4640, longitude: 9.1895),
+                Center(latitude: 45.4645, longitude: 9.1905),
+                Center(latitude: 45.4648, longitude: 9.1895)
+            ]
+        )
+        let (anonPlaces, _) = DataAnonymizer.anonymizePlaces([secretPlace], shiftVector: vector)
+        XCTAssertEqual(anonPlaces.count, 1)
+        XCTAssertEqual(anonPlaces[0].name, "Place 1")
+        XCTAssertNotEqual(anonPlaces[0].placeId, "secret-id")
+        XCTAssertNil(anonPlaces[0].streetAddress)
+        XCTAssertNil(anonPlaces[0].googlePlacesId)
+        XCTAssertEqual(anonPlaces[0].secondsFromGMT, 0)
+        XCTAssertEqual(anonPlaces[0].perimeterPolygonPoints?.count, 3)
+
+        let encodedPlaces = try DataAnonymizer.encodePlacesJSON(anonPlaces)
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let reimported = try decoder.decode([Place].self, from: encodedPlaces)
+        XCTAssertEqual(reimported.count, 1)
+        XCTAssertEqual(reimported[0].name, "Place 1")
+
+        // Multi-day PDF report generation (at least 1 page per day!)
+        let utc = TimeZone(secondsFromGMT: 0)!
+        let day1 = ShareDayData(
+            date: base,
+            dayKey: "2026-05-10",
+            waypoints: anon.waypoints,
+            tracks: anon.tracks,
+            rootGroups: anon.rootGroups,
+            timeZone: utc
+        )
+        let day2 = ShareDayData(
+            date: base.addingTimeInterval(86_400),
+            dayKey: "2026-05-11",
+            waypoints: anon.waypoints,
+            tracks: anon.tracks,
+            rootGroups: anon.rootGroups,
+            timeZone: utc
+        )
+        let pdfData = await PDFReportGenerator.generatePDF(days: [day1, day2], isAnonymized: true, useLiveMapSnapshots: false)
+        XCTAssertGreaterThan(pdfData.count, 1000)
+        let provider = try XCTUnwrap(CGDataProvider(data: pdfData as CFData))
+        let pdfDoc = try XCTUnwrap(CGPDFDocument(provider))
+        XCTAssertGreaterThanOrEqual(pdfDoc.numberOfPages, 2, "2-day PDF report must have at least 1 page per day")
+    }
+
+    func testAntimeridianAndHugeRangeMapGeometryAndRenderedSnapshots() async throws {
+        // 1. Trans-Pacific crossing Tokyo (+139.77) -> Fiji/Pacific (+178 -> -178) -> Honolulu (-157.86) -> San Francisco (-122.42)
+        let transPacificCoords: [CLLocationCoordinate2D] = [
+            CLLocationCoordinate2D(latitude: 35.6762, longitude: 139.6503),  // Tokyo
+            CLLocationCoordinate2D(latitude: 33.5, longitude: 162.0),
+            CLLocationCoordinate2D(latitude: 28.0, longitude: 178.5),
+            CLLocationCoordinate2D(latitude: 25.0, longitude: -178.5),       // Crosses +180 -> -180!
+            CLLocationCoordinate2D(latitude: 21.3069, longitude: -157.8583), // Honolulu
+            CLLocationCoordinate2D(latitude: 37.7749, longitude: -122.4194)  // San Francisco
+        ]
+
+        let splitChunks = MapGeometryUtils.splitAntimeridianPolyline(transPacificCoords)
+        XCTAssertEqual(splitChunks.count, 2, "Trans-Pacific track crossing ±180° must split into 2 clean polylines")
+        XCTAssertEqual(splitChunks[0].last?.longitude ?? 0, 180.0, accuracy: 1e-6)
+        XCTAssertEqual(splitChunks[1].first?.longitude ?? 0, -180.0, accuracy: 1e-6)
+        XCTAssertEqual(splitChunks[0].last?.latitude ?? 0, splitChunks[1].first?.latitude ?? 99, accuracy: 1e-6)
+
+        // Verify no single chunk ever jumps > 180° in longitude
+        for chunk in splitChunks {
+            for i in 0..<max(0, chunk.count - 1) {
+                XCTAssertLessThanOrEqual(abs(chunk[i + 1].longitude - chunk[i].longitude), 180.0)
+            }
+        }
+
+        // Bounding region must frame the PACIFIC (shortest arc ~98°), NOT Africa/Europe (~262°)!
+        let pacificRegion = try XCTUnwrap(MapGeometryUtils.boundingRegion(for: transPacificCoords, paddingFactor: 1.15))
+        XCTAssertTrue(abs(pacificRegion.center.longitude) > 140.0, "Center must be over the Pacific, got \(pacificRegion.center.longitude)")
+        XCTAssertLessThan(pacificRegion.span.longitudeDelta, 140.0, "Span must use shortest Pacific arc, got \(pacificRegion.span.longitudeDelta)")
+
+        // 2. Tight Fiji antimeridian crossing (+179.9 -> -179.9)
+        let fijiCoords = [
+            CLLocationCoordinate2D(latitude: -16.80, longitude: 179.90),
+            CLLocationCoordinate2D(latitude: -16.82, longitude: -179.90)
+        ]
+        let fijiRegion = try XCTUnwrap(MapGeometryUtils.boundingRegion(for: fijiCoords, paddingFactor: 1.5))
+        XCTAssertGreaterThan(abs(fijiRegion.center.longitude), 179.0)
+        XCTAssertLessThan(fijiRegion.span.longitudeDelta, 1.0)
+        XCTAssertTrue(MapGeometryUtils.regionContains(fijiRegion, coordinate: fijiCoords[0]))
+        XCTAssertTrue(MapGeometryUtils.regionContains(fijiRegion, coordinate: fijiCoords[1]))
+
+        // Polygon crossing ±180° (Taveuni / Fiji)
+        let fijiPolygon: [(Double, Double)] = [
+            (-16.9, 179.85), (-16.9, -179.85), (-16.7, -179.85), (-16.7, 179.85)
+        ]
+        XCTAssertTrue(CoordinateConverter.pointInPolygon(lat: -16.8, lng: -179.95, polygon: fijiPolygon))
+        XCTAssertTrue(CoordinateConverter.pointInPolygon(lat: -16.8, lng: 179.95, polygon: fijiPolygon))
+        XCTAssertFalse(CoordinateConverter.pointInPolygon(lat: -16.8, lng: 179.0, polygon: fijiPolygon))
+
+        // Verify mainlandChinaPolygon wasn't regressed for far-away longitudes
+        XCTAssertTrue(CoordinateConverter.isInMainlandChina(lat: 39.9042, lng: 116.4074))
+        XCTAssertFalse(CoordinateConverter.isInMainlandChina(lat: -34.6037, lng: -58.3816)) // Buenos Aires
+        XCTAssertFalse(CoordinateConverter.isInMainlandChina(lat: 22.3193, lng: 114.1694))  // Hong Kong
+
+        // 3. Huge global multi-continent range (Arctic to Southern Ocean, Americas + Europe + Asia + Australia)
+        let globalCoords: [CLLocationCoordinate2D] = [
+            CLLocationCoordinate2D(latitude: 78.2232, longitude: 15.6267),   // Svalbard
+            CLLocationCoordinate2D(latitude: 51.5074, longitude: -0.1278),   // London
+            CLLocationCoordinate2D(latitude: 40.7128, longitude: -74.0060),  // New York
+            CLLocationCoordinate2D(latitude: -54.8019, longitude: -68.3030), // Ushuaia
+            CLLocationCoordinate2D(latitude: 35.6762, longitude: 139.6503),  // Tokyo
+            CLLocationCoordinate2D(latitude: -33.8688, longitude: 151.2093)  // Sydney
+        ]
+        let globalRegion = try XCTUnwrap(MapGeometryUtils.boundingRegion(for: globalCoords, paddingFactor: 1.25))
+        XCTAssertTrue(globalRegion.center.latitude.isFinite && globalRegion.center.longitude.isFinite)
+        XCTAssertLessThanOrEqual(globalRegion.span.latitudeDelta, MapGeometryUtils.maxSafeLatitudeDelta)
+        XCTAssertLessThanOrEqual(globalRegion.span.longitudeDelta, MapGeometryUtils.maxSafeLongitudeDelta)
+        XCTAssertLessThanOrEqual(abs(globalRegion.center.latitude) + globalRegion.span.latitudeDelta / 2.0, 90.0)
+
+        // 4. Grid indices wrap cleanly across ±180°
+        let wrappedCols = MapGeometryUtils.longitudeGridIndices(minLon: 179.95, maxLon: 180.05, cellSize: 0.1)
+        XCTAssertTrue(wrappedCols.contains(1799))
+        XCTAssertTrue(wrappedCols.contains(-1800))
+
+        // 5. Render actual visual map verification PDFs/snapshots (saved to scratch for visual inspection if accessible)
+        let baseDate = try XCTUnwrap(ArcDateHelper.parseISO8601("2026-07-01T00:00:00Z"))
+        func makeDayData(date: Date, coords: [CLLocationCoordinate2D], labels: [String], dayKey: String) -> ShareDayData {
+            let trk = GPXTrack()
+            trk.type = "plane"
+            let seg = GPXTrackSegment()
+            for (idx, c) in coords.enumerated() {
+                let pt = GPXTrackPoint(latitude: c.latitude, longitude: c.longitude)
+                pt.time = date.addingTimeInterval(Double(idx) * 3600)
+                seg.add(trackpoint: pt)
+            }
+            trk.add(trackSegment: seg)
+            var wps: [GPXWaypoint] = []
+            if let first = coords.first, let last = coords.last {
+                let w1 = GPXWaypoint(latitude: first.latitude, longitude: first.longitude)
+                w1.time = date
+                w1.name = labels.first
+                let w2 = GPXWaypoint(latitude: last.latitude, longitude: last.longitude)
+                w2.time = date.addingTimeInterval(Double(coords.count) * 3600)
+                w2.name = labels.last
+                wps = [w1, w2]
+            }
+            return ShareDayData(date: date, dayKey: dayKey, waypoints: wps, tracks: [trk], rootGroups: [:], timeZone: TimeZone(secondsFromGMT: 0)!)
+        }
+
+        let pacificDay = makeDayData(date: baseDate, coords: transPacificCoords, labels: ["Tokyo", "San Francisco"], dayKey: "2026-07-01-pacific")
+        let globalDay = makeDayData(date: baseDate.addingTimeInterval(86_400), coords: globalCoords, labels: ["Svalbard", "Sydney"], dayKey: "2026-07-02-global")
+        let pdfBytes = await PDFReportGenerator.generatePDF(days: [pacificDay, globalDay], isAnonymized: false, useLiveMapSnapshots: true)
+        XCTAssertGreaterThan(pdfBytes.count, 1000)
+
+        // Write rendered PDF + PNG pages to simulator Documents/VerificationSnapshots for visual inspection
+        let docsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let outDir = docsURL.appendingPathComponent("VerificationSnapshots", isDirectory: true)
+        try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+        let pdfOutURL = outDir.appendingPathComponent("antimeridian-and-global-report.pdf")
+        try? pdfBytes.write(to: pdfOutURL, options: .atomic)
+        if let provider = CGDataProvider(data: pdfBytes as CFData),
+           let doc = CGPDFDocument(provider) {
+            for pageNum in 1...doc.numberOfPages {
+                guard let page = doc.page(at: pageNum) else { continue }
+                let mediaBox = page.getBoxRect(.mediaBox)
+                let renderer = UIGraphicsImageRenderer(size: mediaBox.size)
+                let img = renderer.image { ctx in
+                    UIColor.white.setFill()
+                    ctx.fill(mediaBox)
+                    ctx.cgContext.translateBy(x: 0, y: mediaBox.height)
+                    ctx.cgContext.scaleBy(x: 1, y: -1)
+                    ctx.cgContext.drawPDFPage(page)
+                }
+                if let png = img.pngData() {
+                    try? png.write(to: outDir.appendingPathComponent("page-\(pageNum).png"), options: .atomic)
+                }
+            }
+        }
+    }
+
+    func testMultiSegmentExternalGPXCompatibility() throws {
+        // Authentic external GPX with 1 <trk> containing 2 disconnected <trkseg>s separated by a 50 km jump and 1 hour pause
+        let externalXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <gpx version="1.1" creator="ExternalGarmin">
+          <trk>
+            <name>Split Ride</name>
+            <type>cycling</type>
+            <trkseg>
+              <trkpt lat="45.4642" lon="9.1900"><ele>120</ele><time>2099-05-12T08:00:00Z</time></trkpt>
+              <trkpt lat="45.4732" lon="9.1900"><ele>125</ele><time>2099-05-12T08:05:00Z</time></trkpt>
+            </trkseg>
+            <trkseg>
+              <trkpt lat="45.9200" lon="9.1900"><ele>200</ele><time>2099-05-12T09:05:00Z</time></trkpt>
+              <trkpt lat="45.9290" lon="9.1900"><ele>205</ele><time>2099-05-12T09:10:00Z</time></trkpt>
+            </trkseg>
+          </trk>
+        </gpx>
+        """
+
+        let docsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let testDate = try XCTUnwrap(ArcDateHelper.deviceLocalNoon(forDateString: "2099-05-12"))
+        let targetDir = docsURL.appendingPathComponent("Gpx/2099", isDirectory: true)
+        try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
+        let targetURL = targetDir.appendingPathComponent("2099-05-12.gpx")
+        try externalXML.write(to: targetURL, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: targetURL) }
+
+        let exp = expectation(description: "loadMultiSegmentTimeline")
+        var objects: [TimelineObject] = []
+        loadTimelineForDate(testDate) { loaded in
+            objects = loaded
+            exp.fulfill()
+        }
+        wait(for: [exp], timeout: 5.0)
+
+        XCTAssertEqual(objects.count, 1)
+        let trackObj = try XCTUnwrap(objects.first)
+        XCTAssertEqual(trackObj.type, .track)
+        XCTAssertEqual(trackObj.identifiableCoordinates.count, 2, "Each <trkseg> must remain a distinct polyline on the map (no jump line across segments)")
+        XCTAssertEqual(trackObj.identifiableCoordinates[0].coordinates.count, 2)
+        XCTAssertEqual(trackObj.identifiableCoordinates[1].coordinates.count, 2)
+        // Each segment is ~1000m (0.009 deg lat), total ~2000m (NOT 52,000m!)
+        XCTAssertGreaterThan(trackObj.meters, 1800)
+        XCTAssertLessThan(trackObj.meters, 2300, "Distance must NOT include the 50 km jump between segments")
+        // Active riding duration is 5min + 5min = 10min -> ~2 km / (1/6 h) = ~12 km/h (NOT ~1.7 km/h diluted by 1h pause!)
+        XCTAssertGreaterThan(trackObj.averageSpeed, 10.0)
+        XCTAssertLessThan(trackObj.averageSpeed, 15.0)
+
+        // Split between segments keeps each segment cleanly in its respective track
+        let rawTrack = try XCTUnwrap(trackObj.track)
+        let splitAt = try XCTUnwrap(ArcDateHelper.parseISO8601("2099-05-12T08:30:00Z"))
+        let (firstHalf, secondHalf) = GPXUtils.splitTrack(rawTrack, at: splitAt)
+        XCTAssertEqual(firstHalf.segments.count, 1)
+        XCTAssertEqual(firstHalf.segments[0].points.count, 2)
+        XCTAssertEqual(secondHalf.segments.count, 1)
+        XCTAssertEqual(secondHalf.segments[0].points.count, 2)
+
+        // Export filtered copy preserves both segments
+        let (_, exportedTracks) = GPXUtils.exportFilteredCopy(waypoints: [], tracks: [rawTrack], settings: SettingsManager.shared.gpxExportSettings)
+        XCTAssertEqual(exportedTracks.count, 1)
+        XCTAssertEqual(exportedTracks[0].segments.count, 2)
+    }
+
+    func testHistoricalDataCleanupAllFiveChecks() throws {
+        var utcCal = Calendar(identifier: .gregorian)
+        utcCal.timeZone = TimeZone(secondsFromGMT: 0)!
+        let dayDate = try XCTUnwrap(ArcDateHelper.parseISO8601("2026-06-20T12:00:00Z"))
+        let dayKey = "2026-06-20"
+
+        // Previous day ends at "Home"
+        let prevWP = GPXWaypoint(latitude: 45.4642, longitude: 9.1900)
+        prevWP.time = try XCTUnwrap(ArcDateHelper.parseISO8601("2026-06-19T22:00:00Z"))
+        prevWP.name = "Home"
+
+        // Places database: Home at (45.4642, 9.1900, r=50m), Coffee at (45.4700, 9.1900, r=80m)
+        let home = Place(placeId: "home-id", name: "Home", center: Center(latitude: 45.4642, longitude: 9.1900), radius: 50, secondsFromGMT: 0)
+        let coffee = Place(placeId: "coffee-id", name: "Coffee Shop", center: Center(latitude: 45.4700, longitude: 9.1900), radius: 80, secondsFromGMT: 0)
+
+        // Waypoint at 09:00 (missing midnight!) assigned to "home-id" even though located at Coffee Shop (~645m away!)
+        let misplacedWP = GPXWaypoint(latitude: 45.4700, longitude: 9.1900)
+        misplacedWP.time = try XCTUnwrap(ArcDateHelper.parseISO8601("2026-06-20T09:00:00Z"))
+        misplacedWP.name = "Home"
+        GPXUtils.updateExtension(for: misplacedWP, with: [
+            GPXExtensionKey.placeId.rawValue: "home-id",
+            GPXExtensionKey.timezoneOffset.rawValue: "0"
+        ])
+
+        // Helper for track with exact distance/speed
+        func buildTrack(type: String, startISO: String, durSec: TimeInterval, latDelta: Double) throws -> GPXTrack {
+            let t = GPXTrack()
+            t.type = type
+            let seg = GPXTrackSegment()
+            let s = try XCTUnwrap(ArcDateHelper.parseISO8601(startISO))
+            let p1 = GPXTrackPoint(latitude: 45.4700, longitude: 9.1900)
+            p1.time = s
+            let p2 = GPXTrackPoint(latitude: 45.4700 + latDelta, longitude: 9.1900)
+            p2.time = s.addingTimeInterval(durSec)
+            seg.add(trackpoints: [p1, p2])
+            t.add(trackSegment: seg)
+            return t
+        }
+
+        // Nonsensical speed #1: Running at ~40 km/h (0.06 deg ≈ 6.67 km in 600s)
+        let usainBoltTrack = try buildTrack(type: "running", startISO: "2026-06-20T09:10:00Z", durSec: 600, latDelta: 0.06)
+        // Overlapping track with usainBoltTrack (09:15 - 09:25)
+        let overlappingTrack = try buildTrack(type: "cycling", startISO: "2026-06-20T09:15:00Z", durSec: 600, latDelta: 0.02)
+        // Nonsensical speed #2: Plane at ~33 km/h (0.05 deg ≈ 5.56 km in 600s) after a 60-min missing time gap!
+        let slowPlaneTrack = try buildTrack(type: "plane", startISO: "2026-06-20T10:30:00Z", durSec: 600, latDelta: 0.05)
+
+        // Rapid flip-flopping run (12:00-12:12): walking -> cycling -> walking -> automotive -> walking
+        let ff1 = try buildTrack(type: "walking", startISO: "2026-06-20T12:00:00Z", durSec: 120, latDelta: 0.001)
+        let ff2 = try buildTrack(type: "cycling", startISO: "2026-06-20T12:02:10Z", durSec: 120, latDelta: 0.004)
+        let ff3 = try buildTrack(type: "walking", startISO: "2026-06-20T12:04:20Z", durSec: 120, latDelta: 0.001)
+        let ff4 = try buildTrack(type: "automotive", startISO: "2026-06-20T12:06:30Z", durSec: 120, latDelta: 0.008)
+        let ff5 = try buildTrack(type: "walking", startISO: "2026-06-20T12:08:40Z", durSec: 120, latDelta: 0.001)
+
+        let issues = DataCleanupService.analyzeDay(
+            date: dayDate,
+            dayKey: dayKey,
+            waypoints: [misplacedWP],
+            tracks: [usainBoltTrack, overlappingTrack, slowPlaneTrack, ff1, ff2, ff3, ff4, ff5],
+            previousDayWaypoints: [prevWP],
+            places: [home, coffee],
+            calendar: utcCal
+        )
+
+        let categories = Set(issues.map(\.category))
+        XCTAssertTrue(categories.contains(.overlappingItems), "Must detect overlapping tracks")
+        XCTAssertTrue(categories.contains(.missingTimeRange), "Must detect missing midnight start and intra-day gap")
+        XCTAssertTrue(categories.contains(.trackTypeFlipFlop), "Must detect rapid track-type flip-flopping")
+        XCTAssertTrue(categories.contains(.nonsensicalSpeedType), "Must detect Usain Bolt running & slow city plane")
+        XCTAssertTrue(categories.contains(.placeOutsideRadius), "Must detect Home PlaceId assigned 645m outside radius")
+
+        // Verify outside-radius issue proposes reassigning directly to Coffee Shop AND enlarging circular Home radius!
+        let radiusIssue = try XCTUnwrap(issues.first { $0.category == .placeOutsideRadius })
+        XCTAssertEqual(radiusIssue.affectedPlaceId, "home-id")
+        let enlargeProposal = try XCTUnwrap(radiusIssue.enlargeRadiusProposal, "Non-polygon place outside radius must propose enlarging circular radius")
+        XCTAssertEqual(enlargeProposal.placeId, "home-id")
+        XCTAssertEqual(enlargeProposal.currentRadius, 50, accuracy: 0.1)
+        XCTAssertGreaterThan(enlargeProposal.proposedRadius, 640)
+        XCTAssertGreaterThan(enlargeProposal.deltaMeters, 590)
+
+        if case .reassignWaypointToPlace(_, let targetId, let targetName) = radiusIssue.fixAction {
+            XCTAssertEqual(targetId, "coffee-id")
+            XCTAssertEqual(targetName, "Coffee Shop")
+        } else {
+            XCTFail("Expected reassignment fix to Coffee Shop, got \(radiusIssue.fixAction)")
+        }
+
+        // Verify polygon places do NOT propose circular radius enlargement, and use polygon containment exclusively (NOT fallback circle radius!)
+        let polyPlace = Place(
+            placeId: "poly-id",
+            name: "Park",
+            center: Center(latitude: 45.4642, longitude: 9.1900),
+            radius: 1000, // Large circle radius, but polygon is tiny — point outside polygon must STILL be flagged!
+            secondsFromGMT: 0,
+            perimeterPolygonPoints: [
+                Center(latitude: 45.4640, longitude: 9.1898),
+                Center(latitude: 45.4644, longitude: 9.1902),
+                Center(latitude: 45.4644, longitude: 9.1898)
+            ]
+        )
+        let polyWP = GPXWaypoint(latitude: 45.4660, longitude: 9.1900) // ~200m away: inside 1000m circle, OUTSIDE polygon!
+        polyWP.time = try XCTUnwrap(ArcDateHelper.parseISO8601("2026-06-20T09:00:00Z"))
+        polyWP.name = "Park"
+        GPXUtils.updateExtension(for: polyWP, with: [
+            GPXExtensionKey.placeId.rawValue: "poly-id",
+            GPXExtensionKey.timezoneOffset.rawValue: "0"
+        ])
+        let polyIssues = DataCleanupService.analyzeDay(
+            date: dayDate,
+            dayKey: dayKey,
+            waypoints: [polyWP],
+            tracks: [],
+            previousDayWaypoints: [],
+            places: [polyPlace],
+            calendar: utcCal
+        )
+        let polyRadiusIssue = try XCTUnwrap(polyIssues.first { $0.category == .placeOutsideRadius }, "Visit outside polygon must be flagged even if within old circle radius")
+        XCTAssertNil(polyRadiusIssue.enlargeRadiusProposal, "Polygon places must NOT propose circular radius enlargement")
+        XCTAssertTrue(polyRadiusIssue.detail.contains("polygon perimeter"))
+
+        // Once the polygon is expanded to cover polyWP, re-analysis resolves the issue completely!
+        let expandedPolyPlace = Place(
+            placeId: "poly-id",
+            name: "Park",
+            center: Center(latitude: 45.4642, longitude: 9.1900),
+            radius: 50,
+            secondsFromGMT: 0,
+            perimeterPolygonPoints: [
+                Center(latitude: 45.4635, longitude: 9.1890),
+                Center(latitude: 45.4635, longitude: 9.1910),
+                Center(latitude: 45.4670, longitude: 9.1910),
+                Center(latitude: 45.4670, longitude: 9.1890)
+            ]
+        )
+        let afterPolyIssues = DataCleanupService.analyzeDay(
+            date: dayDate,
+            dayKey: dayKey,
+            waypoints: [polyWP],
+            tracks: [],
+            previousDayWaypoints: [],
+            places: [expandedPolyPlace],
+            calendar: utcCal
+        )
+        XCTAssertTrue(afterPolyIssues.filter { $0.category == .placeOutsideRadius }.isEmpty, "Visit inside new polygon must resolve outside-perimeter issue")
+
+        // Verify missing midnight issue proposes Home from previous day!
+        let midnightIssue = try XCTUnwrap(issues.first { $0.id == "\(dayKey)-missing-midnight" })
+        XCTAssertEqual(midnightIssue.fixAction, .addMidnightCarryoverPlace(placeName: "Home"))
+
+        // 6. Extreme fragmentation: 6 consecutive <1-min visits in a row must be flagged
+        let fragStart = try XCTUnwrap(ArcDateHelper.parseISO8601("2026-06-20T14:00:00Z"))
+        var fragWPs: [GPXWaypoint] = []
+        for idx in 0..<6 {
+            let wp = GPXWaypoint(latitude: 45.4642 + Double(idx) * 0.0002, longitude: 9.1900)
+            wp.time = fragStart.addingTimeInterval(Double(idx) * 40) // 40 seconds each
+            fragWPs.append(wp)
+        }
+        let fragIssues = DataCleanupService.analyzeDay(
+            date: dayDate,
+            dayKey: dayKey,
+            waypoints: fragWPs,
+            tracks: [],
+            previousDayWaypoints: [],
+            places: [],
+            calendar: utcCal
+        )
+        XCTAssertTrue(fragIssues.contains { $0.category == .extremeFragmentation }, "Must flag 6 consecutive <1-min places as extreme fragmentation")
+
+        // Real user GPX regression: 2025-12-11.gpx and 2025-12-12.gpx must both trigger extremeFragmentation!
+        for dayFile in ["2025-12-11", "2025-12-12"] {
+            let realURL = URL(fileURLWithPath: "/Users/marco/Documents/GitHub/Life2Gpx/Docs/2025/\(dayFile).gpx")
+            if FileManager.default.fileExists(atPath: realURL.path),
+               let parsed = GPXParser(withURL: realURL)?.parsedData(),
+               let parsedDate = ArcDateHelper.deviceLocalNoon(forDateString: dayFile) {
+                let realIssues = DataCleanupService.analyzeDay(
+                    date: parsedDate,
+                    dayKey: dayFile,
+                    waypoints: parsed.waypoints,
+                    tracks: parsed.tracks,
+                    previousDayWaypoints: [],
+                    places: [],
+                    calendar: .autoupdatingCurrent
+                )
+                XCTAssertTrue(
+                    realIssues.contains { $0.category == .extremeFragmentation },
+                    "\(dayFile).gpx must be flagged for extreme fragmentation"
+                )
+            }
+        }
+
+        // 7. Real Feb-Mar 2024 monolithic-track overlap compacting & lossless splitting (2024-02-25 & 2024-03-19)
+        let feb25URL = URL(fileURLWithPath: "/Users/marco/Documents/GitHub/Life2Gpx/Docs/2024/2024-02-25.gpx")
+        if FileManager.default.fileExists(atPath: feb25URL.path),
+           let parsed = GPXParser(withURL: feb25URL)?.parsedData(),
+           let parsedDate = ArcDateHelper.deviceLocalNoon(forDateString: "2024-02-25") {
+            let febIssues = DataCleanupService.analyzeDay(
+                date: parsedDate,
+                dayKey: "2024-02-25",
+                waypoints: parsed.waypoints,
+                tracks: parsed.tracks,
+                previousDayWaypoints: [],
+                places: [],
+                calendar: .autoupdatingCurrent
+            )
+            let overlapIssues = febIssues.filter { $0.category == .overlappingItems }
+            XCTAssertEqual(overlapIssues.count, 1, "All 9 visits inside 2024-02-25's monolithic track must compact into 1 issue")
+            if case .splitTrackAtVisits(_, let count) = overlapIssues[0].fixAction {
+                XCTAssertEqual(count, 9)
+            } else {
+                XCTFail("Expected splitTrackAtVisits fix action")
+            }
+
+            let originalPts = GPXUtils.trackPointCount(parsed.tracks[0])
+            let splitTracks = DataCleanupService.splitTrack(parsed.tracks[0], atVisitTimestamps: parsed.waypoints.compactMap(\.time))
+            XCTAssertGreaterThan(splitTracks.count, 1)
+            let totalAfterPts = splitTracks.reduce(0) { $0 + GPXUtils.trackPointCount($1) }
+            XCTAssertEqual(totalAfterPts, originalPts, "Splitting track at visits must preserve 100% of trackpoints")
+
+            let afterOverlaps = TimelineOverlapDetector.detectRawOverlaps(waypoints: parsed.waypoints, tracks: splitTracks)
+            XCTAssertTrue(afterOverlaps.isEmpty, "Splitting monolithic track at visits must eliminate all overlaps")
+        }
+
+        let mar19URL = URL(fileURLWithPath: "/Users/marco/Documents/GitHub/Life2Gpx/Docs/2024/2024-03-19.gpx")
+        if FileManager.default.fileExists(atPath: mar19URL.path),
+           let parsed = GPXParser(withURL: mar19URL)?.parsedData(),
+           let parsedDate = ArcDateHelper.deviceLocalNoon(forDateString: "2024-03-19") {
+            let marIssues = DataCleanupService.analyzeDay(
+                date: parsedDate,
+                dayKey: "2024-03-19",
+                waypoints: parsed.waypoints,
+                tracks: parsed.tracks,
+                previousDayWaypoints: [],
+                places: [],
+                calendar: .autoupdatingCurrent
+            )
+            let overlapIssues = marIssues.filter { $0.category == .overlappingItems }
+            XCTAssertEqual(overlapIssues.count, 2, "30 visit-in-track overlaps across 2 spanning tracks on 2024-03-19 must compact into 2 issues")
+        }
     }
 
     private func makeTrack(type: String?, pointCount: Int, startingAt start: Date) -> GPXTrack {

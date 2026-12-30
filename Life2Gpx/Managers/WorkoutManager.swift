@@ -19,7 +19,7 @@ class WorkoutManager: ObservableObject {
     @Published var activeWorkoutStartDate: Date?
     
     private init() {
-        if HKHealthStore.isHealthDataAvailable() {
+        if HKHealthStore.isHealthDataAvailable() && SettingsManager.shared.hasCompletedOnboarding {
             requestAuthorization { _ in }
         }
     }

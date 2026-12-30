@@ -11,7 +11,13 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     @Published var currentRawLocation: CLLocation?
     @Published var dataHasBeenUpdated: Bool = false
     @Published var heading: Double = 0.0
+    @Published var authorizationStatus: CLAuthorizationStatus = .notDetermined
+    @Published var accuracyAuthorization: CLAccuracyAuthorization = .fullAccuracy
     private var lastRawHeading: Double?
+
+    var hasBasicLocationPermission: Bool {
+        authorizationStatus == .authorizedWhenInUse || authorizationStatus == .authorizedAlways
+    }
 
     private enum BootstrapState {
         case loading
@@ -69,11 +75,17 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     override init() {
         super.init()
         LogManager.shared.logData(context: "LocationManagerInit", content: "Initializing LocationManager.", verbosity: 3)
+        locationManager.delegate = self
+        authorizationStatus = locationManager.authorizationStatus
+        accuracyAuthorization = locationManager.accuracyAuthorization
+
         let center = UNUserNotificationCenter.current()
         center.removeDeliveredNotifications(withIdentifiers: ["DeadMansSwitch"])
-        center.requestAuthorization(options: [.alert, .sound]) { granted, error in
-            if let error = error {
-                print("Notification permission request error: \(error)")
+        if SettingsManager.shared.hasCompletedOnboarding {
+            center.requestAuthorization(options: [.alert, .sound]) { granted, error in
+                if let error = error {
+                    print("Notification permission request error: \(error)")
+                }
             }
         }
         
@@ -94,11 +106,15 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
         
         if !SettingsManager.shared.disableTracking {
             setupLocationManager()
-            setupMotionActivityManager()
+            if SettingsManager.shared.hasCompletedOnboarding || CMMotionActivityManager.authorizationStatus() == .authorized {
+                setupMotionActivityManager()
+            }
             scheduleMidnightUpdate()
             scheduleDeadMansSwitchNotification()
             startNotificationResetTimer()
-            WorkoutManager.shared.checkActiveOrRecentWorkouts()
+            if SettingsManager.shared.hasCompletedOnboarding {
+                WorkoutManager.shared.checkActiveOrRecentWorkouts()
+            }
         }
         
         setupPedometer()
@@ -457,19 +473,88 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     private func setupLocationManager() {
         LogManager.shared.logData(context: "LocationManager", content: "Setting up location manager.", verbosity: 5)
         locationManager.delegate = self
-        locationManager.requestAlwaysAuthorization()
-        locationManager.allowsBackgroundLocationUpdates = true
-        locationManager.pausesLocationUpdatesAutomatically = false
-        locationManager.desiredAccuracy = desiredAccuracy(for: currentTrackingMode)
-        //if the filter is set, the background location updates will be absolutely unreliable. 
-        //https://developer.apple.com/forums/thread/776698?answerId=829420022#829420022
-        //maybe it could be set to other values when the app is in the foreground. 
-        locationManager.distanceFilter = kCLDistanceFilterNone
-        locationManager.startUpdatingLocation()
+        let status = locationManager.authorizationStatus
+        DispatchQueue.main.async {
+            self.authorizationStatus = status
+            self.accuracyAuthorization = self.locationManager.accuracyAuthorization
+        }
+
+        if status == .notDetermined {
+            if SettingsManager.shared.hasCompletedOnboarding {
+                locationManager.requestAlwaysAuthorization()
+            }
+        } else if status == .authorizedWhenInUse || status == .authorizedAlways {
+            locationManager.allowsBackgroundLocationUpdates = true
+            locationManager.pausesLocationUpdatesAutomatically = false
+            locationManager.desiredAccuracy = desiredAccuracy(for: currentTrackingMode)
+            //if the filter is set, the background location updates will be absolutely unreliable.
+            //https://developer.apple.com/forums/thread/776698?answerId=829420022#829420022
+            //maybe it could be set to other values when the app is in the foreground.
+            locationManager.distanceFilter = kCLDistanceFilterNone
+            locationManager.startUpdatingLocation()
+        }
+
         if let location = locationManager.location {
             CoordinateConverter.updateDeviceLocation(location.coordinate)
         } else {
             CoordinateConverter.restoreLastKnownDeviceLocation(from: nil)
+        }
+    }
+
+    func refreshAuthorizationStatus() {
+        let status = locationManager.authorizationStatus
+        let accuracy = locationManager.accuracyAuthorization
+        DispatchQueue.main.async {
+            self.authorizationStatus = status
+            self.accuracyAuthorization = accuracy
+        }
+    }
+
+    func requestWhenInUseAuthorization() {
+        locationManager.delegate = self
+        locationManager.requestWhenInUseAuthorization()
+    }
+
+    func requestAlwaysAuthorization() {
+        locationManager.delegate = self
+        locationManager.requestAlwaysAuthorization()
+    }
+
+    func requestMotionPermission(completion: @escaping (CMAuthorizationStatus) -> Void) {
+        if CMMotionActivityManager.isActivityAvailable() {
+            let now = Date()
+            motionActivityManager.queryActivityStarting(from: now.addingTimeInterval(-60), to: now, to: .main) { [weak self] _, _ in
+                let status = CMMotionActivityManager.authorizationStatus()
+                if status == .authorized && !SettingsManager.shared.disableTracking {
+                    self?.setupMotionActivityManager()
+                }
+                completion(status)
+            }
+        } else {
+            DispatchQueue.main.async {
+                completion(CMMotionActivityManager.authorizationStatus())
+            }
+        }
+    }
+
+    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        let status = manager.authorizationStatus
+        let accuracy = manager.accuracyAuthorization
+        DispatchQueue.main.async {
+            self.authorizationStatus = status
+            self.accuracyAuthorization = accuracy
+        }
+        LogManager.shared.logData(
+            context: "LocationManager",
+            content: "Location authorization changed: status=\(status.rawValue), fullAccuracy=\(accuracy == .fullAccuracy)",
+            verbosity: 3
+        )
+        if (status == .authorizedWhenInUse || status == .authorizedAlways) && !SettingsManager.shared.disableTracking {
+            manager.allowsBackgroundLocationUpdates = true
+            manager.pausesLocationUpdatesAutomatically = false
+            manager.desiredAccuracy = desiredAccuracy(for: currentTrackingMode)
+            manager.distanceFilter = kCLDistanceFilterNone
+            manager.startUpdatingLocation()
         }
     }
     

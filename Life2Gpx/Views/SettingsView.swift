@@ -80,16 +80,19 @@ private func formattedStationaryTime(_ minutes: Int) -> String {
 }
 
 struct SettingsAppBehaviourView: View {
+    @EnvironmentObject var locationManager: LocationManager
     @AppStorage("loadCurrentDayOnRestoreAfterValue") private var loadCurrentDayOnRestoreAfterValue: Int = SettingsManager.shared.loadCurrentDayOnRestoreAfterValue
     @AppStorage("loadCurrentDayOnRestoreAfterUnit") private var loadCurrentDayOnRestoreAfterUnit: String = SettingsManager.shared.loadCurrentDayOnRestoreAfterUnit
     @AppStorage("defaultNewPlaceRadius") private var defaultNewPlaceRadius: Int = SettingsManager.shared.defaultNewPlaceRadius
     @AppStorage("suggestIncreasePlaceRadius") private var suggestIncreasePlaceRadius: Bool = SettingsManager.shared.suggestIncreasePlaceRadius
     @AppStorage("mergeVisitAddSteps") private var mergeVisitAddSteps: Bool = SettingsManager.shared.mergeVisitAddSteps
     @AppStorage("autoReverseLookupUnknownVisits") private var autoReverseLookupUnknownVisits: Bool = SettingsManager.shared.autoReverseLookupUnknownVisits
+    @AppStorage("proposeAddMidnightPlace") private var proposeAddMidnightPlace: Bool = SettingsManager.shared.proposeAddMidnightPlace
     @AppStorage("mapCoordinateSystemMode") private var mapCoordinateSystemMode: String = SettingsManager.shared.mapCoordinateSystemMode.rawValue
     @AppStorage("showCurrentPositionMode") private var showCurrentPositionMode: String = SettingsManager.shared.showCurrentPositionMode.rawValue
     @AppStorage("visuallyConnectTracksMode") private var visuallyConnectTracksMode: String = SettingsManager.shared.visuallyConnectTracksMode.rawValue
     @FocusState private var valueFieldIsFocused: Bool
+    @State private var showOnboardingSheet = false
 
     var body: some View {
         Form {
@@ -170,8 +173,26 @@ struct SettingsAppBehaviourView: View {
                             .fixedSize(horizontal: false, vertical: true)
                             .foregroundColor(.gray)
                     }
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Toggle("Propose adding midnight place when missing", isOn: $proposeAddMidnightPlace)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        Text("When a day starts later than midnight without a 00:00 visit, propose adding the previous day's last place at midnight.")
+                            .font(.caption)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .foregroundColor(.gray)
+                    }
                 }
                 .padding(.vertical)
+            }
+
+            Section(header: Text("Onboarding & Permissions")) {
+                Button(action: {
+                    showOnboardingSheet = true
+                }) {
+                    Label("Show Onboarding Walkthrough", systemImage: "hand.wave")
+                }
             }
             
             Section(header: Text("Map")) {
@@ -219,6 +240,12 @@ struct SettingsAppBehaviourView: View {
             }
         }
         .navigationTitle("App Behaviour")
+        .fullScreenCover(isPresented: $showOnboardingSheet) {
+            OnboardingView(onFinish: {
+                showOnboardingSheet = false
+            })
+            .environmentObject(locationManager)
+        }
         .toolbar { 
             ToolbarItemGroup(placement: .keyboard) {
                 Spacer()
@@ -249,6 +276,7 @@ struct SettingsLayoutAppearanceView: View {
     @AppStorage("photoCacheMemoryMB") private var photoCacheMemoryMB: Int = SettingsManager.shared.photoCacheMemoryMB
     @AppStorage("photoCacheCountLimit") private var photoCacheCountLimit: Int = SettingsManager.shared.photoCacheCountLimit
     @AppStorage("timelineShowNumberOfPoints") private var timelineShowNumberOfPoints: Bool = SettingsManager.shared.timelineShowNumberOfPoints
+    @AppStorage("showTimelineOverlapWarnings") private var showTimelineOverlapWarnings: Bool = SettingsManager.shared.showTimelineOverlapWarnings
 
     @State private var showAdvancedAppearance = false
 
@@ -319,6 +347,16 @@ struct SettingsLayoutAppearanceView: View {
 
                 Toggle("Show number of points in tracks", isOn: $timelineShowNumberOfPoints)
                     .padding(.vertical, 8)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle("Warn on overlapping timeline items", isOn: $showTimelineOverlapWarnings)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text("Display a red exclamation indicator when visits or tracks overlap in time. Tap it to inspect the conflict.")
+                        .font(.caption)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .foregroundColor(.gray)
+                }
+                .padding(.vertical, 8)
 
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Activity Summary")
@@ -625,10 +663,19 @@ struct SettingsBackupsView: View {
             Section(header: Text("Local Backup")) {
                 Toggle("Save copy on edits", isOn: $localBackupSaveCopyOnEdits)
                     .fixedSize(horizontal: false, vertical: true)
-                Text("Automatically create a copy of gpx and places files in the backups folder before any edit is applied")
+                    .onChange(of: localBackupSaveCopyOnEdits) { _, enabled in
+                        if enabled {
+                            SettingsBackupManager.shared.syncSettingsSnapshotIfNeeded()
+                        }
+                    }
+                Text("Automatically creates a backup copy of GPX, places, and settings JSON (including API keys) in the Backups folder whenever edits or settings changes are saved. To load saved settings, use Options → Data management → Import data.")
                     .font(.caption)
                     .fixedSize(horizontal: false, vertical: true)
                     .foregroundColor(.gray)
+
+                NavigationLink(destination: ImportSettingsView()) {
+                    Label("Load Settings (Import data)", systemImage: "square.and.arrow.down")
+                }
 
                 if localBackupSaveCopyOnEdits {
 
@@ -1260,6 +1307,7 @@ struct SettingsLoggingView: View {
     @State private var diagnosticReportShareItem: DiagnosticReportShareItem?
     @State private var diagnosticReportError: String?
     @State private var showDiagnosticReportError = false
+    @State private var showShareSettingsDialog = false
     @State private var isGeneratingReport = false
 
     var body: some View {
@@ -1310,7 +1358,11 @@ struct SettingsLoggingView: View {
                             get: { indexForDays(logRetentionDays) },
                             set: { logRetentionDays = daysSteps[Int($0)] }
                         ), in: 0...Double(daysSteps.count - 1), step: 1)
-                        
+
+                        Text("Maximum number of days log files are kept before older logs are deleted. Set to Infinite to keep logs without an age limit.")
+                            .font(.caption)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .foregroundColor(.gray)
                     }
                     .padding(.vertical, 4)
 
@@ -1325,7 +1377,11 @@ struct SettingsLoggingView: View {
                             get: { indexForSizeMB(logSizeLimitMB) },
                             set: { logSizeLimitMB = sizeStepsMB[Int($0)] }
                         ), in: 0...Double(sizeStepsMB.count - 1), step: 1)
-                        
+
+                        Text("Maximum total storage allowed for log files. If this size limit is hit, the oldest logs will be removed even before Retention Days expire.")
+                            .font(.caption)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .foregroundColor(.gray)
                     }
                     .padding(.vertical, 4)
                     
@@ -1409,16 +1465,43 @@ struct SettingsLoggingView: View {
                     Spacer()
                     SettingsOpenFolderButton(url: FileManagerUtil.shared.getDumpsLogsDirectory())
                 }
+
+                Button(action: {
+                    showShareSettingsDialog = true
+                }) {
+                    Label("Share settings (JSON)", systemImage: "square.and.arrow.up")
+                }
             }
         }
         .navigationTitle("Logging")
+        .confirmationDialog("Share Settings (JSON)", isPresented: $showShareSettingsDialog, titleVisibility: .visible) {
+            Button("Share Without API Keys (Recommended)") {
+                shareSettingsJSON(includeAPIKeys: false)
+            }
+            Button("Share With API Keys (Portable Backup)") {
+                shareSettingsJSON(includeAPIKeys: true)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Choose whether to include your place provider API keys in the exported JSON file.")
+        }
         .sheet(item: $diagnosticReportShareItem) { item in
             TimelinePhotoActivityView(items: [item.url])
         }
-        .alert("Could not create resource log dump", isPresented: $showDiagnosticReportError) {
+        .alert("Could not create export", isPresented: $showDiagnosticReportError) {
             Button("OK", role: .cancel) {}
         } message: {
             Text(diagnosticReportError ?? "Unknown error")
+        }
+    }
+
+    private func shareSettingsJSON(includeAPIKeys: Bool) {
+        do {
+            let url = try SettingsBackupManager.shared.writeShareableTempFile(includeAPIKeys: includeAPIKeys)
+            self.diagnosticReportShareItem = DiagnosticReportShareItem(url: url)
+        } catch {
+            self.diagnosticReportError = error.localizedDescription
+            self.showDiagnosticReportError = true
         }
     }
 
