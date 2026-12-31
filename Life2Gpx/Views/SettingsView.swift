@@ -240,7 +240,12 @@ struct SettingsAppBehaviourView: View {
             }
         }
         .navigationTitle("App Behaviour")
-        .fullScreenCover(isPresented: $showOnboardingSheet) {
+        .duoSheet(
+            isPresented: $showOnboardingSheet,
+            style: .rightPane,
+            compactStyle: .fullScreenCover,
+            allowsBackdropDismiss: false
+        ) {
             OnboardingView(onFinish: {
                 showOnboardingSheet = false
             })
@@ -1538,7 +1543,7 @@ struct SettingsLoggingView: View {
 }
 
 #Preview {
-    NavigationView {
+    NavigationStack {
         SettingsView()
     }
 }

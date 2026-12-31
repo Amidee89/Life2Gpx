@@ -162,6 +162,7 @@ struct AvailableDaysCalendarPicker: UIViewRepresentable {
 
 struct AvailableDaysCalendarSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.duoDismiss) private var duoDismiss
 
     @Binding var selectedDate: Date
     let minDate: Date
@@ -173,26 +174,36 @@ struct AvailableDaysCalendarSheet: View {
     var footerSingularLabel: String = "recorded day"
     var footerPluralLabel: String = "recorded days"
 
+    private func dismissView() {
+        if let duoDismiss {
+            duoDismiss()
+        } else {
+            dismiss()
+        }
+    }
+
     var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
-                AvailableDaysCalendarPicker(
-                    selectedDate: $selectedDate,
-                    minDate: minDate,
-                    maxDate: maxDate,
-                    availableDayKeys: availableDayKeys,
-                    allowTodayWithoutData: allowTodayWithoutData,
-                    onSelectDate: {
-                        dismiss()
-                    }
-                )
-                .padding(.horizontal, 12)
-                .padding(.top, 4)
+            ScrollView {
+                VStack(spacing: 0) {
+                    AvailableDaysCalendarPicker(
+                        selectedDate: $selectedDate,
+                        minDate: minDate,
+                        maxDate: maxDate,
+                        availableDayKeys: availableDayKeys,
+                        allowTodayWithoutData: allowTodayWithoutData,
+                        onSelectDate: {
+                            dismissView()
+                        }
+                    )
+                    .padding(.horizontal, 12)
+                    .padding(.top, 4)
 
-                Text("\(availableDayKeys.count) \(availableDayKeys.count == 1 ? footerSingularLabel : footerPluralLabel)")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .padding(.vertical, 10)
+                    Text("\(availableDayKeys.count) \(availableDayKeys.count == 1 ? footerSingularLabel : footerPluralLabel)")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .padding(.vertical, 10)
+                }
             }
             .navigationTitle("Select Date")
             .navigationBarTitleDisplayMode(.inline)
@@ -200,12 +211,12 @@ struct AvailableDaysCalendarSheet: View {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button(quickJumpTitle) {
                         selectedDate = quickJumpDate ?? Date()
-                        dismiss()
+                        dismissView()
                     }
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("Done") {
-                        dismiss()
+                        dismissView()
                     }
                     .bold()
                 }

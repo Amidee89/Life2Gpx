@@ -106,7 +106,7 @@ struct ImportArcBackupView: View {
                 Text("Up to \(scan.overlappingDayCount) existing Life2Gpx day(s) fall within this backup's date range. A local backup will be saved before replacing each file, or switch to \"Skip Existing (Safest)\" to leave existing days untouched.")
             }
         }
-        .sheet(item: $activeRunRequest, onDismiss: {
+        .duoSheet(item: $activeRunRequest, style: .rightPane, allowsBackdropDismiss: false, onDismiss: {
             let targetURL = selectedExternalURL ?? ArcBackupScanner.defaultAppImportRoot()
             let isExt = selectedExternalURL != nil
             Task { await runScan(url: targetURL, isExternal: isExt) }
@@ -421,6 +421,7 @@ struct ArcImportProgressView: View {
     let options: ArcImportOptions
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.duoDismiss) private var duoDismiss
     @State private var cancelFlag = ImportCancelFlag()
     @State private var progress = ArcImportProgress(
         phaseTitle: "Preparing...",
@@ -459,7 +460,13 @@ struct ArcImportProgressView: View {
         .toolbar {
             if report != nil {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
+                    Button("Done") {
+                        if let duoDismiss {
+                            duoDismiss()
+                        } else {
+                            dismiss()
+                        }
+                    }
                 }
             }
         }

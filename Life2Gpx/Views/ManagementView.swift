@@ -9,10 +9,24 @@ import SwiftUI
 
 struct ManagementView: View {
     @Environment(\.presentationMode) var presentationMode
+    @Environment(\.duoLayoutMetrics) private var duoMetrics
+    @Environment(\.duoDismiss) private var duoDismiss
+    @EnvironmentObject var locationManager: LocationManager
     var currentDate: Date = Date()
 
+    @State private var showManagePlaces = false
+    @State private var showFindDuplicates = false
+
+    private func dismissView() {
+        if let duoDismiss {
+            duoDismiss()
+        } else {
+            presentationMode.wrappedValue.dismiss()
+        }
+    }
+
     var body: some View {
-        NavigationView {
+        NavigationStack {
             List {
                 Section {
                     NavigationLink(destination: SettingsView()) {
@@ -21,11 +35,34 @@ struct ManagementView: View {
                 }
                 
                 Section(header: Text("Places")) {
-                    NavigationLink(destination: ManagePlacesView()) {
-                        Text("Manage places")
-                    }
-                    NavigationLink(destination: FindDuplicatesView()) {
-                        Text("Duplicates & overlaps")
+                    if duoMetrics.isSideBySide {
+                        Button(action: { showManagePlaces = true }) {
+                            HStack {
+                                Text("Manage places")
+                                    .foregroundColor(.primary)
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundColor(Color(.tertiaryLabel))
+                            }
+                        }
+                        Button(action: { showFindDuplicates = true }) {
+                            HStack {
+                                Text("Duplicates & overlaps")
+                                    .foregroundColor(.primary)
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundColor(Color(.tertiaryLabel))
+                            }
+                        }
+                    } else {
+                        NavigationLink(destination: ManagePlacesView()) {
+                            Text("Manage places")
+                        }
+                        NavigationLink(destination: FindDuplicatesView()) {
+                            Text("Duplicates & overlaps")
+                        }
                     }
                     NavigationLink(destination: APIKeysView()) {
                         Text("Place data providers API keys")
@@ -60,9 +97,20 @@ struct ManagementView: View {
                 }
             }
             .navigationTitle("Options")
-            .navigationBarItems(trailing: Button("Done") {
-                presentationMode.wrappedValue.dismiss()
-            })
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") {
+                        dismissView()
+                    }
+                }
+            }
+        }
+        .duoSheet(isPresented: $showManagePlaces, style: .fullDuoSplit) {
+            ManagePlacesView()
+                .environmentObject(locationManager)
+        }
+        .duoSheet(isPresented: $showFindDuplicates, style: .fullDuoSplit) {
+            FindDuplicatesView()
         }
     }
 }

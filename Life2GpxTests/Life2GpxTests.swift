@@ -4591,6 +4591,166 @@ final class Life2GpxTests: XCTestCase {
         XCTAssertEqual(copiedTrack.segments[0].points[0].extensions?["WorkoutType"].text, "running")
     }
 
+    // MARK: - iPhone Duo Adaptive Layout Tests
+
+    func testDuoLayoutMetricsUnfoldedFlatVerticalDivision() {
+        let division = DuoDivisionRect(frame: CGRect(x: 475.5, y: 0, width: 0, height: 669), isActive: false)
+        let metrics = DuoLayoutMetrics.resolve(
+            containerSize: CGSize(width: 951, height: 669),
+            horizontalSizeClass: .regular,
+            verticalSizeClass: .regular,
+            divisionRects: [division]
+        )
+
+        XCTAssertTrue(metrics.isSideBySide)
+        XCTAssertFalse(metrics.hasActiveVerticalHinge)
+        XCTAssertEqual(metrics.leftPaneWidth, 475)
+        XCTAssertEqual(metrics.dividerWidth, 1)
+        XCTAssertEqual(metrics.rightPaneWidth, 475)
+        XCTAssertEqual(metrics.leftPaneWidth + metrics.dividerWidth + metrics.rightPaneWidth, 951)
+        XCTAssertNil(metrics.horizontalDivisionY)
+    }
+
+    func testDuoLayoutMetricsUnfoldedPartiallyOpenBookPose() {
+        let division = DuoDivisionRect(frame: CGRect(x: 468, y: 0, width: 15, height: 669), isActive: true)
+        let metrics = DuoLayoutMetrics.resolve(
+            containerSize: CGSize(width: 871, height: 649),
+            horizontalSizeClass: .regular,
+            verticalSizeClass: .regular,
+            safeAreaInsets: EdgeInsets(top: 0, leading: 0, bottom: 20, trailing: 80),
+            divisionRects: [division]
+        )
+
+        XCTAssertTrue(metrics.isSideBySide)
+        XCTAssertTrue(metrics.hasActiveVerticalHinge)
+        XCTAssertEqual(metrics.leftPaneWidth, 475)
+        XCTAssertEqual(metrics.dividerWidth, 1)
+        XCTAssertEqual(metrics.rightPaneWidth, 395)
+        XCTAssertEqual(metrics.leftPaneWidth + metrics.dividerWidth + metrics.rightPaneWidth, 871)
+    }
+
+    func testDuoLayoutMetricsAsymmetricTrailingStatusBarAlignsToPhysicalHinge() {
+        // Real iPhone Duo unfolded: 951x669 physical screen with ~80pt trailing vertical status bar
+        // => safe container width = 871, physical center hinge = 475.5.
+        let metrics = DuoLayoutMetrics.resolve(
+            containerSize: CGSize(width: 871, height: 649),
+            horizontalSizeClass: .regular,
+            verticalSizeClass: .regular,
+            safeAreaInsets: EdgeInsets(top: 0, leading: 0, bottom: 20, trailing: 80)
+        )
+
+        XCTAssertTrue(metrics.isSideBySide)
+        XCTAssertEqual(metrics.leftPaneWidth, 475)
+        XCTAssertEqual(metrics.dividerWidth, 1)
+        XCTAssertEqual(metrics.rightPaneWidth, 395)
+        XCTAssertEqual(metrics.leftPaneWidth + metrics.dividerWidth + metrics.rightPaneWidth, 871)
+    }
+
+    func testDuoLayoutMetricsRotatedPortraitHorizontalDivision() {
+        let division = DuoDivisionRect(frame: CGRect(x: 0, y: 470, width: 669, height: 11), isActive: true)
+        let metrics = DuoLayoutMetrics.resolve(
+            containerSize: CGSize(width: 669, height: 951),
+            horizontalSizeClass: .regular,
+            verticalSizeClass: .regular,
+            divisionRects: [division]
+        )
+
+        XCTAssertFalse(metrics.isSideBySide)
+        XCTAssertEqual(metrics.horizontalDivisionY, 470)
+        XCTAssertEqual(metrics.horizontalDivisionHeight, 11)
+    }
+
+    func testDuoLayoutMetricsFoldedOuterDisplayAndStandardPhonesRemainCompact() {
+        let outerPortrait = DuoLayoutMetrics.resolve(
+            containerSize: CGSize(width: 466, height: 678),
+            horizontalSizeClass: .compact,
+            verticalSizeClass: .regular
+        )
+        XCTAssertFalse(outerPortrait.isSideBySide)
+
+        let outerLandscape = DuoLayoutMetrics.resolve(
+            containerSize: CGSize(width: 678, height: 466),
+            horizontalSizeClass: .compact,
+            verticalSizeClass: .compact
+        )
+        XCTAssertFalse(outerLandscape.isSideBySide)
+
+        let splitViewHalf = DuoLayoutMetrics.resolve(
+            containerSize: CGSize(width: 470, height: 669),
+            horizontalSizeClass: .compact,
+            verticalSizeClass: .regular
+        )
+        XCTAssertFalse(splitViewHalf.isSideBySide)
+
+        let proMaxPortrait = DuoLayoutMetrics.resolve(
+            containerSize: CGSize(width: 440, height: 956),
+            horizontalSizeClass: .compact,
+            verticalSizeClass: .regular
+        )
+        XCTAssertFalse(proMaxPortrait.isSideBySide)
+
+        let proMaxLandscape = DuoLayoutMetrics.resolve(
+            containerSize: CGSize(width: 956, height: 440),
+            horizontalSizeClass: .regular,
+            verticalSizeClass: .compact
+        )
+        XCTAssertFalse(proMaxLandscape.isSideBySide)
+    }
+
+    func testDuoLayoutMetricsRegularWideCanvasWithoutDivisionRectsSplitsEvenly() {
+        let iPadMiniPortrait = DuoLayoutMetrics.resolve(
+            containerSize: CGSize(width: 744, height: 1133),
+            horizontalSizeClass: .regular,
+            verticalSizeClass: .regular
+        )
+        XCTAssertTrue(iPadMiniPortrait.isSideBySide)
+        XCTAssertEqual(iPadMiniPortrait.leftPaneWidth + iPadMiniPortrait.dividerWidth + iPadMiniPortrait.rightPaneWidth, 744)
+
+        let duoInnerWithoutDivision = DuoLayoutMetrics.resolve(
+            containerSize: CGSize(width: 951, height: 669),
+            horizontalSizeClass: .regular,
+            verticalSizeClass: .regular
+        )
+        XCTAssertTrue(duoInnerWithoutDivision.isSideBySide)
+        XCTAssertEqual(duoInnerWithoutDivision.leftPaneWidth, 475)
+        XCTAssertEqual(duoInnerWithoutDivision.dividerWidth, 1)
+        XCTAssertEqual(duoInnerWithoutDivision.rightPaneWidth, 475)
+    }
+
+    @MainActor
+    func testDuoPresentationCoordinatorStackOperations() {
+        let coordinator = DuoPresentationCoordinator()
+        XCTAssertTrue(coordinator.entries.isEmpty)
+
+        let id1 = UUID()
+        let id2 = UUID()
+        coordinator.present(DuoPresentationEntry(
+            id: id1,
+            style: .rightPane,
+            detent: .large,
+            allowsBackdropDismiss: true,
+            dismissAction: {},
+            contentBuilder: { AnyView(EmptyView()) }
+        ))
+        coordinator.present(DuoPresentationEntry(
+            id: id2,
+            style: .fullDuoSplit,
+            detent: .large,
+            allowsBackdropDismiss: false,
+            dismissAction: {},
+            contentBuilder: { AnyView(EmptyView()) }
+        ))
+        XCTAssertEqual(coordinator.entries.map(\.id), [id1, id2])
+        XCTAssertEqual(coordinator.entries[0].style, .rightPane)
+        XCTAssertEqual(coordinator.entries[1].style, .fullDuoSplit)
+
+        coordinator.remove(id: id2)
+        XCTAssertEqual(coordinator.entries.map(\.id), [id1])
+
+        coordinator.removeAll()
+        XCTAssertTrue(coordinator.entries.isEmpty)
+    }
+
     private func makeTrack(type: String?, pointCount: Int, startingAt start: Date) -> GPXTrack {
         let track = GPXTrack()
         track.type = type

@@ -610,7 +610,7 @@ struct ResourceUsageView: View {
         ResourceEvent(timestamp: now, context: "LocationUpdate", batteryLevel: 0.75, batteryState: "unplugged", thermalState: "nominal", memoryResidentMB: 130.0, memoryAvailableMB: 490.0, executionTimeSeconds: 0.4, isBackground: false, cpuUsagePercentage: 15.0, extraInfo: ["Locations Received": "3"])
     ]
     
-    return NavigationView {
+    return NavigationStack {
         ResourceUsageView(previewEvents: mockEvents)
     }
 }

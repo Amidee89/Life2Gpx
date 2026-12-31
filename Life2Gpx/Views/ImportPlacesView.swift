@@ -438,13 +438,13 @@ struct ImportPlacesView: View {
 }
 
 #Preview("Empty") {
-    NavigationView {
+    NavigationStack {
         ImportPlacesView()
     }
 }
 
 #Preview("With Files") {
-    NavigationView {
+    NavigationStack {
         ImportPlacesView(arcBackupCount: 3,
                          life2GpxFileCount: (files: 2, places: 15),
                          isLoading: false)
@@ -452,7 +452,7 @@ struct ImportPlacesView: View {
 }
 
 #Preview("Loading") {
-    NavigationView {
+    NavigationStack {
         ImportPlacesView(arcBackupCount: 0,
                          life2GpxFileCount: (0, 0),
                          isLoading: true)
@@ -460,7 +460,7 @@ struct ImportPlacesView: View {
 }
 
 #Preview("Error") {
-    NavigationView {
+    NavigationStack {
         ImportPlacesView(arcBackupCount: 0,
                          life2GpxFileCount: (0, 0),
                          isLoading: false,

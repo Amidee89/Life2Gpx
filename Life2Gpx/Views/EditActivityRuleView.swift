@@ -164,8 +164,8 @@ struct EditActivityRuleView: View {
                 }
             }
         }
-        .sheet(isPresented: $showingAddCondition) {
-            NavigationView {
+        .duoSheet(isPresented: $showingAddCondition, style: .rightPane) {
+            NavigationStack {
                 EditConditionView(condition: $draftCondition, isFirst: localRule.conditions.isEmpty) { condition in
                     localRule.conditions.append(condition)
                     validationError = nil

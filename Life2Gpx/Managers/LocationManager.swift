@@ -72,6 +72,7 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     private var lastSkippedLocation: CLLocation?
     private var lastWorkoutCheckTime: Date = Date.distantPast
     private let movingWorkoutCheckInterval: TimeInterval = 60.0
+    private let notificationQueue = DispatchQueue(label: "com.DeltaCygniLabs.Life2Gpx.LocationManager.notifications", qos: .utility)
 
 
     override init() {
@@ -81,12 +82,15 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
         authorizationStatus = locationManager.authorizationStatus
         accuracyAuthorization = locationManager.accuracyAuthorization
 
-        let center = UNUserNotificationCenter.current()
-        center.removeDeliveredNotifications(withIdentifiers: ["DeadMansSwitch"])
-        if SettingsManager.shared.hasCompletedOnboarding {
-            center.requestAuthorization(options: [.alert, .sound]) { granted, error in
-                if let error = error {
-                    print("Notification permission request error: \(error)")
+        let shouldRequestNotificationAuth = SettingsManager.shared.hasCompletedOnboarding
+        notificationQueue.async {
+            let center = UNUserNotificationCenter.current()
+            center.removeDeliveredNotifications(withIdentifiers: ["DeadMansSwitch"])
+            if shouldRequestNotificationAuth {
+                center.requestAuthorization(options: [.alert, .sound]) { granted, error in
+                    if let error = error {
+                        print("Notification permission request error: \(error)")
+                    }
                 }
             }
         }
@@ -280,8 +284,10 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
         stopStationaryStepsUpdateTimer()
         stopNotificationResetTimer()
         
-        let center = UNUserNotificationCenter.current()
-        center.removePendingNotificationRequests(withIdentifiers: ["DeadMansSwitch", "UnknownPlaceCheckIn"])
+        notificationQueue.async {
+            let center = UNUserNotificationCenter.current()
+            center.removePendingNotificationRequests(withIdentifiers: ["DeadMansSwitch", "UnknownPlaceCheckIn"])
+        }
         
         LogManager.shared.logData(context: "LocationManager", content: "All tracking stopped.", verbosity: 2)
     }
@@ -358,26 +364,31 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     }
     
     private func scheduleDeadMansSwitchNotification() {
-        let center = UNUserNotificationCenter.current()
-        center.removePendingNotificationRequests(withIdentifiers: ["DeadMansSwitch"]) 
-        
-        guard SettingsManager.shared.enableDeadMansSwitch else {
-            return
-        }
+        let isEnabled = SettingsManager.shared.enableDeadMansSwitch
+        let triggerTime = deadMansSwitchTriggerTime
 
-        let content = UNMutableNotificationContent()
-        content.title = "Recording Stopped"
-        content.body = "Life2Gpx probably crashed and stopped recording. Tap here to restart it. Sorry!"
-        content.sound = .default
-        content.interruptionLevel = .timeSensitive
+        notificationQueue.async {
+            let center = UNUserNotificationCenter.current()
+            center.removePendingNotificationRequests(withIdentifiers: ["DeadMansSwitch"])
 
-        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: deadMansSwitchTriggerTime, repeats: false) // configured switch time
+            guard isEnabled else {
+                return
+            }
 
-        let request = UNNotificationRequest(identifier: "DeadMansSwitch", content: content, trigger: trigger)
+            let content = UNMutableNotificationContent()
+            content.title = "Recording Stopped"
+            content.body = "Life2Gpx probably crashed and stopped recording. Tap here to restart it. Sorry!"
+            content.sound = .default
+            content.interruptionLevel = .timeSensitive
 
-        center.add(request) { error in
-            if let error = error {
-                print("Error scheduling notification: \(error)")
+            let trigger = UNTimeIntervalNotificationTrigger(timeInterval: triggerTime, repeats: false) // configured switch time
+
+            let request = UNNotificationRequest(identifier: "DeadMansSwitch", content: content, trigger: trigger)
+
+            center.add(request) { error in
+                if let error = error {
+                    print("Error scheduling notification: \(error)")
+                }
             }
         }
     }
@@ -395,8 +406,10 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     }
 
     private func cancelUnknownPlaceCheckInNotification() {
-        let center = UNUserNotificationCenter.current()
-        center.removePendingNotificationRequests(withIdentifiers: ["UnknownPlaceCheckIn"])
+        notificationQueue.async {
+            let center = UNUserNotificationCenter.current()
+            center.removePendingNotificationRequests(withIdentifiers: ["UnknownPlaceCheckIn"])
+        }
         LogManager.shared.logData(context: "LocationManager", content: "Cancelled pending UnknownPlaceCheckIn notification.", verbosity: 4)
     }
 
@@ -405,34 +418,37 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
             LogManager.shared.logData(context: "LocationManager", content: "Skip scheduling UnknownPlaceCheckIn: setting is disabled.", verbosity: 4)
             return
         }
-        
-        let center = UNUserNotificationCenter.current()
-        center.removePendingNotificationRequests(withIdentifiers: ["UnknownPlaceCheckIn"])
-        
-        let content = UNMutableNotificationContent()
-        content.title = "Unknown Place Detected"
-        content.body = "Tap here to add a name to this unknown place"
-        content.sound = .default
-        content.interruptionLevel = .timeSensitive
-        
+
         let waypointTime = waypoint.time ?? Date()
         let userInfo: [AnyHashable: Any] = [
             "waypointTimestamp": waypointTime.timeIntervalSince1970,
             "latitude": waypoint.latitude ?? 0.0,
             "longitude": waypoint.longitude ?? 0.0
         ]
-        content.userInfo = userInfo
-        
         let triggerSeconds = SettingsManager.shared.unknownPlaceNotificationSeconds
-        
-        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: triggerSeconds, repeats: false)
-        let request = UNNotificationRequest(identifier: "UnknownPlaceCheckIn", content: content, trigger: trigger)
-        
-        center.add(request) { error in
-            if let error = error {
-                LogManager.shared.logData(context: "LocationManager", content: "Error scheduling UnknownPlaceCheckIn: \(error.localizedDescription)", verbosity: 2)
-            } else {
-                LogManager.shared.logData(context: "LocationManager", content: "Scheduled UnknownPlaceCheckIn in \(SettingsManager.shared.unknownPlaceNotificationValue) \(SettingsManager.shared.unknownPlaceNotificationUnit) (\(triggerSeconds)s) for waypoint at \(waypointTime).", verbosity: 3)
+        let notificationValue = SettingsManager.shared.unknownPlaceNotificationValue
+        let notificationUnit = SettingsManager.shared.unknownPlaceNotificationUnit
+
+        notificationQueue.async {
+            let center = UNUserNotificationCenter.current()
+            center.removePendingNotificationRequests(withIdentifiers: ["UnknownPlaceCheckIn"])
+
+            let content = UNMutableNotificationContent()
+            content.title = "Unknown Place Detected"
+            content.body = "Tap here to add a name to this unknown place"
+            content.sound = .default
+            content.interruptionLevel = .timeSensitive
+            content.userInfo = userInfo
+
+            let trigger = UNTimeIntervalNotificationTrigger(timeInterval: triggerSeconds, repeats: false)
+            let request = UNNotificationRequest(identifier: "UnknownPlaceCheckIn", content: content, trigger: trigger)
+
+            center.add(request) { error in
+                if let error = error {
+                    LogManager.shared.logData(context: "LocationManager", content: "Error scheduling UnknownPlaceCheckIn: \(error.localizedDescription)", verbosity: 2)
+                } else {
+                    LogManager.shared.logData(context: "LocationManager", content: "Scheduled UnknownPlaceCheckIn in \(notificationValue) \(notificationUnit) (\(triggerSeconds)s) for waypoint at \(waypointTime).", verbosity: 3)
+                }
             }
         }
     }

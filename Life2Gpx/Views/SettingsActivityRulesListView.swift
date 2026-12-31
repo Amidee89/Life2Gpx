@@ -150,10 +150,10 @@ struct SettingsActivityRulesView: View {
                 }
             }
         }
-        .sheet(isPresented: $showingAddRule, onDismiss: {
+        .duoSheet(isPresented: $showingAddRule, style: .rightPane, onDismiss: {
             newRule = ActivityRule(name: "New Rule", resultingActivityType: "walking", conditions: [])
         }) {
-            NavigationView {
+            NavigationStack {
                 EditActivityRuleView(rule: $newRule, isNew: true) { addedRule in
                     manager.rules.append(addedRule)
                     showingAddRule = false

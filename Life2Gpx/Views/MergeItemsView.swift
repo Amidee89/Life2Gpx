@@ -12,13 +12,22 @@ enum MergeTargetType {
 
 struct MergeTypePickerView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.duoDismiss) private var duoDismiss
     let isContiguous: Bool
     let onSelect: (MergeTargetType) -> Void
 
     @State private var showNonContiguousWarning = false
 
+    private func dismissView() {
+        if let duoDismiss {
+            duoDismiss()
+        } else {
+            dismiss()
+        }
+    }
+
     var body: some View {
-        NavigationView {
+        NavigationStack {
             VStack(spacing: 24) {
                 if !isContiguous {
                     HStack(spacing: 8) {
@@ -90,7 +99,7 @@ struct MergeTypePickerView: View {
             .padding(.top)
             .navigationTitle("Merge Items")
             .navigationBarTitleDisplayMode(.inline)
-            .navigationBarItems(leading: Button("Cancel") { dismiss() })
+            .navigationBarItems(leading: Button("Cancel") { dismissView() })
             .alert("Non-Contiguous Items", isPresented: $showNonContiguousWarning) {
                 Button("Continue Anyway") {
                     // The last tapped button type needs to be tracked
@@ -102,7 +111,7 @@ struct MergeTypePickerView: View {
                 Text("The selected items are not next to each other in the timeline. Merging them may result in a non-chronological timeline order.")
             }
             .onReceive(NotificationCenter.default.publisher(for: .loadTodayData)) { _ in
-                dismiss()
+                dismissView()
             }
         }
     }
@@ -124,6 +133,8 @@ struct MergeTypePickerView: View {
 
 struct MergeLocationPickerView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.duoLayoutMetrics) private var duoMetrics
+    @Environment(\.duoDismiss) private var duoDismiss
     let items: [TimelineObject]
     let onSelect: (GPXWaypoint) -> Void
 
@@ -153,142 +164,179 @@ struct MergeLocationPickerView: View {
         return results
     }
 
+    private func dismissView() {
+        if let duoDismiss {
+            duoDismiss()
+        } else {
+            dismiss()
+        }
+    }
+
     var body: some View {
-        NavigationView {
-            VStack(spacing: 0) {
-                // Map preview
-                Map(position: $cameraPosition) {
-                    // Render track polylines so track-only merges are immediately visible on the map.
-                    ForEach(items.filter { $0.type == .track }) { item in
-                        let coords = CoordinateConverter.forMapDisplay(
-                            item.points.compactMap { pt -> CLLocationCoordinate2D? in
-                                guard let lat = pt.latitude, let lon = pt.longitude else { return nil }
-                                return CLLocationCoordinate2D(latitude: lat, longitude: lon)
-                            }
-                        )
-                        if coords.count >= 2 {
-                            MapPolyline(coordinates: coords)
-                                .stroke(Color.blue.opacity(0.6), lineWidth: 3)
-                        }
-                    }
-
-                    ForEach(Array(candidatePoints.enumerated()), id: \.offset) { index, candidate in
-                        if let lat = candidate.point.latitude, let lon = candidate.point.longitude {
-                            let coord = CoordinateConverter.forMapDisplay(CLLocationCoordinate2D(latitude: lat, longitude: lon))
-                            if index == selectedPointIndex {
-                                Annotation("Selected", coordinate: coord) {
-                                    ZStack {
-                                        Circle()
-                                            .fill(Color.white)
-                                        Circle()
-                                            .fill(Color.blue)
-                                            .padding(3)
+        ZStack {
+            if duoMetrics.isSideBySide {
+                DuoMapSplitView(mapIgnoresTopSafeArea: true) {
+                    candidateMapView
+                } content: {
+                    NavigationStack {
+                        candidateListView
+                            .navigationTitle("Choose Location")
+                            .navigationBarTitleDisplayMode(.inline)
+                            .navigationBarItems(
+                                leading: Button("Cancel") { dismissView() },
+                                trailing: Button("Next") {
+                                    if let index = selectedPointIndex, candidatePoints.indices.contains(index) {
+                                        onSelect(candidatePoints[index].point)
                                     }
-                                    .frame(width: 24, height: 24)
                                 }
-                            } else if candidate.isWaypoint {
-                                Annotation(candidate.label, coordinate: coord) {
-                                    Circle()
-                                        .fill(Color.orange.opacity(0.85))
-                                        .overlay(Circle().stroke(Color.white, lineWidth: 1.5))
-                                        .frame(width: 12, height: 12)
-                                }
+                                .disabled(selectedPointIndex == nil)
+                            )
+                    }
+                }
+            } else {
+                NavigationStack {
+                    VStack(spacing: 0) {
+                        candidateMapView
+                            .frame(height: 200)
+                        candidateListView
+                    }
+                    .navigationTitle("Choose Location")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .navigationBarItems(
+                        leading: Button("Cancel") { dismissView() },
+                        trailing: Button("Next") {
+                            if let index = selectedPointIndex, candidatePoints.indices.contains(index) {
+                                onSelect(candidatePoints[index].point)
                             }
                         }
-                    }
+                        .disabled(selectedPointIndex == nil)
+                    )
                 }
-                .frame(height: 200)
-
-                List {
-                    Section {
-                        ForEach(Array(candidatePoints.enumerated()), id: \.offset) { index, candidate in
-                            Button(action: {
-                                selectedPointIndex = index
-                                if let lat = candidate.point.latitude, let lon = candidate.point.longitude {
-                                    let displayCoord = CoordinateConverter.forMapDisplay(CLLocationCoordinate2D(latitude: lat, longitude: lon))
-                                    withAnimation {
-                                        cameraPosition = .region(MKCoordinateRegion(
-                                            center: displayCoord,
-                                            span: MKCoordinateSpan(latitudeDelta: 0.005, longitudeDelta: 0.005)
-                                        ))
-                                    }
-                                }
-                            }) {
-                                HStack {
-                                    Image(systemName: candidate.isWaypoint ? "mappin.circle.fill" : "circle.fill")
-                                        .foregroundColor(candidate.isWaypoint ? .orange : .blue)
-                                        .font(.caption)
-                                        .frame(width: 24)
-
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(candidate.label)
-                                            .foregroundColor(.primary)
-                                        if let lat = candidate.point.latitude, let lon = candidate.point.longitude {
-                                            Text(String(format: "%.5f, %.5f", lat, lon))
-                                                .font(.caption)
-                                                .foregroundColor(.secondary)
-                                        }
-                                        if let time = candidate.point.time {
-                                            Text(formatDateToHoursMinutes(time))
-                                                .font(.caption)
-                                                .foregroundColor(.secondary)
-                                        }
-                                    }
-
-                                    Spacer()
-
-                                    if index == selectedPointIndex {
-                                        Image(systemName: "checkmark.circle.fill")
-                                            .foregroundColor(.blue)
-                                    }
-                                }
-                            }
-                            .listRowBackground(index == selectedPointIndex ? Color.blue.opacity(0.1) : Color.clear)
-                        }
-                    } header: {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("Choose Visit Time and Location")
-                            Text("You will be able to edit the point before committing the merge")
-                                .font(.footnote)
-                                .textCase(.none)
-                        }
-                    }
-                }
-                .listStyle(.insetGrouped)
-            }
-            .navigationTitle("Choose Location")
-            .navigationBarTitleDisplayMode(.inline)
-            .navigationBarItems(
-                leading: Button("Cancel") { dismiss() },
-                trailing: Button("Next") {
-                    if let index = selectedPointIndex, candidatePoints.indices.contains(index) {
-                        onSelect(candidatePoints[index].point)
-                    }
-                }
-                .disabled(selectedPointIndex == nil)
-            )
-            .onAppear {
-                // Auto-select first waypoint if available
-                if let firstWaypointIndex = candidatePoints.firstIndex(where: { $0.isWaypoint }) {
-                    selectedPointIndex = firstWaypointIndex
-                }
-
-                // Center map on all points
-                let allCoords = candidatePoints.compactMap { candidate -> CLLocationCoordinate2D? in
-                    guard let lat = candidate.point.latitude, let lon = candidate.point.longitude else { return nil }
-                    return CLLocationCoordinate2D(latitude: lat, longitude: lon)
-                }
-                if !allCoords.isEmpty {
-                    let displayCoords = CoordinateConverter.forMapDisplay(allCoords)
-                    let span = calculateSpan(for: displayCoords)
-                    let center = displayCoords[displayCoords.count / 2]
-                    cameraPosition = .region(MKCoordinateRegion(center: center, span: span))
-                }
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .loadTodayData)) { _ in
-                dismiss()
             }
         }
+        .onAppear {
+            // Auto-select first waypoint if available
+            if let firstWaypointIndex = candidatePoints.firstIndex(where: { $0.isWaypoint }) {
+                selectedPointIndex = firstWaypointIndex
+            }
+
+            // Center map on all points
+            let allCoords = candidatePoints.compactMap { candidate -> CLLocationCoordinate2D? in
+                guard let lat = candidate.point.latitude, let lon = candidate.point.longitude else { return nil }
+                return CLLocationCoordinate2D(latitude: lat, longitude: lon)
+            }
+            if !allCoords.isEmpty {
+                let displayCoords = CoordinateConverter.forMapDisplay(allCoords)
+                let span = calculateSpan(for: displayCoords)
+                let center = displayCoords[displayCoords.count / 2]
+                cameraPosition = .region(MKCoordinateRegion(center: center, span: span))
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .loadTodayData)) { _ in
+            dismissView()
+        }
+    }
+
+    private var candidateMapView: some View {
+        Map(position: $cameraPosition) {
+            // Render track polylines so track-only merges are immediately visible on the map.
+            ForEach(items.filter { $0.type == .track }) { item in
+                let coords = CoordinateConverter.forMapDisplay(
+                    item.points.compactMap { pt -> CLLocationCoordinate2D? in
+                        guard let lat = pt.latitude, let lon = pt.longitude else { return nil }
+                        return CLLocationCoordinate2D(latitude: lat, longitude: lon)
+                    }
+                )
+                if coords.count >= 2 {
+                    MapPolyline(coordinates: coords)
+                        .stroke(Color.blue.opacity(0.6), lineWidth: 3)
+                }
+            }
+
+            ForEach(Array(candidatePoints.enumerated()), id: \.offset) { index, candidate in
+                if let lat = candidate.point.latitude, let lon = candidate.point.longitude {
+                    let coord = CoordinateConverter.forMapDisplay(CLLocationCoordinate2D(latitude: lat, longitude: lon))
+                    if index == selectedPointIndex {
+                        Annotation("Selected", coordinate: coord) {
+                            ZStack {
+                                Circle()
+                                    .fill(Color.white)
+                                Circle()
+                                    .fill(Color.blue)
+                                    .padding(3)
+                            }
+                            .frame(width: 24, height: 24)
+                        }
+                    } else if candidate.isWaypoint {
+                        Annotation(candidate.label, coordinate: coord) {
+                            Circle()
+                                .fill(Color.orange.opacity(0.85))
+                                .overlay(Circle().stroke(Color.white, lineWidth: 1.5))
+                                .frame(width: 12, height: 12)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var candidateListView: some View {
+        List {
+            Section {
+                ForEach(Array(candidatePoints.enumerated()), id: \.offset) { index, candidate in
+                    Button(action: {
+                        selectedPointIndex = index
+                        if let lat = candidate.point.latitude, let lon = candidate.point.longitude {
+                            let displayCoord = CoordinateConverter.forMapDisplay(CLLocationCoordinate2D(latitude: lat, longitude: lon))
+                            withAnimation {
+                                cameraPosition = .region(MKCoordinateRegion(
+                                    center: displayCoord,
+                                    span: MKCoordinateSpan(latitudeDelta: 0.005, longitudeDelta: 0.005)
+                                ))
+                            }
+                        }
+                    }) {
+                        HStack {
+                            Image(systemName: candidate.isWaypoint ? "mappin.circle.fill" : "circle.fill")
+                                .foregroundColor(candidate.isWaypoint ? .orange : .blue)
+                                .font(.caption)
+                                .frame(width: 24)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(candidate.label)
+                                    .foregroundColor(.primary)
+                                if let lat = candidate.point.latitude, let lon = candidate.point.longitude {
+                                    Text(String(format: "%.5f, %.5f", lat, lon))
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+                                if let time = candidate.point.time {
+                                    Text(formatDateToHoursMinutes(time))
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+                            }
+
+                            Spacer()
+
+                            if index == selectedPointIndex {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundColor(.blue)
+                            }
+                        }
+                    }
+                    .listRowBackground(index == selectedPointIndex ? Color.blue.opacity(0.1) : Color.clear)
+                }
+            } header: {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Choose Visit Time and Location")
+                    Text("You will be able to edit the point before committing the merge")
+                        .font(.footnote)
+                        .textCase(.none)
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
     }
 }
 

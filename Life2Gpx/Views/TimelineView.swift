@@ -611,14 +611,14 @@ final class TimelinePhotoStore: ObservableObject {
     }
 
     private func imageCacheKey(for photo: TimelinePhoto, displaySize: CGSize, contentMode: PHImageContentMode) -> String {
-        let scale = UIScreen.main.scale
+        let scale = ActiveDisplayMetrics.screenScale
         let widthBucket = Int(ceil(max(displaySize.width * scale, 1) / 32) * 32)
         let heightBucket = Int(ceil(max(displaySize.height * scale, 1) / 32) * 32)
         return "\(photo.id)-\(widthBucket)x\(heightBucket)-\(contentMode.rawValue)"
     }
 
     private func pixelTargetSize(for displaySize: CGSize) -> CGSize {
-        let scale = UIScreen.main.scale
+        let scale = ActiveDisplayMetrics.screenScale
         return CGSize(
             width: max(1, displaySize.width * scale),
             height: max(1, displaySize.height * scale)
@@ -1002,7 +1002,7 @@ struct TimelineView: View {
                 }
             }
         }
-        .sheet(isPresented: $showingEditSheet) {
+        .duoSheet(isPresented: $showingEditSheet, style: .fullDuoSplit) {
             if let timelineObject = editingTimelineObject {
                 if timelineObject.type == .waypoint {
                     EditVisitView(
@@ -1026,7 +1026,7 @@ struct TimelineView: View {
                 }
             }
         }
-        .sheet(item: $midnightEditContext, onDismiss: {
+        .duoSheet(item: $midnightEditContext, style: .fullDuoSplit, onDismiss: {
             midnightEditContext = nil
         }) { context in
             EditVisitView(

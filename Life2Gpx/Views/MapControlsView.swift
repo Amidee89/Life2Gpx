@@ -18,6 +18,7 @@ struct MapControlsView: View {
     @Binding var selectedDate: Date
     @Binding var timelineObjects: [TimelineObject]
     var safeAreaTop: CGFloat
+    var safeAreaBottom: CGFloat = 0
     var body: some View {
         GeometryReader { geometry in
             let noDataHeight: CGFloat = timelineObjects.isEmpty ? 92 : 0
@@ -67,6 +68,7 @@ struct MapControlsView: View {
                 }
             }
             .padding(.top, dynamicTopPadding)
+            .padding(.bottom, safeAreaBottom)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }

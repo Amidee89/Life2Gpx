@@ -5,6 +5,8 @@ import CoreGPX
 
 struct EditVisitView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.duoLayoutMetrics) private var duoMetrics
+    @Environment(\.duoDismiss) private var duoDismiss
     let timelineObject: TimelineObject
     var onSave: (Place?, Bool) -> Void
     var customSaveAction: ((_ updatedWaypoint: GPXWaypoint, _ place: Place?, _ wasUnknown: Bool) -> Void)? = nil
@@ -144,364 +146,137 @@ struct EditVisitView: View {
         }
     }
     
+    private func dismissView() {
+        if let duoDismiss {
+            duoDismiss()
+        } else {
+            dismiss()
+        }
+    }
+
     var body: some View {
-        NavigationView {
-            VStack(spacing: 0) {
-                Picker("Tab", selection: $selectedTab) {
-                    Text("Place").tag(EditVisitTab.place)
-                    Text("GPX Information").tag(EditVisitTab.gpxInfo)
+        ZStack {
+            if duoMetrics.isSideBySide {
+                DuoMapSplitView(mapIgnoresTopSafeArea: true) {
+                    visitMapView
+                } content: {
+                    editVisitNavigationContent
                 }
-                .pickerStyle(.segmented)
-                .padding(.horizontal)
-                .padding(.vertical, 8)
-                .background(Color(UIColor.systemGroupedBackground))
-                
-                List {
-                    if hasOutdatedPlaceInfo, let place = selectedPlace {
-                    Section {
-                        Button(action: {
-                            updateAllFieldsFromPlace(place)
-                        }) {
-                            HStack {
-                                Image(systemName: "arrow.up.circle.fill")
-                                    .font(.headline)
-                                    .foregroundColor(.blue)
-                                Text("Update all place info")
-                                    .bold()
-                                    .foregroundColor(.blue)
-                                Spacer()
-                            }
-                        }
-                    }
-                    .listRowBackground(Color.blue.opacity(0.1))
-                }
-
-                if selectedTab == .gpxInfo {
-                    if currentCoordinate != nil {
-                        Section("Visit Details") {
-                        Toggle("Show all fields and extensions", isOn: $showingAllExtensions.animation())
-                            .padding(.vertical, 8)
-
-                        // Split the date and time components
-                        HStack {
-                            // Date picker
-                            DatePicker("Date", 
-                                 selection: $visitDate,
-                                 displayedComponents: [.date])
-                        }
-                        
-                        HStack {
-                            DatePicker("Time", 
-                                 selection: $visitDate,
-                                 displayedComponents: [.hourAndMinute])
-                            
-                            let seconds = calendar.component(.second, from: visitDate)
-                            Text(":")
-                                .font(.system(size: 17, weight: .regular))
-                            
-                            Button(action: {
-                                showingSecondsPicker = true
-                            }) {
-                                Text(String(format: "%02d", seconds))
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
-                                    .background(Color(UIColor.tertiarySystemFill))
-                                    .cornerRadius(6)
-                                    .foregroundColor(.primary)
-                            }
-                            .popover(isPresented: $showingSecondsPicker) {
-                                Picker("Seconds", selection: Binding(
-                                    get: { seconds },
-                                    set: { newSeconds in
-                                        var components = calendar.dateComponents(
-                                            [.year, .month, .day, .hour, .minute],
-                                            from: visitDate
-                                        )
-                                        components.second = newSeconds
-                                        
-                                        if let newDate = calendar.date(from: components) {
-                                            visitDate = newDate
-                                            if let waypoint = workingWaypoint {
-                                                waypoint.time = newDate
-                                            }
-                                        }
-                                    }
-                                )) {
-                                    ForEach(0..<60) { second in
-                                        Text(String(format: "%02d", second)).tag(second)
-                                    }
-                                }
-                                .pickerStyle(.wheel)
-                                .labelsHidden()
-                                .frame(width: 80, height: 120)
-                                .padding(.vertical, 16)
-                            .padding(.horizontal, 8)
-                            .presentationCompactAdaptation(.popover)
-                        }
-                    }
-                    
-                    HStack {
-                        Text("Timezone")
-                        Spacer()
-                        let binding = Binding<String>(
-                            get: { editedExtensions[GPXExtensionKey.timezoneOffset.rawValue] ?? "" },
-                            set: { editedExtensions[GPXExtensionKey.timezoneOffset.rawValue] = $0 }
-                        )
-                        SimpleTimezoneEditor(secondsOffsetString: binding, referenceDate: visitDate)
-                    }
-                    
-                    LabeledContent("Latitude:") {
-                            TextField("", text: $latitudeString)
-                                .keyboardType(.numbersAndPunctuation)
-                                .focused($isInputActive)
-                                .multilineTextAlignment(.trailing)
-                        }
-                        
-                        LabeledContent("Longitude:") {
-                            TextField("", text: $longitudeString)
-                                .keyboardType(.numbersAndPunctuation)
-                                .focused($isInputActive)
-                                .multilineTextAlignment(.trailing)
-                        }
-                        
-                        LabeledContent("Elevation (m):") {
-                            TextField("", text: $elevationString)
-                                .keyboardType(.numbersAndPunctuation)
-                                .focused($isInputActive)
-                                .multilineTextAlignment(.trailing)
-                        }
-                        
-                        basicFieldsList
-                        
-                        if hasVisibleExtensions {
-                            Text("Extensions")
-                                .bold()
-                                .frame(maxWidth: .infinity, alignment: .center)
-                                .padding(.top, 12)
-                                .padding(.bottom, 4)
-                                
-                            extensionsList
-                        }
-                    }
-                    }
-                } else {
-                    placeDetailsSection
-                    
-                    if let coordinate = currentCoordinate {
-                        changePlaceSection(coordinate: coordinate)
-                    }
-                }
-                }
-                .safeAreaInset(edge: .bottom) {
-                    if showingPlaceSearch {
-                        Color.clear.frame(height: 100)
-                    }
-                }
+            } else {
+                editVisitNavigationContent
             }
-            .navigationTitle(navigationTitleText)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
-                    Button("Cancel") {
-                        dismiss()
-                    }
-                    .disabled(isSaving)
-                }
-                if customSaveAction == nil {
-                    ToolbarItem(placement: .principal) {
-                        Button(action: {
-                            showingDeleteConfirmation = true
-                        }) {
-                            Image(systemName: "trash")
-                                .foregroundColor(.red)
-                        }
-                        .disabled(isSaving)
-                    }
-                }
-                
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("Save") {
-                        guard !isSaving, let waypoint = workingWaypoint else { return }
-                        guard let newLat = latitudeString.parsedDecimalDouble(), newLat >= -90, newLat <= 90 else {
-                            localSaveErrorMessage = "Invalid latitude. Please enter a number between -90 and 90."
-                            showLocalSaveError = true
-                            return
-                        }
-                        guard let newLon = longitudeString.parsedDecimalDouble(), newLon >= -180, newLon <= 180 else {
-                            localSaveErrorMessage = "Invalid longitude. Please enter a number between -180 and 180."
-                            showLocalSaveError = true
-                            return
-                        }
-                        let trimmedEle = elevationString.trim()
-                        if trimmedEle.isEmpty {
-                            waypoint.elevation = nil
-                        } else if let parsedEle = trimmedEle.parsedDecimalDouble() {
-                            waypoint.elevation = parsedEle
-                        } else {
-                            localSaveErrorMessage = "Invalid elevation value."
-                            showLocalSaveError = true
-                            return
-                        }
-                        waypoint.latitude = newLat
-                        waypoint.longitude = newLon
-                        waypoint.time = visitDate
-                        
-                        if SettingsManager.shared.suggestIncreasePlaceRadius,
-                           let place = selectedPlace,
-                           place.placeId != "-1" {
-                            let visitLocation = CLLocationCoordinate2D(latitude: newLat, longitude: newLon)
-                            let insidePolygon: Bool
-                            if let polygonPoints = place.perimeterPolygonPoints, polygonPoints.count >= 3 {
-                                let polygon = polygonPoints.map { ($0.latitude, $0.longitude) }
-                                insidePolygon = CoordinateConverter.pointInPolygon(lat: newLat, lng: newLon, polygon: polygon)
-                            } else {
-                                insidePolygon = false
-                            }
-                            let distance = visitLocation.distance(to: place.centerCoordinate)
-                            if !insidePolygon && distance > place.radius {
-                                requiredRadius = distance
-                                let increase = distance - place.radius
-                                
-                                if increase > 500 {
-                                    radiusIncreaseWarning = "This will increase the radius by more than 500m (from \(Int(place.radius))m to \(Int(distance))m)."
-                                } else if distance > place.radius * 2 {
-                                    radiusIncreaseWarning = "This will more than double the radius (from \(Int(place.radius))m to \(Int(distance))m)."
-                                } else {
-                                    radiusIncreaseWarning = nil
-                                }
-                                
-                                showingRadiusIncreaseAlert = true
-                                return
-                            }
-                        }
-                        
-                        performSave()
-                    }
-                    .disabled(isSaving)
-                }
-                
-                ToolbarItem(placement: .keyboard) {
-                    HStack {
-                        Spacer()
-                        Button("Done") {
-                            isInputActive = false
-                            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-                        }
-                    }
-                    .frame(maxWidth: .infinity)
-                }
-            }
-            .sheet(isPresented: $showingNewPlaceSheet) {
-                if let coordinate = currentCoordinate {
-                    let initialElevation = timelineObject.points.first?.elevation
-                    let existingVisitAddress = editedExtensions[GPXExtensionKey.address.rawValue] ?? originalWaypoint?.extensions?[GPXExtensionKey.address.rawValue].text
+        }
+        .duoSheet(isPresented: $showingNewPlaceSheet, style: .fullDuoSplit) {
+            if let coordinate = currentCoordinate {
+                let initialElevation = timelineObject.points.first?.elevation
+                let existingVisitAddress = editedExtensions[GPXExtensionKey.address.rawValue] ?? originalWaypoint?.extensions?[GPXExtensionKey.address.rawValue].text
 
-                    EditPlaceView(
-                        place: Place(
-                            placeId: UUID().uuidString,
-                            name: "",
-                            center: Center(
-                                latitude: coordinate.latitude,
-                                longitude: coordinate.longitude
-                            ),
-                            radius: Double(SettingsManager.shared.defaultNewPlaceRadius),
-                            streetAddress: existingVisitAddress,
-                            secondsFromGMT: TimeZone.current.secondsFromGMT(),
-                            elevation: initialElevation
-                        ),
-                        isNewPlace: true,
-                        isFromEditVisit: true,
-                        onSave: { newPlace in
-                            // Set the new place as the currently selected place
-                            self.selectedPlace = newPlace
-                            
-                            // Refresh nearby places list
-                            if let coordinate = self.currentCoordinate {
-                                self.nearbyPlaces = PlaceManager.shared.findClosePlaces(to: coordinate)
-                            }
-                            
-                            // Dismiss the new place sheet
-                            self.showingNewPlaceSheet = false
-                        }
-                    )
-                }
-            }
-            .sheet(item: $draftPlaceFromVisit) { draftPlace in
                 EditPlaceView(
-                    place: draftPlace,
+                    place: Place(
+                        placeId: UUID().uuidString,
+                        name: "",
+                        center: Center(
+                            latitude: coordinate.latitude,
+                            longitude: coordinate.longitude
+                        ),
+                        radius: Double(SettingsManager.shared.defaultNewPlaceRadius),
+                        streetAddress: existingVisitAddress,
+                        secondsFromGMT: TimeZone.current.secondsFromGMT(),
+                        elevation: initialElevation
+                    ),
+                    isNewPlace: true,
+                    isFromEditVisit: true,
+                    onSave: { newPlace in
+                        // Set the new place as the currently selected place
+                        self.selectedPlace = newPlace
+                        
+                        // Refresh nearby places list
+                        if let coordinate = self.currentCoordinate {
+                            self.nearbyPlaces = PlaceManager.shared.findClosePlaces(to: coordinate)
+                        }
+                        
+                        // Dismiss the new place sheet
+                        self.showingNewPlaceSheet = false
+                    }
+                )
+            }
+        }
+        .duoSheet(item: $draftPlaceFromVisit, style: .fullDuoSplit) { draftPlace in
+            EditPlaceView(
+                place: draftPlace,
+                isNewPlace: true,
+                isFromEditVisit: true,
+                onSave: { newPlace in
+                    self.selectedPlace = newPlace
+                    if let coordinate = self.currentCoordinate {
+                        self.nearbyPlaces = PlaceManager.shared.findClosePlaces(to: coordinate)
+                    }
+                    self.draftPlaceFromVisit = nil
+                }
+            )
+        }
+        .duoSheet(isPresented: $showingEditPlaceSheet, style: .fullDuoSplit) {
+            if let place = selectedPlace {
+                EditPlaceView(
+                    place: place,
+                    isFromEditVisit: true,
+                    onSave: { updatedPlace in
+                        selectedPlace = updatedPlace
+                        if let coordinate = self.currentCoordinate {
+                            self.nearbyPlaces = PlaceManager.shared.findClosePlaces(to: coordinate)
+                        }
+                    },
+                    onDelete: {
+                        selectedPlace = nil
+                        if let coordinate = self.currentCoordinate {
+                            self.nearbyPlaces = PlaceManager.shared.findClosePlaces(to: coordinate)
+                        }
+                    }
+                )
+            }
+        }
+        .duoSheet(isPresented: $showingNewPlaceFromSearch, style: .fullDuoSplit) {
+            if let result = pendingSearchResult, currentCoordinate != nil {
+                let initialElevation = timelineObject.points.first?.elevation
+                let finalAddress = computeNewPlaceAddress(forSearchResult: result)
+
+                EditPlaceView(
+                    place: Place(
+                        placeId: UUID().uuidString,
+                        name: result.name,
+                        center: Center(latitude: result.latitude, longitude: result.longitude),
+                        radius: Double(SettingsManager.shared.defaultNewPlaceRadius),
+                        streetAddress: finalAddress,
+                        secondsFromGMT: TimeZone.current.secondsFromGMT(),
+                        mapboxPlaceId: result.provider == .mapbox ? result.id : nil,
+                        mapboxCategoryId: result.provider == .mapbox ? result.primaryCategoryId : nil,
+                        foursquareVenueId: result.provider == .foursquare ? result.id : nil,
+                        foursquareCategoryId: result.provider == .foursquare ? result.primaryCategoryId : nil,
+                        googlePlacesId: result.provider == .google ? result.id : nil,
+                        googlePlacesCategoryId: result.provider == .google ? result.primaryCategoryId : nil,
+                        yelpId: result.provider == .yelp ? result.id : nil,
+                        yelpCategoryId: result.provider == .yelp ? result.primaryCategoryId : nil,
+                        applePlaceId: result.provider == .apple ? result.id : nil,
+                        appleCategoryId: result.provider == .apple ? result.primaryCategoryId : nil,
+                        osmNodeId: result.provider == .openStreetMap ? result.id : nil,
+                        osmCategoryId: result.provider == .openStreetMap ? result.primaryCategoryId : nil,
+                        herePlaceId: result.provider == .here ? result.id : nil,
+                        hereCategoryId: result.provider == .here ? result.primaryCategoryId : nil,
+                        gaodePlaceId: result.provider == .gaode ? result.id : nil,
+                        gaodeCategoryId: result.provider == .gaode ? result.primaryCategoryId : nil,
+                        customIcon: result.resolvedIcon,
+                        elevation: initialElevation
+                    ),
                     isNewPlace: true,
                     isFromEditVisit: true,
                     onSave: { newPlace in
                         self.selectedPlace = newPlace
-                        if let coordinate = self.currentCoordinate {
-                            self.nearbyPlaces = PlaceManager.shared.findClosePlaces(to: coordinate)
+                        if let coord = self.currentCoordinate {
+                            self.nearbyPlaces = PlaceManager.shared.findClosePlaces(to: coord)
                         }
-                        self.draftPlaceFromVisit = nil
+                        self.showingNewPlaceFromSearch = false
                     }
                 )
-            }
-            .sheet(isPresented: $showingEditPlaceSheet) {
-                if let place = selectedPlace {
-                    EditPlaceView(
-                        place: place,
-                        isFromEditVisit: true,
-                        onSave: { updatedPlace in
-                            selectedPlace = updatedPlace
-                            if let coordinate = self.currentCoordinate {
-                                self.nearbyPlaces = PlaceManager.shared.findClosePlaces(to: coordinate)
-                            }
-                        },
-                        onDelete: {
-                            selectedPlace = nil
-                            if let coordinate = self.currentCoordinate {
-                                self.nearbyPlaces = PlaceManager.shared.findClosePlaces(to: coordinate)
-                            }
-                        }
-                    )
-                }
-            }
-            .sheet(isPresented: $showingNewPlaceFromSearch) {
-                if let result = pendingSearchResult, currentCoordinate != nil {
-                    let initialElevation = timelineObject.points.first?.elevation
-                    let finalAddress = computeNewPlaceAddress(forSearchResult: result)
-
-                    EditPlaceView(
-                        place: Place(
-                            placeId: UUID().uuidString,
-                            name: result.name,
-                            center: Center(latitude: result.latitude, longitude: result.longitude),
-                            radius: Double(SettingsManager.shared.defaultNewPlaceRadius),
-                            streetAddress: finalAddress,
-                            secondsFromGMT: TimeZone.current.secondsFromGMT(),
-                            mapboxPlaceId: result.provider == .mapbox ? result.id : nil,
-                            mapboxCategoryId: result.provider == .mapbox ? result.primaryCategoryId : nil,
-                            foursquareVenueId: result.provider == .foursquare ? result.id : nil,
-                            foursquareCategoryId: result.provider == .foursquare ? result.primaryCategoryId : nil,
-                            googlePlacesId: result.provider == .google ? result.id : nil,
-                            googlePlacesCategoryId: result.provider == .google ? result.primaryCategoryId : nil,
-                            yelpId: result.provider == .yelp ? result.id : nil,
-                            yelpCategoryId: result.provider == .yelp ? result.primaryCategoryId : nil,
-                            applePlaceId: result.provider == .apple ? result.id : nil,
-                            appleCategoryId: result.provider == .apple ? result.primaryCategoryId : nil,
-                            osmNodeId: result.provider == .openStreetMap ? result.id : nil,
-                            osmCategoryId: result.provider == .openStreetMap ? result.primaryCategoryId : nil,
-                            herePlaceId: result.provider == .here ? result.id : nil,
-                            hereCategoryId: result.provider == .here ? result.primaryCategoryId : nil,
-                            gaodePlaceId: result.provider == .gaode ? result.id : nil,
-                            gaodeCategoryId: result.provider == .gaode ? result.primaryCategoryId : nil,
-                            customIcon: result.resolvedIcon,
-                            elevation: initialElevation
-                        ),
-                        isNewPlace: true,
-                        isFromEditVisit: true,
-                        onSave: { newPlace in
-                            self.selectedPlace = newPlace
-                            if let coord = self.currentCoordinate {
-                                self.nearbyPlaces = PlaceManager.shared.findClosePlaces(to: coord)
-                            }
-                            self.showingNewPlaceFromSearch = false
-                        }
-                    )
-                }
             }
         }
         .alert(
@@ -514,14 +289,14 @@ struct EditVisitView: View {
                         if success {
                             NotificationManager.shared.cancelUnknownPlaceNotification(forWaypointTime: originalWaypoint.time)
                             onSave(nil, false)
-                            dismiss()
+                            dismissView()
                         } else {
                             localSaveErrorMessage = "Failed to delete visit from GPX file."
                             showLocalSaveError = true
                         }
                     }
                 } else {
-                    dismiss()
+                    dismissView()
                 }
             }
             Button("Cancel", role: .cancel) {}
@@ -828,14 +603,14 @@ struct EditVisitView: View {
         if let customSave = customSaveAction {
             isSaving = false
             customSave(finalWaypoint, finalPlace, wasOriginallyUnknown)
-            dismiss()
+            dismissView()
         } else if let originalWaypoint = self.originalWaypoint {
             GPXManager.shared.updateWaypoint(originalWaypoint: originalWaypoint, updatedWaypoint: finalWaypoint, forDate: fileDate) { success, errorMsg in
                 self.isSaving = false
                 if success {
                     self.timelineObject.startDate = self.visitDate
                     self.onSave(finalPlace, self.wasOriginallyUnknown)
-                    self.dismiss()
+                    self.dismissView()
                 } else {
                     let msg = errorMsg ?? "Failed to save visit to GPX file."
                     self.localSaveErrorMessage = msg
@@ -846,90 +621,343 @@ struct EditVisitView: View {
         } else {
             isSaving = false
             onSave(finalPlace, wasOriginallyUnknown)
-            dismiss()
+            dismissView()
+        }
+    }
+
+    private var editVisitNavigationContent: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                Picker("Tab", selection: $selectedTab) {
+                    Text("Place").tag(EditVisitTab.place)
+                    Text("GPX Information").tag(EditVisitTab.gpxInfo)
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal)
+                .padding(.vertical, 8)
+                .background(Color(UIColor.systemGroupedBackground))
+                
+                List {
+                    if hasOutdatedPlaceInfo, let place = selectedPlace {
+                        Section {
+                            Button(action: {
+                                updateAllFieldsFromPlace(place)
+                            }) {
+                                HStack {
+                                    Image(systemName: "arrow.up.circle.fill")
+                                        .font(.headline)
+                                        .foregroundColor(.blue)
+                                    Text("Update all place info")
+                                        .bold()
+                                        .foregroundColor(.blue)
+                                    Spacer()
+                                }
+                            }
+                        }
+                        .listRowBackground(Color.blue.opacity(0.1))
+                    }
+
+                    if selectedTab == .gpxInfo {
+                        if currentCoordinate != nil {
+                            Section("Visit Details") {
+                                Toggle("Show all fields and extensions", isOn: $showingAllExtensions.animation())
+                                    .padding(.vertical, 8)
+
+                                HStack {
+                                    DatePicker("Date",
+                                         selection: $visitDate,
+                                         displayedComponents: [.date])
+                                }
+                                
+                                HStack {
+                                    DatePicker("Time",
+                                         selection: $visitDate,
+                                         displayedComponents: [.hourAndMinute])
+                                    
+                                    let seconds = calendar.component(.second, from: visitDate)
+                                    Text(":")
+                                        .font(.system(size: 17, weight: .regular))
+                                    
+                                    Button(action: {
+                                        showingSecondsPicker = true
+                                    }) {
+                                        Text(String(format: "%02d", seconds))
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 6)
+                                            .background(Color(UIColor.tertiarySystemFill))
+                                            .cornerRadius(6)
+                                            .foregroundColor(.primary)
+                                    }
+                                    .popover(isPresented: $showingSecondsPicker) {
+                                        Picker("Seconds", selection: Binding(
+                                            get: { seconds },
+                                            set: { newSeconds in
+                                                var components = calendar.dateComponents(
+                                                    [.year, .month, .day, .hour, .minute],
+                                                    from: visitDate
+                                                )
+                                                components.second = newSeconds
+                                                
+                                                if let newDate = calendar.date(from: components) {
+                                                    visitDate = newDate
+                                                    if let waypoint = workingWaypoint {
+                                                        waypoint.time = newDate
+                                                    }
+                                                }
+                                            }
+                                        )) {
+                                            ForEach(0..<60) { second in
+                                                Text(String(format: "%02d", second)).tag(second)
+                                            }
+                                        }
+                                        .pickerStyle(.wheel)
+                                        .labelsHidden()
+                                        .frame(width: 80, height: 120)
+                                        .padding(.vertical, 16)
+                                        .padding(.horizontal, 8)
+                                        .presentationCompactAdaptation(.popover)
+                                    }
+                                }
+                                
+                                HStack {
+                                    Text("Timezone")
+                                    Spacer()
+                                    let binding = Binding<String>(
+                                        get: { editedExtensions[GPXExtensionKey.timezoneOffset.rawValue] ?? "" },
+                                        set: { editedExtensions[GPXExtensionKey.timezoneOffset.rawValue] = $0 }
+                                    )
+                                    SimpleTimezoneEditor(secondsOffsetString: binding, referenceDate: visitDate)
+                                }
+                                
+                                LabeledContent("Latitude:") {
+                                    TextField("", text: $latitudeString)
+                                        .keyboardType(.numbersAndPunctuation)
+                                        .focused($isInputActive)
+                                        .multilineTextAlignment(.trailing)
+                                }
+                                
+                                LabeledContent("Longitude:") {
+                                    TextField("", text: $longitudeString)
+                                        .keyboardType(.numbersAndPunctuation)
+                                        .focused($isInputActive)
+                                        .multilineTextAlignment(.trailing)
+                                }
+                                
+                                LabeledContent("Elevation (m):") {
+                                    TextField("", text: $elevationString)
+                                        .keyboardType(.numbersAndPunctuation)
+                                        .focused($isInputActive)
+                                        .multilineTextAlignment(.trailing)
+                                }
+                                
+                                basicFieldsList
+                                
+                                if hasVisibleExtensions {
+                                    Text("Extensions")
+                                        .bold()
+                                        .frame(maxWidth: .infinity, alignment: .center)
+                                        .padding(.top, 12)
+                                        .padding(.bottom, 4)
+                                        
+                                    extensionsList
+                                }
+                            }
+                        }
+                    } else {
+                        placeDetailsSection
+                        
+                        if let coordinate = currentCoordinate {
+                            changePlaceSection(coordinate: coordinate)
+                        }
+                    }
+                }
+                .safeAreaInset(edge: .bottom) {
+                    if showingPlaceSearch {
+                        Color.clear.frame(height: 100)
+                    }
+                }
+            }
+            .navigationTitle(navigationTitleText)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button("Cancel") {
+                        dismissView()
+                    }
+                    .disabled(isSaving)
+                }
+                if customSaveAction == nil {
+                    ToolbarItem(placement: .principal) {
+                        Button(action: {
+                            showingDeleteConfirmation = true
+                        }) {
+                            Image(systemName: "trash")
+                                .foregroundColor(.red)
+                        }
+                        .disabled(isSaving)
+                    }
+                }
+                
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("Save") {
+                        guard !isSaving, let waypoint = workingWaypoint else { return }
+                        guard let newLat = latitudeString.parsedDecimalDouble(), newLat >= -90, newLat <= 90 else {
+                            localSaveErrorMessage = "Invalid latitude. Please enter a number between -90 and 90."
+                            showLocalSaveError = true
+                            return
+                        }
+                        guard let newLon = longitudeString.parsedDecimalDouble(), newLon >= -180, newLon <= 180 else {
+                            localSaveErrorMessage = "Invalid longitude. Please enter a number between -180 and 180."
+                            showLocalSaveError = true
+                            return
+                        }
+                        let trimmedEle = elevationString.trim()
+                        if trimmedEle.isEmpty {
+                            waypoint.elevation = nil
+                        } else if let parsedEle = trimmedEle.parsedDecimalDouble() {
+                            waypoint.elevation = parsedEle
+                        } else {
+                            localSaveErrorMessage = "Invalid elevation value."
+                            showLocalSaveError = true
+                            return
+                        }
+                        waypoint.latitude = newLat
+                        waypoint.longitude = newLon
+                        waypoint.time = visitDate
+                        
+                        if SettingsManager.shared.suggestIncreasePlaceRadius,
+                           let place = selectedPlace,
+                           place.placeId != "-1" {
+                            let visitLocation = CLLocationCoordinate2D(latitude: newLat, longitude: newLon)
+                            let insidePolygon: Bool
+                            if let polygonPoints = place.perimeterPolygonPoints, polygonPoints.count >= 3 {
+                                let polygon = polygonPoints.map { ($0.latitude, $0.longitude) }
+                                insidePolygon = CoordinateConverter.pointInPolygon(lat: newLat, lng: newLon, polygon: polygon)
+                            } else {
+                                insidePolygon = false
+                            }
+                            let distance = visitLocation.distance(to: place.centerCoordinate)
+                            if !insidePolygon && distance > place.radius {
+                                requiredRadius = distance
+                                let increase = distance - place.radius
+                                
+                                if increase > 500 {
+                                    radiusIncreaseWarning = "This will increase the radius by more than 500m (from \(Int(place.radius))m to \(Int(distance))m)."
+                                } else if distance > place.radius * 2 {
+                                    radiusIncreaseWarning = "This will more than double the radius (from \(Int(place.radius))m to \(Int(distance))m)."
+                                } else {
+                                    radiusIncreaseWarning = nil
+                                }
+                                
+                                showingRadiusIncreaseAlert = true
+                                return
+                            }
+                        }
+                        
+                        performSave()
+                    }
+                    .disabled(isSaving)
+                }
+                
+                ToolbarItem(placement: .keyboard) {
+                    HStack {
+                        Spacer()
+                        Button("Done") {
+                            isInputActive = false
+                            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+            }
+        }
+    }
+
+    private var visitMapView: some View {
+        ZStack(alignment: .bottomTrailing) {
+            MapReader { reader in
+                Map(position: $mapCameraPosition, interactionModes: [.pan, .zoom]) {
+                    if let coordinate = currentCoordinate {
+                        Annotation("Visit Location", coordinate: CoordinateConverter.forMapDisplay(coordinate)) {
+                            ZStack {
+                                Circle()
+                                    .fill(Color.white)
+                                Circle()
+                                    .fill(Color.black)
+                                    .padding(4)
+                            }
+                            .frame(width: 24, height: 24)
+                        }
+                    }
+
+                    if let place = selectedPlace {
+                        let placeDisplayCoord = CoordinateConverter.forMapDisplay(place.centerCoordinate)
+                        Annotation(place.name, coordinate: placeDisplayCoord) {
+                            ZStack {
+                                Circle()
+                                    .fill(Color.white)
+                                Circle()
+                                    .fill(Color.orange)
+                                    .padding(4)
+                            }
+                            .frame(width: 24, height: 24)
+                        }
+
+                        if let polygonPoints = place.perimeterPolygonPoints, polygonPoints.count >= 3 {
+                            let displayPoly = polygonPoints.map { CoordinateConverter.forMapDisplay(CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude)) }
+                            MapPolygon(coordinates: displayPoly)
+                                .stroke(Color.blue.opacity(0.6), lineWidth: 2)
+                                .foregroundStyle(Color.orange.opacity(0.35))
+                        } else {
+                            MapCircle(center: placeDisplayCoord, radius: place.radius)
+                                .stroke(Color.blue.opacity(0.5), lineWidth: 2)
+                                .foregroundStyle(Color.orange.opacity(0.5))
+                        }
+                    }
+                }
+                .onTapGesture { screenCoord in
+                    if let mapCoordinate = reader.convert(screenCoord, from: .local) {
+                        let coordinate = CoordinateConverter.fromMapDisplay(mapCoordinate)
+                        if let waypoint = workingWaypoint {
+                            waypoint.latitude = coordinate.latitude
+                            waypoint.longitude = coordinate.longitude
+                            latitudeString = String(format: "%.6f", coordinate.latitude)
+                            longitudeString = String(format: "%.6f", coordinate.longitude)
+                            nearbyPlaces = PlaceManager.shared.findClosePlaces(to: coordinate)
+                        }
+                    }
+                }
+            }
+
+            Image(systemName: "location.viewfinder")
+                .font(.title)
+                .padding()
+                .background(Color.blue)
+                .foregroundColor(.white)
+                .clipShape(Circle())
+                .shadow(radius: 3)
+                .scaleEffect(0.8)
+                .contentShape(Circle())
+                .onTapGesture {
+                    withAnimation {
+                        let newRegion = MKCoordinateRegion(
+                            center: CoordinateConverter.forMapDisplay(currentCoordinate ?? CLLocationCoordinate2D()),
+                            span: MKCoordinateSpan(latitudeDelta: 0.005, longitudeDelta: 0.005)
+                        )
+                        region = newRegion
+                        mapCameraPosition = .region(newRegion)
+                    }
+                }
+                .padding(.trailing, 16)
+                .padding(.bottom, duoMetrics.isSideBySide ? max(16, duoMetrics.safeAreaInsets.bottom + 12) : 16)
         }
     }
 
     private var placeDetailsSection: some View {
         Section("Place Details") {
-            ZStack(alignment: .bottomTrailing) {
-                MapReader { reader in
-                    Map(position: $mapCameraPosition, interactionModes: [.pan, .zoom]) {
-                        if let coordinate = currentCoordinate {
-                            Annotation("Visit Location", coordinate: CoordinateConverter.forMapDisplay(coordinate)) {
-                                ZStack {
-                                    Circle()
-                                        .fill(Color.white)
-                                    Circle()
-                                        .fill(Color.black)
-                                        .padding(4)
-                                }
-                                .frame(width: 24, height: 24)
-                            }
-                        }
-
-                        if let place = selectedPlace {
-                            let placeDisplayCoord = CoordinateConverter.forMapDisplay(place.centerCoordinate)
-                            Annotation(place.name, coordinate: placeDisplayCoord) {
-                                ZStack {
-                                    Circle()
-                                        .fill(Color.white)
-                                    Circle()
-                                        .fill(Color.orange)
-                                        .padding(4)
-                                }
-                                .frame(width: 24, height: 24)
-                            }
-
-                            if let polygonPoints = place.perimeterPolygonPoints, polygonPoints.count >= 3 {
-                                let displayPoly = polygonPoints.map { CoordinateConverter.forMapDisplay(CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude)) }
-                                MapPolygon(coordinates: displayPoly)
-                                    .stroke(Color.blue.opacity(0.6), lineWidth: 2)
-                                    .foregroundStyle(Color.orange.opacity(0.35))
-                            } else {
-                                MapCircle(center: placeDisplayCoord, radius: place.radius)
-                                    .stroke(Color.blue.opacity(0.5), lineWidth: 2)
-                                    .foregroundStyle(Color.orange.opacity(0.5))
-                            }
-                        }
-                    }
-                    .onTapGesture { screenCoord in
-                        if let mapCoordinate = reader.convert(screenCoord, from: .local) {
-                            let coordinate = CoordinateConverter.fromMapDisplay(mapCoordinate)
-                            if let waypoint = workingWaypoint {
-                                waypoint.latitude = coordinate.latitude
-                                waypoint.longitude = coordinate.longitude
-                                latitudeString = String(format: "%.6f", coordinate.latitude)
-                                longitudeString = String(format: "%.6f", coordinate.longitude)
-                                nearbyPlaces = PlaceManager.shared.findClosePlaces(to: coordinate)
-                            }
-                        }
-                    }
-                }
-                .frame(height: 200)
-                .clipShape(RoundedRectangle(cornerRadius: 10))
-
-                Image(systemName: "location.viewfinder")
-                    .font(.title)
-                    .padding()
-                    .background(Color.blue)
-                    .foregroundColor(.white)
-                    .clipShape(Circle())
-                    .shadow(radius: 3)
-                    .scaleEffect(0.8)
-                    .contentShape(Circle())
-                    .onTapGesture {
-                        withAnimation {
-                            let newRegion = MKCoordinateRegion(
-                                center: CoordinateConverter.forMapDisplay(currentCoordinate ?? CLLocationCoordinate2D()),
-                                span: MKCoordinateSpan(latitudeDelta: 0.005, longitudeDelta: 0.005)
-                            )
-                            region = newRegion
-                            mapCameraPosition = .region(newRegion)
-                        }
-                    }
-                    .padding(.trailing, 16)
-                    .padding(.bottom, 16)
+            if !duoMetrics.isSideBySide {
+                visitMapView
+                    .frame(height: 200)
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
             }
 
             if let place = selectedPlace {
@@ -1498,7 +1526,7 @@ struct EditVisitView: View {
                         showingPlaceSearch = false
                     }
                 )
-                .frame(height: UIScreen.main.bounds.height * 0.5)
+                .frame(height: max(260, (duoMetrics.containerSize.height > 0 ? duoMetrics.containerSize.height : ActiveDisplayMetrics.screenBounds.height) * 0.48))
             } else {
                 TextField("Search places", text: $searchText)
                     .focused($isInputActive)
@@ -1708,7 +1736,7 @@ struct EditVisitView_Previews: PreviewProvider {
         )
         
         
-        NavigationView {
+        NavigationStack {
             EditVisitView(
                 timelineObject: previewTimelineObject,
                 fileDate: Date(),

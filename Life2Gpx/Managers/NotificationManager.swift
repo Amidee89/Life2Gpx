@@ -10,6 +10,7 @@ class NotificationManager: ObservableObject {
     @Published var pendingUnknownTrackUserInfo: [AnyHashable: Any]? = nil
     @Published var pendingDailyRecapDate: Date? = nil
     private var lastNotificationNavigationDate: Date? = nil
+    private let notificationQueue = DispatchQueue(label: "com.DeltaCygniLabs.Life2Gpx.NotificationManager.queue", qos: .utility)
 
     var hasRecentOrPendingNotificationNavigation: Bool {
         if pendingUnknownPlaceUserInfo != nil || pendingUnknownTrackUserInfo != nil || pendingDailyRecapDate != nil {
@@ -335,8 +336,6 @@ class NotificationManager: ObservableObject {
         now: Date,
         center: UNUserNotificationCenter
     ) {
-        center.removePendingNotificationRequests(withIdentifiers: [identifier])
-
         let calendar = Calendar.autoupdatingCurrent
         let timeComponents = calendar.dateComponents([.hour, .minute], from: time)
         var matchingComponents = calendar.dateComponents([.year, .month, .day], from: now)
@@ -353,19 +352,20 @@ class NotificationManager: ObservableObject {
 
         let trigger = UNCalendarNotificationTrigger(dateMatching: matchingComponents, repeats: false)
         let request = UNNotificationRequest(identifier: identifier, content: content, trigger: trigger)
-        center.add(request) { error in
-            if let error = error {
-                LogManager.shared.logData(context: "NotificationManager", content: "Error scheduling \(identifier): \(error.localizedDescription)", verbosity: 2)
-            } else {
-                LogManager.shared.logData(context: "NotificationManager", content: "Scheduled \(identifier) for today at \(timeComponents.hour ?? 0):\(timeComponents.minute ?? 0).", verbosity: 3)
+
+        notificationQueue.async {
+            center.removePendingNotificationRequests(withIdentifiers: [identifier])
+            center.add(request) { error in
+                if let error = error {
+                    LogManager.shared.logData(context: "NotificationManager", content: "Error scheduling \(identifier): \(error.localizedDescription)", verbosity: 2)
+                } else {
+                    LogManager.shared.logData(context: "NotificationManager", content: "Scheduled \(identifier) for today at \(timeComponents.hour ?? 0):\(timeComponents.minute ?? 0).", verbosity: 3)
+                }
             }
         }
     }
 
     private func sendImmediateRecapNotification(identifier: String, title: String, body: String, fileDate: Date) {
-        let center = UNUserNotificationCenter.current()
-        center.removePendingNotificationRequests(withIdentifiers: [identifier])
-
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
@@ -376,11 +376,15 @@ class NotificationManager: ObservableObject {
         let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 1, repeats: false)
         let request = UNNotificationRequest(identifier: identifier, content: content, trigger: trigger)
 
-        center.add(request) { error in
-            if let error = error {
-                LogManager.shared.logData(context: "NotificationManager", content: "Error sending immediate \(identifier): \(error.localizedDescription)", verbosity: 2)
-            } else {
-                LogManager.shared.logData(context: "NotificationManager", content: "Delivered immediate \(identifier).", verbosity: 3)
+        notificationQueue.async {
+            let center = UNUserNotificationCenter.current()
+            center.removePendingNotificationRequests(withIdentifiers: [identifier])
+            center.add(request) { error in
+                if let error = error {
+                    LogManager.shared.logData(context: "NotificationManager", content: "Error sending immediate \(identifier): \(error.localizedDescription)", verbosity: 2)
+                } else {
+                    LogManager.shared.logData(context: "NotificationManager", content: "Delivered immediate \(identifier).", verbosity: 3)
+                }
             }
         }
     }
@@ -396,16 +400,20 @@ class NotificationManager: ObservableObject {
     }
 
     func cancelDailyActivityRecapNotification() {
-        let center = UNUserNotificationCenter.current()
-        center.removePendingNotificationRequests(withIdentifiers: ["DailyActivityRecap"])
-        center.removeDeliveredNotifications(withIdentifiers: ["DailyActivityRecap"])
+        notificationQueue.async {
+            let center = UNUserNotificationCenter.current()
+            center.removePendingNotificationRequests(withIdentifiers: ["DailyActivityRecap"])
+            center.removeDeliveredNotifications(withIdentifiers: ["DailyActivityRecap"])
+        }
         LogManager.shared.logData(context: "NotificationManager", content: "Cancelled DailyActivityRecap notification.", verbosity: 4)
     }
 
     func cancelDailyUnknownItemsRecapNotification() {
-        let center = UNUserNotificationCenter.current()
-        center.removePendingNotificationRequests(withIdentifiers: ["DailyUnknownItemsRecap"])
-        center.removeDeliveredNotifications(withIdentifiers: ["DailyUnknownItemsRecap"])
+        notificationQueue.async {
+            let center = UNUserNotificationCenter.current()
+            center.removePendingNotificationRequests(withIdentifiers: ["DailyUnknownItemsRecap"])
+            center.removeDeliveredNotifications(withIdentifiers: ["DailyUnknownItemsRecap"])
+        }
         LogManager.shared.logData(context: "NotificationManager", content: "Cancelled DailyUnknownItemsRecap notification.", verbosity: 4)
     }
 
@@ -422,9 +430,6 @@ class NotificationManager: ObservableObject {
             cancelUnknownTrackNotification()
             return
         }
-
-        let center = UNUserNotificationCenter.current()
-        center.removePendingNotificationRequests(withIdentifiers: ["UnknownTrackType"])
 
         let content = UNMutableNotificationContent()
         content.title = count == 1 ? "Unknown Track Type Detected" : "Unknown Track Types Detected"
@@ -446,11 +451,15 @@ class NotificationManager: ObservableObject {
         let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 1, repeats: false)
         let request = UNNotificationRequest(identifier: "UnknownTrackType", content: content, trigger: trigger)
 
-        center.add(request) { error in
-            if let error = error {
-                LogManager.shared.logData(context: "NotificationManager", content: "Error scheduling UnknownTrackType: \(error.localizedDescription)", verbosity: 2)
-            } else {
-                LogManager.shared.logData(context: "NotificationManager", content: "Scheduled UnknownTrackType notification: \(count) unknown tracks for date \(date).", verbosity: 3)
+        notificationQueue.async {
+            let center = UNUserNotificationCenter.current()
+            center.removePendingNotificationRequests(withIdentifiers: ["UnknownTrackType"])
+            center.add(request) { error in
+                if let error = error {
+                    LogManager.shared.logData(context: "NotificationManager", content: "Error scheduling UnknownTrackType: \(error.localizedDescription)", verbosity: 2)
+                } else {
+                    LogManager.shared.logData(context: "NotificationManager", content: "Scheduled UnknownTrackType notification: \(count) unknown tracks for date \(date).", verbosity: 3)
+                }
             }
         }
     }
@@ -473,9 +482,11 @@ class NotificationManager: ObservableObject {
     }
 
     func cancelUnknownTrackNotification() {
-        let center = UNUserNotificationCenter.current()
-        center.removePendingNotificationRequests(withIdentifiers: ["UnknownTrackType"])
-        center.removeDeliveredNotifications(withIdentifiers: ["UnknownTrackType"])
+        notificationQueue.async {
+            let center = UNUserNotificationCenter.current()
+            center.removePendingNotificationRequests(withIdentifiers: ["UnknownTrackType"])
+            center.removeDeliveredNotifications(withIdentifiers: ["UnknownTrackType"])
+        }
         LogManager.shared.logData(context: "NotificationManager", content: "Cancelled pending and delivered UnknownTrackType notification.", verbosity: 4)
     }
 }

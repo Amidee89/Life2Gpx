@@ -11,6 +11,8 @@ import CoreLocation
 
 struct FindDuplicatesView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.duoLayoutMetrics) private var duoMetrics
+    @Environment(\.duoDismiss) private var duoDismiss
 
     var isPresentedAsSheet: Bool = false
     var onDidModifyPlaces: (() -> Void)? = nil
@@ -63,58 +65,85 @@ struct FindDuplicatesView: View {
 
     // MARK: - Body
 
-    var body: some View {
-        VStack(spacing: 0) {
-            filterHeader
-
-            if isScanning && allConflicts.isEmpty {
-                Spacer()
-                ProgressView("Scanning places…")
-                Spacer()
-            } else if displayedConflicts.isEmpty {
-                emptyStateView
-            } else {
-                if let conflict = selectedConflict {
-                    conflictMapPreview(for: conflict)
-                    selectedConflictActionBar(for: conflict)
-                    Divider()
-                }
-
-                conflictsList
-            }
+    private func dismissView() {
+        if let duoDismiss {
+            duoDismiss()
+        } else {
+            dismiss()
         }
-        .navigationTitle("Duplicates & Overlaps")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            if isPresentedAsSheet {
-                ToolbarItem(placement: .navigationBarLeading) {
-                    Button("Done") {
-                        dismiss()
-                    }
-                }
-            }
+    }
 
-            ToolbarItem(placement: .navigationBarTrailing) {
-                Menu {
-                    Toggle("Show Ignored (\(ignoredCount))", isOn: $showIgnored)
-                    Toggle("Include Inactive Overlaps", isOn: $includeInactiveOverlaps)
-                    Divider()
-                    Button {
-                        scanConflicts()
-                    } label: {
-                        Label("Rescan", systemImage: "arrow.clockwise")
-                    }
-                    if ignoredCount > 0 {
-                        Button(role: .destructive) {
-                            PlaceManager.shared.clearIgnoredConflictPairs()
-                            scanConflicts()
-                            onDidModifyPlaces?()
-                        } label: {
-                            Label("Reset Ignored Pairs", systemImage: "eye")
+    var body: some View {
+        ZStack {
+            if duoMetrics.isSideBySide {
+                DuoMapSplitView(mapIgnoresTopSafeArea: true) {
+                    if let conflict = selectedConflict {
+                        conflictMapPreview(for: conflict, fillHeight: true)
+                    } else {
+                        ZStack {
+                            Color(.systemGroupedBackground)
+                                .ignoresSafeArea()
+                            VStack(spacing: 12) {
+                                Image(systemName: isScanning ? "map" : "checkmark.seal.fill")
+                                    .font(.system(size: 48))
+                                    .foregroundColor(isScanning ? .secondary : .green)
+                                Text(isScanning ? "Scanning places…" : "No Map Conflicts")
+                                    .font(.headline)
+                                    .foregroundColor(.secondary)
+                            }
                         }
                     }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
+                } content: {
+                    NavigationStack {
+                        VStack(spacing: 0) {
+                            filterHeader
+
+                            if isScanning && allConflicts.isEmpty {
+                                Spacer()
+                                ProgressView("Scanning places…")
+                                Spacer()
+                            } else if displayedConflicts.isEmpty {
+                                emptyStateView
+                            } else {
+                                if let conflict = selectedConflict {
+                                    selectedConflictActionBar(for: conflict)
+                                    Divider()
+                                }
+
+                                conflictsList
+                            }
+                        }
+                        .navigationTitle("Duplicates & Overlaps")
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            findDuplicatesToolbarContent(showLeadingDismiss: true)
+                        }
+                    }
+                }
+            } else {
+                VStack(spacing: 0) {
+                    filterHeader
+
+                    if isScanning && allConflicts.isEmpty {
+                        Spacer()
+                        ProgressView("Scanning places…")
+                        Spacer()
+                    } else if displayedConflicts.isEmpty {
+                        emptyStateView
+                    } else {
+                        if let conflict = selectedConflict {
+                            conflictMapPreview(for: conflict, fillHeight: false)
+                            selectedConflictActionBar(for: conflict)
+                            Divider()
+                        }
+
+                        conflictsList
+                    }
+                }
+                .navigationTitle("Duplicates & Overlaps")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    findDuplicatesToolbarContent(showLeadingDismiss: isPresentedAsSheet)
                 }
             }
         }
@@ -130,12 +159,12 @@ struct FindDuplicatesView: View {
         .onChange(of: showIgnored) { _, _ in
             syncSelectionAndCamera()
         }
-        .sheet(item: $mergeTargetConflict) { conflict in
+        .duoSheet(item: $mergeTargetConflict, style: .rightPane) { conflict in
             MergePlacesSheet(conflict: conflict) { primary, secondary, strategy in
                 performMerge(primary: primary, secondary: secondary, strategy: strategy)
             }
         }
-        .sheet(item: $editingPlace) { place in
+        .duoSheet(item: $editingPlace, style: .fullDuoSplit) { place in
             EditPlaceView(place: place)
                 .onDisappear {
                     scanConflicts()
@@ -161,6 +190,50 @@ struct FindDuplicatesView: View {
             Button("OK", role: .cancel) {}
         } message: {
             Text(errorMessage)
+        }
+    }
+
+    @ToolbarContentBuilder
+    private func findDuplicatesToolbarContent(showLeadingDismiss: Bool) -> some ToolbarContent {
+        if showLeadingDismiss {
+            ToolbarItem(placement: .navigationBarLeading) {
+                if isPresentedAsSheet {
+                    Button("Done") {
+                        dismissView()
+                    }
+                } else {
+                    Button(action: {
+                        dismissView()
+                    }) {
+                        Image(systemName: "chevron.backward")
+                    }
+                    .accessibilityLabel("Back")
+                }
+            }
+        }
+
+        ToolbarItem(placement: .navigationBarTrailing) {
+            Menu {
+                Toggle("Show Ignored (\(ignoredCount))", isOn: $showIgnored)
+                Toggle("Include Inactive Overlaps", isOn: $includeInactiveOverlaps)
+                Divider()
+                Button {
+                    scanConflicts()
+                } label: {
+                    Label("Rescan", systemImage: "arrow.clockwise")
+                }
+                if ignoredCount > 0 {
+                    Button(role: .destructive) {
+                        PlaceManager.shared.clearIgnoredConflictPairs()
+                        scanConflicts()
+                        onDidModifyPlaces?()
+                    } label: {
+                        Label("Reset Ignored Pairs", systemImage: "eye")
+                    }
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+            }
         }
     }
 
@@ -228,7 +301,7 @@ struct FindDuplicatesView: View {
     // MARK: - Map Preview
 
     @ViewBuilder
-    private func conflictMapPreview(for conflict: PlaceConflict) -> some View {
+    private func conflictMapPreview(for conflict: PlaceConflict, fillHeight: Bool) -> some View {
         let coordA = CoordinateConverter.forMapDisplay(conflict.placeA.coordinate)
         let coordB = CoordinateConverter.forMapDisplay(conflict.placeB.coordinate)
         let polyA = PlaceConflictDetector.validPolygon(for: conflict.placeA)?.map {
@@ -275,7 +348,8 @@ struct FindDuplicatesView: View {
         .mapControls {
             MapScaleView()
         }
-        .frame(height: 220)
+        .frame(height: fillHeight ? nil : 220)
+        .frame(maxHeight: fillHeight ? .infinity : nil)
         .overlay(alignment: .topTrailing) {
             Text(formattedDistance(conflict.distanceMeters) + " apart")
                 .font(.caption2.weight(.semibold))
@@ -283,7 +357,8 @@ struct FindDuplicatesView: View {
                 .padding(.vertical, 4)
                 .background(.ultraThinMaterial)
                 .clipShape(Capsule())
-                .padding(8)
+                .padding(.top, fillHeight ? max(8, duoMetrics.safeAreaInsets.top + 8) : 8)
+                .padding(.trailing, 8)
         }
     }
 
@@ -672,6 +747,7 @@ struct FindDuplicatesView: View {
 
 private struct MergePlacesSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.duoDismiss) private var duoDismiss
 
     let conflict: PlaceConflict
     let onConfirmMerge: (_ primary: Place, _ secondary: Place, _ strategy: PlaceMergeGeometryStrategy) -> Void
@@ -752,7 +828,13 @@ private struct MergePlacesSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
+                    Button("Cancel") {
+                        if let duoDismiss {
+                            duoDismiss()
+                        } else {
+                            dismiss()
+                        }
+                    }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Merge") {

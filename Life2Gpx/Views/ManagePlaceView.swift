@@ -11,6 +11,8 @@ import CoreLocation
 
 struct ManagePlacesView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.duoLayoutMetrics) private var duoMetrics
+    @Environment(\.duoDismiss) private var duoDismiss
     @EnvironmentObject var locationManager: LocationManager
     @StateObject private var viewModel: ManagePlacesViewModel
     
@@ -110,123 +112,61 @@ struct ManagePlacesView: View {
     }
     
     // MARK: - Main Body
-    
+
+    private func dismissView() {
+        if let duoDismiss {
+            duoDismiss()
+        } else {
+            dismiss()
+        }
+    }
+
     var body: some View {
-        GeometryReader { geometry in
-            let currentMapHeight = resolvedMapHeight(in: geometry)
-            let isMapCollapsed = currentMapHeight <= 0
-            let topSlotHeight = isMapCollapsed ? mapHandleHeight : currentMapHeight
-            let mapFrameHeight = isMapCollapsed ? 1 : currentMapHeight
-            let isMapVisible = !isMapCollapsed
-            
-            ZStack(alignment: .top) {
-                VStack(spacing: 0) {
-                    // Top Map Container
-                    ZStack(alignment: .top) {
-                        mapView
-                            .frame(height: mapFrameHeight)
-                            .clipped()
-                            .opacity(isMapVisible ? 1 : 0)
-                            .allowsHitTesting(isMapVisible)
-                    }
-                    .frame(height: topSlotHeight)
-                    
-                    // Bottom Split Content: Status count header + Compact Places List
-                    VStack(spacing: 0) {
-                        placesStatusBar
-                        placesListView
-                    }
-                }
-                
-                // Draggable Resize Handle
-                PanelResizeHandleView(isCollapsed: isMapCollapsed)
-                    .frame(width: geometry.size.width, height: mapHandleHeight)
-                    .position(x: geometry.size.width / 2, y: topSlotHeight - (mapHandleHeight / 2))
-                    .zIndex(2)
-                    .gesture(
-                        DragGesture(minimumDistance: 0, coordinateSpace: .named(mapSplitCoordinateSpace))
-                            .onChanged { value in
-                                updateMapPanelHeight(for: value.location.y, in: geometry)
-                            }
-                            .onEnded { value in
-                                finishMapPanelHeightDrag(at: value.location.y, in: geometry)
-                            }
-                    )
-            }
-            .coordinateSpace(name: mapSplitCoordinateSpace)
-        }
-        .navigationTitle("Places")
-        .navigationBarTitleDisplayMode(.inline)
-        .navigationBarBackButtonHidden(true)
-        .toolbar {
-            ToolbarItemGroup(placement: .navigationBarLeading) {
-                Button(action: {
-                    dismiss()
-                }) {
-                    Image(systemName: "chevron.backward")
-                }
-                .accessibilityLabel("Back")
-
-                Button(action: {
-                    showSharePlacesPopover = true
-                }) {
-                    Image(systemName: "square.and.arrow.up")
-                }
-                .disabled(viewModel.places.isEmpty)
-                .accessibilityLabel("Share places")
-                .popover(isPresented: $showSharePlacesPopover, arrowEdge: .top) {
-                    SharePlacesPopoverView(
-                        totalPlacesCount: viewModel.places.count,
-                        selectedPlace: selectedPlace,
-                        onShareAll: { anonymize in
-                            prepareSharePlaces(viewModel.places, anonymize: anonymize, stem: "Life2Gpx-AllPlaces")
-                            showSharePlacesPopover = false
-                        },
-                        onShareSelected: { place, anonymize in
-                            let stem = anonymize ? "Life2Gpx-Place" : "Life2Gpx-\(place.name)"
-                            prepareSharePlaces([place], anonymize: anonymize, stem: stem)
-                            showSharePlacesPopover = false
+        ZStack {
+            if duoMetrics.isSideBySide {
+                DuoMapSplitView(
+                    mapIgnoresTopSafeArea: true,
+                    rightBackground: Color(.systemBackground)
+                ) {
+                    mapView
+                } content: {
+                    NavigationStack {
+                        VStack(spacing: 0) {
+                            placesStatusBar
+                            placesListView
                         }
-                    )
-                    .onDisappear {
-                        if let url = pendingSharePlacesURL {
-                            pendingSharePlacesURL = nil
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                                self.sharePlacesItem = ExportedFileShareItem(url: url)
-                            }
+                        .navigationTitle("Places")
+                        .navigationBarTitleDisplayMode(.inline)
+                        .navigationBarBackButtonHidden(true)
+                        .toolbar {
+                            managePlacesToolbarContent
                         }
+                        .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search Places")
                     }
                 }
-            }
-
-            ToolbarItemGroup(placement: .navigationBarTrailing) {
-                Button(action: {
-                    showingDuplicatesSheet = true
-                }) {
-                    HStack(spacing: 3) {
-                        Image(systemName: activeConflicts.isEmpty ? "checkmark.circle" : "exclamationmark.triangle.fill")
-                            .foregroundColor(activeConflicts.isEmpty ? .secondary : .orange)
-                        if !activeConflicts.isEmpty {
-                            Text("\(activeConflicts.count)")
-                                .font(.caption.weight(.semibold))
-                                .foregroundColor(.orange)
-                        }
+            } else {
+                compactManagePlacesBody
+                    .navigationTitle("Places")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .navigationBarBackButtonHidden(true)
+                    .toolbar {
+                        managePlacesToolbarContent
                     }
-                }
-                .accessibilityLabel("Duplicates and Overlaps")
-
-                Button(action: {
-                    isCreatingPlace = true
-                }) {
-                    Image(systemName: "plus")
-                }
+                    .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search Places")
             }
         }
-        .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search Places")
-        .sheet(isPresented: $showingDuplicatesSheet) {
-            NavigationStack {
-                FindDuplicatesView(isPresentedAsSheet: true) {
-                    reloadPlacesAndConflicts()
+        .duoSheet(isPresented: $showingDuplicatesSheet, style: .fullDuoSplit) {
+            Group {
+                if duoMetrics.isSideBySide {
+                    FindDuplicatesView(isPresentedAsSheet: true) {
+                        reloadPlacesAndConflicts()
+                    }
+                } else {
+                    NavigationStack {
+                        FindDuplicatesView(isPresentedAsSheet: true) {
+                            reloadPlacesAndConflicts()
+                        }
+                    }
                 }
             }
             .onDisappear {
@@ -241,7 +181,7 @@ struct ManagePlacesView: View {
         } message: {
             Text(sharePlacesErrorMessage ?? "Unknown error")
         }
-        .sheet(isPresented: $isEditingPlace) {
+        .duoSheet(isPresented: $isEditingPlace, style: .fullDuoSplit) {
             if let selectedPlace {
                 EditPlaceView(place: selectedPlace)
                     .onDisappear {
@@ -254,7 +194,7 @@ struct ManagePlacesView: View {
                     }
             }
         }
-        .sheet(isPresented: $isCreatingPlace) {
+        .duoSheet(isPresented: $isCreatingPlace, style: .fullDuoSplit) {
             let initialCoord = locationManager.currentRawLocation?.coordinate ?? CLLocationCoordinate2D(latitude: 37.7749, longitude: -122.4194)
             EditPlaceView(
                 place: Place(
@@ -300,6 +240,124 @@ struct ManagePlacesView: View {
             showSharePlacesPopover = false
             selectedPlace = nil
             reloadPlacesAndConflicts()
+        }
+    }
+
+    private var compactManagePlacesBody: some View {
+        GeometryReader { geometry in
+            let currentMapHeight = resolvedMapHeight(in: geometry)
+            let isMapCollapsed = currentMapHeight <= 0
+            let topSlotHeight = isMapCollapsed ? mapHandleHeight : currentMapHeight
+            let mapFrameHeight = isMapCollapsed ? 1 : currentMapHeight
+            let isMapVisible = !isMapCollapsed
+            
+            ZStack(alignment: .top) {
+                VStack(spacing: 0) {
+                    // Top Map Container
+                    ZStack(alignment: .top) {
+                        mapView
+                            .frame(height: mapFrameHeight)
+                            .clipped()
+                            .opacity(isMapVisible ? 1 : 0)
+                            .allowsHitTesting(isMapVisible)
+                    }
+                    .frame(height: topSlotHeight)
+                    
+                    // Bottom Split Content: Status count header + Compact Places List
+                    VStack(spacing: 0) {
+                        placesStatusBar
+                        placesListView
+                    }
+                }
+                
+                // Draggable Resize Handle
+                PanelResizeHandleView(isCollapsed: isMapCollapsed)
+                    .frame(width: geometry.size.width, height: mapHandleHeight)
+                    .position(x: geometry.size.width / 2, y: topSlotHeight - (mapHandleHeight / 2))
+                    .zIndex(2)
+                    .gesture(
+                        DragGesture(minimumDistance: 0, coordinateSpace: .named(mapSplitCoordinateSpace))
+                            .onChanged { value in
+                                updateMapPanelHeight(for: value.location.y, in: geometry)
+                            }
+                            .onEnded { value in
+                                finishMapPanelHeightDrag(at: value.location.y, in: geometry)
+                            }
+                    )
+            }
+            .coordinateSpace(name: mapSplitCoordinateSpace)
+        }
+    }
+
+    @ToolbarContentBuilder
+    private var managePlacesToolbarContent: some ToolbarContent {
+        ToolbarItem(placement: .navigationBarLeading) {
+            Button(action: {
+                dismissView()
+            }) {
+                Image(systemName: "chevron.backward")
+            }
+            .accessibilityLabel("Back")
+        }
+
+        if #available(iOS 26.0, *) {
+            ToolbarSpacer(.fixed, placement: .navigationBarLeading)
+        }
+
+        ToolbarItem(placement: .navigationBarLeading) {
+            Button(action: {
+                showSharePlacesPopover = true
+            }) {
+                Image(systemName: "square.and.arrow.up")
+            }
+            .disabled(viewModel.places.isEmpty)
+            .accessibilityLabel("Share places")
+            .popover(isPresented: $showSharePlacesPopover, arrowEdge: .top) {
+                SharePlacesPopoverView(
+                    totalPlacesCount: viewModel.places.count,
+                    selectedPlace: selectedPlace,
+                    onShareAll: { anonymize in
+                        prepareSharePlaces(viewModel.places, anonymize: anonymize, stem: "Life2Gpx-AllPlaces")
+                        showSharePlacesPopover = false
+                    },
+                    onShareSelected: { place, anonymize in
+                        let stem = anonymize ? "Life2Gpx-Place" : "Life2Gpx-\(place.name)"
+                        prepareSharePlaces([place], anonymize: anonymize, stem: stem)
+                        showSharePlacesPopover = false
+                    }
+                )
+                .onDisappear {
+                    if let url = pendingSharePlacesURL {
+                        pendingSharePlacesURL = nil
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                            self.sharePlacesItem = ExportedFileShareItem(url: url)
+                        }
+                    }
+                }
+            }
+        }
+
+        ToolbarItemGroup(placement: .navigationBarTrailing) {
+            Button(action: {
+                showingDuplicatesSheet = true
+            }) {
+                HStack(spacing: 3) {
+                    Image(systemName: activeConflicts.isEmpty ? "checkmark.circle" : "exclamationmark.triangle.fill")
+                        .foregroundColor(activeConflicts.isEmpty ? .secondary : .orange)
+                    if !activeConflicts.isEmpty {
+                        Text("\(activeConflicts.count)")
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(.orange)
+                    }
+                }
+            }
+            .accessibilityLabel("Duplicates and Overlaps")
+
+            Button(action: {
+                isCreatingPlace = true
+            }) {
+                Image(systemName: "plus")
+            }
         }
     }
 
@@ -963,7 +1021,7 @@ struct PanelResizeHandleView: View {
 
 struct ManagePlacesView_Previews: PreviewProvider {
     static var previews: some View {
-        NavigationView {
+        NavigationStack {
             ManagePlacesView(viewModel: ManagePlacesViewModel.preview)
         }
         .environmentObject(LocationManager())

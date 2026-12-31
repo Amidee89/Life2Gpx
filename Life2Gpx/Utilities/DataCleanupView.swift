@@ -267,7 +267,7 @@ struct DataCleanupView: View {
             let changedIds = notification.userInfo?["placeIds"] as? [String]
             handlePlacesDidChange(changedPlaceIds: changedIds)
         }
-        .sheet(item: $inspectedIssue) { issue in
+        .duoSheet(item: $inspectedIssue, style: .fullDuoSplit) { issue in
             DataCleanupDayInspectCard(
                 issue: issue,
                 onDismissInspect: {
@@ -670,6 +670,8 @@ struct DataCleanupView: View {
 
 struct DataCleanupDayInspectCard: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.duoLayoutMetrics) private var duoMetrics
+    @Environment(\.duoDismiss) private var duoDismiss
     @EnvironmentObject var locationManager: LocationManager
 
     let issue: DataCleanupIssue
@@ -706,32 +708,18 @@ struct DataCleanupDayInspectCard: View {
         _dayDate = State(initialValue: Calendar.autoupdatingCurrent.startOfDay(for: issue.date))
     }
 
+    private func dismissView() {
+        if let duoDismiss {
+            duoDismiss()
+        } else {
+            dismiss()
+        }
+    }
+
     var body: some View {
-        NavigationStack {
-            GeometryReader { geo in
-                let mapHeight = max(180, min(280, geo.size.height * 0.38))
-
-                VStack(spacing: 0) {
-                    // Highlighted issue banner
-                    HStack(alignment: .top, spacing: 8) {
-                        Image(systemName: issue.category.systemImage)
-                            .foregroundColor(issueBannerColor)
-                            .padding(.top, 2)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(issue.title)
-                                .font(.caption.weight(.semibold))
-                            Text(issue.detail)
-                                .font(.caption2)
-                                .foregroundColor(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        Spacer(minLength: 4)
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(issueBannerColor.opacity(0.1))
-
-                    // Real MapView
+        ZStack {
+            if duoMetrics.isSideBySide {
+                DuoMapSplitView(mapIgnoresTopSafeArea: true) {
                     ZStack(alignment: .bottomLeading) {
                         MapView(
                             timelineObjects: $timelineObjects,
@@ -739,10 +727,8 @@ struct DataCleanupDayInspectCard: View {
                             selectedGroupIDs: $selectedGroupIDs,
                             cameraPosition: $cameraPosition,
                             selectedDate: $dayDate,
-                            safeAreaTop: 0
+                            safeAreaTop: duoMetrics.safeAreaInsets.top
                         )
-                        .frame(height: mapHeight)
-                        .clipped()
 
                         Button(action: centerAll) {
                             Image(systemName: "location.viewfinder")
@@ -753,74 +739,73 @@ struct DataCleanupDayInspectCard: View {
                                 .clipShape(Circle())
                                 .shadow(radius: 3)
                         }
-                        .padding(12)
+                        .padding(.leading, 16)
+                        .padding(.bottom, 16)
                     }
-
-                    Divider()
-
-                    // Real TimelineView locked to this day
-                    TimelineView(
-                        timelineObjects: $timelineObjects,
-                        selectedTimelineObjectID: $selectedTimelineObjectID,
-                        scrollPositions: $scrollPositions,
-                        minDate: dayDate,
-                        maxDate: dayDate,
-                        groupingMinutes: 0,
-                        onRefresh: {
-                            reloadDay(force: true)
-                        },
-                        onSelectItem: { item in
-                            selectAndCenter(item)
-                        },
-                        onSelectGroup: { items in
-                            selectAndCenterGroup(items)
-                        },
-                        selectedDate: $dayDate,
-                        onEditVisit: { _, _, _ in
-                            reloadDay(force: true)
-                        },
-                        onRecenter: centerAll,
-                        isEditMode: isEditMode,
-                        selectedEditItems: $selectedEditItems,
-                        highlightedObjectID: highlightedProblemObjectID
-                    )
-
-                    if isEditMode {
-                        editModeBottomBar
-                    }
-                }
-            }
-            .navigationTitle(issue.dayKey)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
-                    Button(action: {
-                        withAnimation {
-                            isEditMode.toggle()
-                            if !isEditMode {
-                                selectedEditItems.removeAll()
-                                syncEditSelectionToMap([])
-                            } else {
-                                selectedEditItems.removeAll()
-                                selectedTimelineObjectID = nil
-                                selectedGroupIDs = []
-                                for idx in timelineObjects.indices {
-                                    timelineObjects[idx].selected = false
-                                }
+                } content: {
+                    NavigationStack {
+                        VStack(spacing: 0) {
+                            issueHighlightBanner
+                            Divider()
+                            inspectTimelineView
+                            if isEditMode {
+                                editModeBottomBar
                             }
                         }
-                    }) {
-                        Image(systemName: "square.and.pencil")
-                            .foregroundColor(isEditMode ? .orange : .blue)
+                        .navigationTitle(issue.dayKey)
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            inspectToolbarContent
+                        }
                     }
-                    .accessibilityLabel("Toggle Edit Mode")
                 }
+            } else {
+                NavigationStack {
+                    GeometryReader { geo in
+                        let mapHeight = max(180, min(280, geo.size.height * 0.38))
 
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("Done") {
-                        dismiss()
+                        VStack(spacing: 0) {
+                            issueHighlightBanner
+
+                            // Real MapView
+                            ZStack(alignment: .bottomLeading) {
+                                MapView(
+                                    timelineObjects: $timelineObjects,
+                                    selectedTimelineObjectID: $selectedTimelineObjectID,
+                                    selectedGroupIDs: $selectedGroupIDs,
+                                    cameraPosition: $cameraPosition,
+                                    selectedDate: $dayDate,
+                                    safeAreaTop: 0
+                                )
+                                .frame(height: mapHeight)
+                                .clipped()
+
+                                Button(action: centerAll) {
+                                    Image(systemName: "location.viewfinder")
+                                        .font(.system(size: 16, weight: .semibold))
+                                        .padding(10)
+                                        .background(Color.blue)
+                                        .foregroundColor(.white)
+                                        .clipShape(Circle())
+                                        .shadow(radius: 3)
+                                }
+                                .padding(12)
+                            }
+
+                            Divider()
+
+                            inspectTimelineView
+
+                            if isEditMode {
+                                editModeBottomBar
+                            }
+                        }
                     }
-                    .fontWeight(.semibold)
+                    .navigationTitle(issue.dayKey)
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        inspectToolbarContent
+                    }
                 }
             }
         }
@@ -846,7 +831,7 @@ struct DataCleanupDayInspectCard: View {
             Text("A backup will be created before deleting.")
         }
         .errorBanner(isPresented: $showError, message: errorMessage)
-        .sheet(isPresented: $showMergeTypePicker) {
+        .duoSheet(isPresented: $showMergeTypePicker, style: .rightPane, detent: .medium) {
             MergeTypePickerView(isContiguous: mergeItemsContiguous) { mergeType in
                 showMergeTypePicker = false
                 let items = pendingActionSnapshotItems
@@ -864,7 +849,7 @@ struct DataCleanupDayInspectCard: View {
             }
             .presentationDetents([.medium])
         }
-        .sheet(item: $mergedTrackTimelineObject) { merged in
+        .duoSheet(item: $mergedTrackTimelineObject, style: .fullDuoSplit) { merged in
             EditTrackView(
                 timelineObject: merged,
                 fileDate: dayDate,
@@ -892,7 +877,7 @@ struct DataCleanupDayInspectCard: View {
                 }
             )
         }
-        .sheet(isPresented: $showMergeVisitLocationPicker) {
+        .duoSheet(isPresented: $showMergeVisitLocationPicker, style: .fullDuoSplit) {
             MergeLocationPickerView(items: pendingActionSnapshotItems) { selectedPoint in
                 showMergeVisitLocationPicker = false
                 let merged = MergeHelpers.buildMergedVisitTimelineObject(at: selectedPoint, from: pendingActionSnapshotItems)
@@ -901,7 +886,7 @@ struct DataCleanupDayInspectCard: View {
                 }
             }
         }
-        .sheet(item: $mergedVisitTimelineObject) { merged in
+        .duoSheet(item: $mergedVisitTimelineObject, style: .fullDuoSplit) { merged in
             EditVisitView(
                 timelineObject: merged,
                 fileDate: dayDate,
@@ -929,14 +914,17 @@ struct DataCleanupDayInspectCard: View {
                 }
             )
         }
-        .sheet(item: $pendingSplitItem) { selected in
+        .duoSheet(
+            item: $pendingSplitItem,
+            styleProvider: { $0.type == .track ? .fullDuoSplit : .rightPane }
+        ) { selected in
             SplitItemView(timelineObject: selected, fileDate: dayDate) {
                 pendingSplitItem = nil
                 exitEditMode()
                 reloadDay(force: true)
             }
         }
-        .sheet(item: $draftNewVisitObject) { draft in
+        .duoSheet(item: $draftNewVisitObject, style: .fullDuoSplit) { draft in
             EditVisitView(
                 timelineObject: draft,
                 fileDate: dayDate,
@@ -958,7 +946,7 @@ struct DataCleanupDayInspectCard: View {
                 }
             )
         }
-        .sheet(item: $draftNewTrackObject) { draft in
+        .duoSheet(item: $draftNewTrackObject, style: .fullDuoSplit) { draft in
             EditTrackView(
                 timelineObject: draft,
                 fileDate: dayDate,
@@ -979,6 +967,87 @@ struct DataCleanupDayInspectCard: View {
                     }
                 }
             )
+        }
+    }
+
+    private var issueHighlightBanner: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: issue.category.systemImage)
+                .foregroundColor(issueBannerColor)
+                .padding(.top, 2)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(issue.title)
+                    .font(.caption.weight(.semibold))
+                Text(issue.detail)
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 4)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(issueBannerColor.opacity(0.1))
+    }
+
+    private var inspectTimelineView: some View {
+        TimelineView(
+            timelineObjects: $timelineObjects,
+            selectedTimelineObjectID: $selectedTimelineObjectID,
+            scrollPositions: $scrollPositions,
+            minDate: dayDate,
+            maxDate: dayDate,
+            groupingMinutes: 0,
+            onRefresh: {
+                reloadDay(force: true)
+            },
+            onSelectItem: { item in
+                selectAndCenter(item)
+            },
+            onSelectGroup: { items in
+                selectAndCenterGroup(items)
+            },
+            selectedDate: $dayDate,
+            onEditVisit: { _, _, _ in
+                reloadDay(force: true)
+            },
+            onRecenter: centerAll,
+            isEditMode: isEditMode,
+            selectedEditItems: $selectedEditItems,
+            highlightedObjectID: highlightedProblemObjectID
+        )
+    }
+
+    @ToolbarContentBuilder
+    private var inspectToolbarContent: some ToolbarContent {
+        ToolbarItem(placement: .navigationBarLeading) {
+            Button(action: {
+                withAnimation {
+                    isEditMode.toggle()
+                    if !isEditMode {
+                        selectedEditItems.removeAll()
+                        syncEditSelectionToMap([])
+                    } else {
+                        selectedEditItems.removeAll()
+                        selectedTimelineObjectID = nil
+                        selectedGroupIDs = []
+                        for idx in timelineObjects.indices {
+                            timelineObjects[idx].selected = false
+                        }
+                    }
+                }
+            }) {
+                Image(systemName: "square.and.pencil")
+                    .foregroundColor(isEditMode ? .orange : .blue)
+            }
+            .accessibilityLabel("Toggle Edit Mode")
+        }
+
+        ToolbarItem(placement: .navigationBarTrailing) {
+            Button("Done") {
+                dismissView()
+            }
+            .fontWeight(.semibold)
         }
     }
 

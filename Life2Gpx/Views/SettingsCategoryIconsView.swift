@@ -68,7 +68,7 @@ struct SettingsCategoryIconsView: View {
             }
         }
         .navigationTitle("Category Icons")
-        .sheet(item: $editingMapping) { mapping in
+        .duoSheet(item: $editingMapping, style: .rightPane) { mapping in
             EditCategoryIconSheet(mapping: mapping) { updatedSymbol, updatedEmoji in
                 mapper.updateMapping(id: mapping.id, sfSymbol: updatedSymbol, emoji: updatedEmoji)
                 editingMapping = nil
@@ -98,6 +98,7 @@ struct EditCategoryIconSheet: View {
     let onSave: (String, String) -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.duoDismiss) private var duoDismiss
     @State private var sfSymbol: String
     @State private var emoji: String
     @State private var activeTab: IconTab = .symbols
@@ -114,8 +115,16 @@ struct EditCategoryIconSheet: View {
         _emoji = State(initialValue: mapping.emoji)
     }
 
+    private func dismissView() {
+        if let duoDismiss {
+            duoDismiss()
+        } else {
+            dismiss()
+        }
+    }
+
     var body: some View {
-        NavigationView {
+        NavigationStack {
             VStack(spacing: 0) {
                 currentPreview
                     .padding()
@@ -148,14 +157,14 @@ struct EditCategoryIconSheet: View {
                     emojiInput
                 }
             }
-            .sheet(isPresented: $showingSymbolPicker) {
-                SymbolPicker(symbol: $sfSymbol)
+            .duoSheet(isPresented: $showingSymbolPicker, style: .rightPane) {
+                DuoDismissableSymbolPicker(symbol: $sfSymbol)
             }
             .navigationTitle(mapping.label)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
-                    Button("Cancel") { dismiss() }
+                    Button("Cancel") { dismissView() }
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("Save") {
@@ -237,8 +246,49 @@ struct EditCategoryIconSheet: View {
     }
 }
 
+private struct DuoDismissableSymbolPicker: View {
+    @Binding var symbol: String
+    @Environment(\.duoDismiss) private var duoDismiss
+    @State private var didInitialize = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if let duoDismiss {
+                HStack {
+                    Button("Cancel") {
+                        duoDismiss()
+                    }
+                    Spacer()
+                    Text("Choose SF Symbol")
+                        .font(.headline)
+                    Spacer()
+                    Button("Done") {
+                        duoDismiss()
+                    }
+                    .fontWeight(.semibold)
+                }
+                .padding(.horizontal)
+                .padding(.vertical, 10)
+                Divider()
+            }
+
+            SymbolPicker(symbol: $symbol)
+                .onChange(of: symbol) { _, _ in
+                    if didInitialize, let duoDismiss {
+                        duoDismiss()
+                    }
+                }
+        }
+        .onAppear {
+            DispatchQueue.main.async {
+                didInitialize = true
+            }
+        }
+    }
+}
+
 #Preview {
-    NavigationView {
+    NavigationStack {
         SettingsCategoryIconsView()
     }
 }

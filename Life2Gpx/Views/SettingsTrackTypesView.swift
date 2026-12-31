@@ -71,8 +71,8 @@ struct SettingsTrackTypesView: View {
                 }
             }
         }
-        .sheet(isPresented: $showingAddType) {
-            NavigationView {
+        .duoSheet(isPresented: $showingAddType, style: .rightPane) {
+            NavigationStack {
                 Form {
                     Section("New Track Type") {
                         TextField("ID (e.g. custom_walk)", text: $newTypeId)
@@ -231,7 +231,7 @@ struct EditTrackTypeView: View {
 }
 
 #Preview {
-    NavigationView {
+    NavigationStack {
         SettingsTrackTypesView()
     }
 }

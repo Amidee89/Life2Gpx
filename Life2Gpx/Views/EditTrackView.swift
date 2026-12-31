@@ -6,6 +6,8 @@ struct EditTrackView: View {
     private let coordinateDisplayPrecision = 6
     private let elevationDisplayPrecision = 1
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.duoLayoutMetrics) private var duoMetrics
+    @Environment(\.duoDismiss) private var duoDismiss
     let timelineObject: TimelineObject
     let fileDate: Date
     var navigationTitleText: String = "Edit Track"
@@ -83,12 +85,113 @@ struct EditTrackView: View {
         _isUserConfirmed = State(initialValue: initiallyConfirmed)
     }
     
+    private func dismissView() {
+        if let duoDismiss {
+            duoDismiss()
+        } else {
+            dismiss()
+        }
+    }
+
     var body: some View {
-        NavigationView {
+        ZStack {
+            if duoMetrics.isSideBySide {
+                DuoMapSplitView(mapIgnoresTopSafeArea: true) {
+                    editTrackMapView
+                } content: {
+                    editTrackNavigationContent(includeInlineMap: false)
+                }
+            } else {
+                editTrackNavigationContent(includeInlineMap: true)
+            }
+        }
+        .errorBanner(isPresented: $showLocalSaveError, message: localSaveErrorMessage)
+        .onAppear {
+            let coordinates = CoordinateConverter.forMapDisplay(workingCopy.identifiableCoordinates.flatMap { $0.coordinates })
+            if MapGeometryUtils.isHugeGlobalRange(for: coordinates),
+               let mapRect = MapGeometryUtils.boundingMapRect(for: coordinates, paddingFactor: 1.25) {
+                cameraPosition = .rect(mapRect)
+            } else if let region = MapGeometryUtils.boundingRegion(for: coordinates, paddingFactor: 1.2, minLatitudeDelta: 0.002, minLongitudeDelta: 0.002) {
+                cameraPosition = .region(region)
+            }
+        }
+        .onChange(of: shouldUpdateCamera) {
+            if shouldUpdateCamera, 
+               let segmentIndex = selectedSegmentIndex, 
+               let pointIndex = selectedPointIndex,
+               let track = workingCopy.track,
+               track.segments.indices.contains(segmentIndex),
+               track.segments[segmentIndex].points.indices.contains(pointIndex) {
+                
+                let segment = track.segments[segmentIndex]
+                
+                let selectedPoint = segment.points[pointIndex]
+                let prevPoint = segment.points[safe: pointIndex - 1]
+                let nextPoint = segment.points[safe: pointIndex + 1]
+                
+                var coordinates: [CLLocationCoordinate2D] = []
+                
+                if let lat = selectedPoint.latitude, let lon = selectedPoint.longitude {
+                    coordinates.append(CLLocationCoordinate2D(latitude: lat, longitude: lon))
+                }
+                
+                if let prevPoint = prevPoint, let lat = prevPoint.latitude, let lon = prevPoint.longitude {
+                    coordinates.append(CLLocationCoordinate2D(latitude: lat, longitude: lon))
+                }
+                
+                if let nextPoint = nextPoint, let lat = nextPoint.latitude, let lon = nextPoint.longitude {
+                    coordinates.append(CLLocationCoordinate2D(latitude: lat, longitude: lon))
+                }
+                
+                if !coordinates.isEmpty {
+                    let displayCoords = CoordinateConverter.forMapDisplay(coordinates)
+                    let span = calculateSpan(for: displayCoords, withPadding: 1.5)
+                    let center = displayCoords[0] 
+                    
+                    withAnimation {
+                        cameraPosition = .region(MKCoordinateRegion(
+                            center: center,
+                            span: span
+                        ))
+                    }
+                }
+                
+                shouldUpdateCamera = false
+            }
+        }
+        .alert(
+            "Are you sure you want to delete this track?",
+            isPresented: $showingDeleteConfirmation
+        ) {
+            Button("Delete Track", role: .destructive) {
+                guard let originalTrack = timelineObject.track else {
+                    print("Error: Original track is missing.")
+                    return
+                }
+
+                GPXManager.shared.deleteTrack(originalTrack: originalTrack, forDate: fileDate) { success in
+                    if success {
+                        onSaveChanges()
+                        dismissView()
+                    } else {
+                        localSaveErrorMessage = "Failed to delete track from GPX file."
+                        showLocalSaveError = true
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        }
+    }
+
+    @ViewBuilder
+    private func editTrackNavigationContent(includeInlineMap: Bool) -> some View {
+        NavigationStack {
             ScrollViewReader { proxy in
                 VStack(spacing: 0) {
-                editTrackMapView
-                    .frame(height: 300)
+                if includeInlineMap {
+                    editTrackMapView
+                        .frame(height: 300)
+                }
 
                 if isEditing,
                    let segIdx = selectedSegmentIndex,
@@ -448,7 +551,7 @@ struct EditTrackView: View {
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button("Cancel") {
-                        dismiss()
+                        dismissView()
                     }
                     .disabled(isSaving)
                 }
@@ -484,82 +587,6 @@ struct EditTrackView: View {
                     .frame(maxWidth: .infinity)
                 }
             }
-            .errorBanner(isPresented: $showLocalSaveError, message: localSaveErrorMessage)
-            .onAppear {
-                let coordinates = CoordinateConverter.forMapDisplay(workingCopy.identifiableCoordinates.flatMap { $0.coordinates })
-                if MapGeometryUtils.isHugeGlobalRange(for: coordinates),
-                   let mapRect = MapGeometryUtils.boundingMapRect(for: coordinates, paddingFactor: 1.25) {
-                    cameraPosition = .rect(mapRect)
-                } else if let region = MapGeometryUtils.boundingRegion(for: coordinates, paddingFactor: 1.2, minLatitudeDelta: 0.002, minLongitudeDelta: 0.002) {
-                    cameraPosition = .region(region)
-                }
-            }
-            .onChange(of: shouldUpdateCamera) {
-                if shouldUpdateCamera, 
-                   let segmentIndex = selectedSegmentIndex, 
-                   let pointIndex = selectedPointIndex,
-                   let track = workingCopy.track,
-                   track.segments.indices.contains(segmentIndex),
-                   track.segments[segmentIndex].points.indices.contains(pointIndex) {
-                    
-                    let segment = track.segments[segmentIndex]
-                    
-                    let selectedPoint = segment.points[pointIndex]
-                    let prevPoint = segment.points[safe: pointIndex - 1]
-                    let nextPoint = segment.points[safe: pointIndex + 1]
-                    
-                    var coordinates: [CLLocationCoordinate2D] = []
-                    
-                    if let lat = selectedPoint.latitude, let lon = selectedPoint.longitude {
-                        coordinates.append(CLLocationCoordinate2D(latitude: lat, longitude: lon))
-                    }
-                    
-                    if let prevPoint = prevPoint, let lat = prevPoint.latitude, let lon = prevPoint.longitude {
-                        coordinates.append(CLLocationCoordinate2D(latitude: lat, longitude: lon))
-                    }
-                    
-                    if let nextPoint = nextPoint, let lat = nextPoint.latitude, let lon = nextPoint.longitude {
-                        coordinates.append(CLLocationCoordinate2D(latitude: lat, longitude: lon))
-                    }
-                    
-                    if !coordinates.isEmpty {
-                        let displayCoords = CoordinateConverter.forMapDisplay(coordinates)
-                        let span = calculateSpan(for: displayCoords, withPadding: 1.5)
-                        let center = displayCoords[0] 
-                        
-                        withAnimation {
-                            cameraPosition = .region(MKCoordinateRegion(
-                                center: center,
-                                span: span
-                            ))
-                        }
-                    }
-                    
-                    shouldUpdateCamera = false
-                }
-            }
-        }
-        .alert(
-            "Are you sure you want to delete this track?",
-            isPresented: $showingDeleteConfirmation
-        ) {
-            Button("Delete Track", role: .destructive) {
-                guard let originalTrack = timelineObject.track else {
-                    print("Error: Original track is missing.")
-                    return
-                }
-
-                GPXManager.shared.deleteTrack(originalTrack: originalTrack, forDate: fileDate) { success in
-                    if success {
-                        onSaveChanges()
-                        dismiss()
-                    } else {
-                        localSaveErrorMessage = "Failed to delete track from GPX file."
-                        showLocalSaveError = true
-                    }
-                }
-            }
-            Button("Cancel", role: .cancel) {}
         }
     }
 
@@ -639,7 +666,7 @@ struct EditTrackView: View {
 
         guard let originalTrack = timelineObject.track,
               let updatedTrack = workingCopy.track else {
-            dismiss()
+            dismissView()
             return
         }
 
@@ -665,7 +692,7 @@ struct EditTrackView: View {
 
         if let customSave = customSaveAction {
             customSave(updatedTrack)
-            dismiss()
+            dismissView()
         } else {
             let settings = SettingsManager.shared
             let shouldAutoMergeContiguous = typeChanged && nowKnown && settings.autoMergeContiguousTracksOnTypeChange
@@ -681,7 +708,7 @@ struct EditTrackView: View {
                 self.isSaving = false
                 if success {
                     self.onSaveChanges()
-                    self.dismiss()
+                    self.dismissView()
                 } else {
                     let msg = errorMsg ?? "Failed to save track to GPX file."
                     self.localSaveErrorMessage = msg

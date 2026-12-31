@@ -138,7 +138,7 @@ struct MapGestureConfigurator: UIViewRepresentable {
     
     private func searchForMap(in view: UIView) -> MKMapView? {
         if let map = view as? MKMapView { return map }
-        for subview in view.subviews {
+        for subview in view.subviews.reversed() {
             if let map = searchForMap(in: subview) { return map }
         }
         return nil

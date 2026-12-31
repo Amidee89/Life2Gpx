@@ -4,21 +4,40 @@ import SymbolPicker
 struct IconPickerView: View {
     @Binding var selectedIcon: String
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.duoDismiss) private var duoDismiss
     @State private var activeTab: IconTab = .symbols
     @State private var typedEmoji = ""
     @State private var sfSymbolBinding = ""
+    @State private var didInitialize = false
 
     enum IconTab {
         case symbols, emoji
     }
 
+    private func dismissView() {
+        if let duoDismiss {
+            duoDismiss()
+        } else {
+            dismiss()
+        }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            Picker("", selection: $activeTab) {
-                Text("Symbols").tag(IconTab.symbols)
-                Text("Emoji").tag(IconTab.emoji)
+            HStack(spacing: 12) {
+                if duoDismiss != nil && activeTab == .symbols {
+                    Button("Cancel") {
+                        dismissView()
+                    }
+                    .font(.body)
+                }
+
+                Picker("", selection: $activeTab) {
+                    Text("Symbols").tag(IconTab.symbols)
+                    Text("Emoji").tag(IconTab.emoji)
+                }
+                .pickerStyle(.segmented)
             }
-            .pickerStyle(.segmented)
             .padding(.horizontal)
             .padding(.top, 12)
             .padding(.bottom, 4)
@@ -29,33 +48,35 @@ struct IconPickerView: View {
                     .onChange(of: sfSymbolBinding) { _, newValue in
                         if !newValue.isEmpty {
                             selectedIcon = newValue
+                            if didInitialize && duoDismiss != nil {
+                                dismissView()
+                            }
                         }
                     }
             case .emoji:
-                NavigationView {
+                NavigationStack {
                     EmojiPickerContent(
                         selectedIcon: $selectedIcon,
                         typedEmoji: $typedEmoji,
-                        onSelect: { dismiss() }
+                        onSelect: { dismissView() }
                     )
                     .navigationTitle("Choose Emoji")
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
                         ToolbarItem(placement: .navigationBarLeading) {
-                            Button("Cancel") { dismiss() }
+                            Button("Cancel") { dismissView() }
                         }
                         ToolbarItem(placement: .navigationBarTrailing) {
                             if !selectedIcon.isEmpty {
                                 Button("Clear") {
                                     selectedIcon = ""
-                                    dismiss()
+                                    dismissView()
                                 }
                                 .foregroundColor(.red)
                             }
                         }
                     }
                 }
-                .navigationViewStyle(.stack)
             }
         }
         .onAppear {
@@ -65,6 +86,9 @@ struct IconPickerView: View {
             } else if !selectedIcon.isEmpty {
                 activeTab = .symbols
                 sfSymbolBinding = selectedIcon
+            }
+            DispatchQueue.main.async {
+                didInitialize = true
             }
         }
     }

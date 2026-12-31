@@ -14,6 +14,8 @@ struct BulkApplyPlaceView: View {
     private let mapSpanMultiplier: Double = 2.2
     
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.duoLayoutMetrics) private var duoMetrics
+    @Environment(\.duoDismiss) private var duoDismiss
     
     let context: BulkApplyContext
     let onApply: ([TimelineObject]) -> Void
@@ -51,8 +53,70 @@ struct BulkApplyPlaceView: View {
         ))
     }
     
+    private func dismissView() {
+        if let duoDismiss {
+            duoDismiss()
+        } else {
+            dismiss()
+        }
+    }
+
     var body: some View {
-        NavigationView {
+        ZStack {
+            if duoMetrics.isSideBySide {
+                DuoMapSplitView(mapIgnoresTopSafeArea: true) {
+                    bulkApplyMapView
+                } content: {
+                    bulkApplyNavigationView(includeInlineMap: false)
+                }
+            } else {
+                bulkApplyNavigationView(includeInlineMap: true)
+            }
+        }
+    }
+
+    private var bulkApplyMapView: some View {
+        Map(position: .constant(.region(region))) {
+            let placeDisplayCoord = CoordinateConverter.forMapDisplay(context.place.centerCoordinate)
+            
+            // The main place
+            Annotation(context.place.name, coordinate: placeDisplayCoord) {
+                ZStack {
+                    Circle()
+                        .fill(Color.white)
+                    Circle()
+                        .fill(Color.orange)
+                        .padding(4)
+                }
+                .frame(width: 24, height: 24)
+            }
+            
+            MapCircle(center: placeDisplayCoord, radius: context.place.radius)
+                .stroke(Color.blue.opacity(0.5), lineWidth: 2)
+                .foregroundStyle(Color.orange.opacity(0.3))
+            
+            // The matching items
+            ForEach(context.matchingObjects) { object in
+                if let coord = object.identifiableCoordinates.first?.coordinates.first {
+                    let isSelected = selectedIds.contains(object.id)
+                    Annotation("", coordinate: CoordinateConverter.forMapDisplay(coord)) {
+                        ZStack {
+                            Circle()
+                                .fill(Color.white)
+                            Circle()
+                                .fill(isSelected ? Color.blue : Color.gray)
+                                .padding(4)
+                        }
+                        .frame(width: 16, height: 16)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func bulkApplyNavigationView(includeInlineMap: Bool) -> some View {
+        NavigationStack {
             VStack(spacing: 0) {
                 Text("The following unknown visits in this day also match this place:")
                     .font(.subheadline)
@@ -60,47 +124,13 @@ struct BulkApplyPlaceView: View {
                     .multilineTextAlignment(.center)
                     .padding()
                 
-                // Map View
-                Map(position: .constant(.region(region))) {
-                    let placeDisplayCoord = CoordinateConverter.forMapDisplay(context.place.centerCoordinate)
-                    
-                    // The main place
-                    Annotation(context.place.name, coordinate: placeDisplayCoord) {
-                        ZStack {
-                            Circle()
-                                .fill(Color.white)
-                            Circle()
-                                .fill(Color.orange)
-                                .padding(4)
-                        }
-                        .frame(width: 24, height: 24)
-                    }
-                    
-                    MapCircle(center: placeDisplayCoord, radius: context.place.radius)
-                        .stroke(Color.blue.opacity(0.5), lineWidth: 2)
-                        .foregroundStyle(Color.orange.opacity(0.3))
-                    
-                    // The matching items
-                    ForEach(context.matchingObjects) { object in
-                        if let coord = object.identifiableCoordinates.first?.coordinates.first {
-                            let isSelected = selectedIds.contains(object.id)
-                            Annotation("", coordinate: CoordinateConverter.forMapDisplay(coord)) {
-                                ZStack {
-                                    Circle()
-                                        .fill(Color.white)
-                                    Circle()
-                                        .fill(isSelected ? Color.blue : Color.gray)
-                                        .padding(4)
-                                }
-                                .frame(width: 16, height: 16)
-                            }
-                        }
-                    }
+                if includeInlineMap {
+                    bulkApplyMapView
+                        .frame(height: 180)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                        .padding(.horizontal)
+                        .padding(.bottom, 8)
                 }
-                .frame(height: 180)
-                .clipShape(RoundedRectangle(cornerRadius: 12))
-                .padding(.horizontal)
-                .padding(.bottom, 8)
                 
                 // Scrollable List
                 List {
@@ -140,7 +170,7 @@ struct BulkApplyPlaceView: View {
                     Button(action: {
                         let selectedObjects = context.matchingObjects.filter { selectedIds.contains($0.id) }
                         onApply(selectedObjects)
-                        dismiss()
+                        dismissView()
                     }) {
                         Text("Apply place to selected items")
                             .font(.headline)
@@ -153,7 +183,7 @@ struct BulkApplyPlaceView: View {
                     .disabled(selectedIds.isEmpty)
                     
                     Button(action: {
-                        dismiss()
+                        dismissView()
                     }) {
                         Text("Do not apply")
                             .font(.headline)
@@ -171,7 +201,7 @@ struct BulkApplyPlaceView: View {
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("Close") {
-                        dismiss()
+                        dismissView()
                     }
                 }
             }

@@ -3,6 +3,8 @@ import MapKit
 
 struct EditPlaceView: View {
     @Environment(\.presentationMode) var presentationMode
+    @Environment(\.duoLayoutMetrics) private var duoMetrics
+    @Environment(\.duoDismiss) private var duoDismiss
     @State private var editablePlace: Place.EditableCopy
     @State private var name: String
     @State private var streetAddress: String
@@ -281,8 +283,347 @@ struct EditPlaceView: View {
         }
     }
 
+    private func dismissView() {
+        if let duoDismiss {
+            duoDismiss()
+        } else {
+            presentationMode.wrappedValue.dismiss()
+        }
+    }
+
     var body: some View {
-        NavigationView {
+        ZStack {
+            if duoMetrics.isSideBySide {
+                DuoMapSplitView(mapIgnoresTopSafeArea: true) {
+                    placeMapView
+                } content: {
+                    placeFormNavigationView(includeInlineMap: false)
+                }
+            } else {
+                placeFormNavigationView(includeInlineMap: true)
+            }
+        }
+        .alert("Error", isPresented: $showingError) {
+            Button("OK", role: .cancel) { }
+        } message: {
+            Text(errorMessage)
+        }
+        .alert(
+            "Are you sure you want to delete this place?",
+            isPresented: $showingDeleteConfirmation
+        ) {
+            Button("Delete", role: .destructive) {
+                deletePlace()
+            }
+            Button("Cancel", role: .cancel) { }
+        } message: {
+            Text("This action cannot be undone.")
+        }
+        .duoSheet(isPresented: $showingIconPicker, style: .rightPane) {
+            IconPickerView(selectedIcon: $customIcon)
+        }
+        .duoSheet(isPresented: $showingPlaceSearch, style: .rightPane) {
+            NavigationStack {
+                PlaceSearchView(
+                    coordinate: center,
+                    selectedIds: selectedPlaceSearchIds,
+                    onSelect: { result in
+                        let hadNoPlaceId = selectedPlaceSearchIds.isEmpty
+                        switch result.provider {
+                        case .google:
+                            googlePlacesId = result.id
+                            googlePlacesCategoryId = result.primaryCategoryId ?? ""
+                        case .foursquare:
+                            foursquareVenueId = result.id
+                            foursquareCategoryId = result.primaryCategoryId ?? ""
+                        case .yelp:
+                            yelpId = result.id
+                            yelpCategoryId = result.primaryCategoryId ?? ""
+                        case .mapbox:
+                            mapboxPlaceId = result.id
+                            mapboxCategoryId = result.primaryCategoryId ?? ""
+                        case .apple:
+                            applePlaceId = result.id
+                            appleCategoryId = result.primaryCategoryId ?? ""
+                        case .openStreetMap:
+                            osmNodeId = result.id
+                            osmCategoryId = result.primaryCategoryId ?? ""
+                        case .here:
+                            herePlaceId = result.id
+                            hereCategoryId = result.primaryCategoryId ?? ""
+                        case .gaode:
+                            gaodePlaceId = result.id
+                            gaodeCategoryId = result.primaryCategoryId ?? ""
+                        }
+                        if name.isEmpty {
+                            name = result.name
+                        }
+                        if let addr = result.address, !addr.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines).isEmpty {
+                            if streetAddress.isEmpty {
+                                streetAddress = addr
+                            } else if isNewPlace && hadNoPlaceId && SettingsManager.shared.overwriteExistingAddressOnNewPlaceCreation {
+                                streetAddress = addr
+                            }
+                        }
+                        if customIcon.isEmpty, let icon = result.resolvedIcon {
+                            customIcon = icon
+                        }
+                    },
+                    onDone: {
+                        showingPlaceSearch = false
+                    },
+                    onUnselect: { result in
+                        switch result.provider {
+                        case .google:
+                            googlePlacesId = ""
+                            googlePlacesCategoryId = ""
+                        case .foursquare:
+                            foursquareVenueId = ""
+                            foursquareCategoryId = ""
+                        case .yelp:
+                            yelpId = ""
+                            yelpCategoryId = ""
+                        case .mapbox:
+                            mapboxPlaceId = ""
+                            mapboxCategoryId = ""
+                        case .apple:
+                            applePlaceId = ""
+                            appleCategoryId = ""
+                        case .openStreetMap:
+                            osmNodeId = ""
+                            osmCategoryId = ""
+                        case .here:
+                            herePlaceId = ""
+                            hereCategoryId = ""
+                        case .gaode:
+                            gaodePlaceId = ""
+                            gaodeCategoryId = ""
+                        }
+                    }
+                )
+                .navigationTitle("Find Place IDs")
+                .navigationBarTitleDisplayMode(.inline)
+            }
+        }
+        .onDisappear {
+            osmFetchTask?.cancel()
+        }
+    }
+
+    private var placeMapView: some View {
+        ZStack(alignment: .top) {
+            MapReader { reader in
+                ZStack {
+                    MapGestureConfigurator(isEnabled: isPolygonMode && polygonActionMode != 2) { touchLoc, state in
+                        guard isPolygonMode else { return }
+                        
+                        if polygonActionMode == 0 { // Move Points
+                            if state == .began {
+                                isDraggingPoint = true
+                                var closestIdx: Int?
+                                var minDistance: CGFloat = 44.0
+                                for (idx, pt) in polygonPoints.enumerated() {
+                                    let mapCoord = CoordinateConverter.forMapDisplay(pt)
+                                    if let ptScreen = reader.convert(mapCoord, to: .local) {
+                                        let dx = ptScreen.x - touchLoc.x
+                                        let dy = ptScreen.y - touchLoc.y
+                                        let dist = sqrt(dx*dx + dy*dy)
+                                        if dist < minDistance {
+                                            minDistance = dist
+                                            closestIdx = idx
+                                        }
+                                    }
+                                }
+                                if let closestIdx = closestIdx {
+                                    selectedPointIndex = closestIdx
+                                    polygonHistory.push(currentState: polygonPoints)
+                                } else {
+                                    selectedPointIndex = nil
+                                }
+                            }
+                            
+                            if state == .began || state == .changed {
+                                if let idx = selectedPointIndex, polygonPoints.indices.contains(idx), let mapCoordinate = reader.convert(touchLoc, from: .local) {
+                                    let coordinate = CoordinateConverter.fromMapDisplay(mapCoordinate)
+                                    polygonPoints[idx] = coordinate
+                                    updatePolygonCenter()
+                                }
+                            } else if state == .ended || state == .cancelled || state == .failed {
+                                isDraggingPoint = false
+                            }
+                            
+                        } else if polygonActionMode == 1 { // Draw Shape
+                            if state == .began {
+                                drawingPoints = []
+                                if let mapCoordinate = reader.convert(touchLoc, from: .local) {
+                                    drawingPoints.append(CoordinateConverter.fromMapDisplay(mapCoordinate))
+                                }
+                            } else if state == .changed {
+                                if let mapCoordinate = reader.convert(touchLoc, from: .local) {
+                                    let newPoint = CoordinateConverter.fromMapDisplay(mapCoordinate)
+                                    if let lastPoint = drawingPoints.last {
+                                        let latDiff = abs(lastPoint.latitude - newPoint.latitude)
+                                        let lonDiff = abs(lastPoint.longitude - newPoint.longitude)
+                                        if latDiff > 0.00005 || lonDiff > 0.00005 {
+                                            drawingPoints.append(newPoint)
+                                        }
+                                    } else {
+                                        drawingPoints.append(newPoint)
+                                    }
+                                }
+                            } else if state == .ended || state == .cancelled || state == .failed {
+                                if drawingPoints.count > 2 {
+                                    polygonHistory.push(currentState: polygonPoints)
+                                    let newPoly = CoordinateConverter.simplifyPolygon(points: drawingPoints, maxPoints: 20)
+                                    polygonPoints = newPoly
+                                    updatePolygonCenter()
+                                    selectedPointIndex = nil
+                                }
+                                drawingPoints = []
+                            }
+                        }
+                    }
+                    
+                    Map(position: $cameraPosition, interactionModes: .all.subtracting(.pitch)) {
+                        Annotation(editablePlace.name, coordinate: CoordinateConverter.forMapDisplay(center)) {
+                            Circle()
+                                .fill(isPolygonMode ? Color.gray : Color.red)
+                                .frame(width: 10, height: 10)
+                        }
+                        if isPolygonMode {
+                            if polygonActionMode == 2 {
+                                // Candidate OSM outlines
+                                ForEach(osmCandidates) { candidate in
+                                    let isSelected = candidate.id == selectedOSMCandidateId
+                                    if !isSelected {
+                                        let displayCoords = candidate.coordinates.map { CoordinateConverter.forMapDisplay($0) }
+                                        MapPolygon(coordinates: displayCoords)
+                                            .stroke(Color.teal.opacity(0.7), lineWidth: 1.5)
+                                            .foregroundStyle(Color.teal.opacity(0.14))
+                                    }
+                                }
+                                if let selected = selectedOSMCandidate {
+                                    let previewCoords = selected
+                                        .simplifiedCoordinates(maxPoints: osmMaxVertices)
+                                        .map { CoordinateConverter.forMapDisplay($0) }
+                                    MapPolygon(coordinates: previewCoords)
+                                        .stroke(Color.green, lineWidth: 2.5)
+                                        .foregroundStyle(Color.green.opacity(0.32))
+                                }
+                            }
+
+                            if !polygonPoints.isEmpty {
+                                let displayPoints = polygonPoints.map { CoordinateConverter.forMapDisplay($0) }
+                                MapPolygon(coordinates: displayPoints)
+                                    .stroke(Color.blue.opacity(polygonActionMode == 2 ? 0.5 : 0.8), lineWidth: 2)
+                                    .foregroundStyle(Color.orange.opacity(polygonActionMode == 2 ? 0.14 : 0.3))
+                                
+                                if polygonActionMode != 2 {
+                                    ForEach(Array(displayPoints.enumerated()), id: \.offset) { index, point in
+                                        Annotation("", coordinate: point) {
+                                            Circle()
+                                                .fill(selectedPointIndex == index ? Color.green : Color.white)
+                                                .stroke(Color.black, lineWidth: 2)
+                                                .frame(width: 16, height: 16)
+                                        }
+                                    }
+                                }
+                            }
+                            
+                            if !drawingPoints.isEmpty {
+                                let drawDisplayPoints = drawingPoints.map { CoordinateConverter.forMapDisplay($0) }
+                                MapPolyline(coordinates: drawDisplayPoints)
+                                    .stroke(Color.red, lineWidth: 4)
+                            }
+                        } else {
+                            MapCircle(center: CoordinateConverter.forMapDisplay(center), radius: Double(radius))
+                                .stroke(Color.blue.opacity(0.5), lineWidth: 2)
+                                .foregroundStyle(Color.orange.opacity(0.5))
+                        }
+                    }
+                    .onMapCameraChange(frequency: .onEnd) { context in
+                        currentRegion = context.region
+                    }
+                    .onTapGesture { screenCoord in
+                        if !isPolygonMode {
+                            if let mapCoordinate = reader.convert(screenCoord, from: .local) {
+                                let coordinate = CoordinateConverter.fromMapDisplay(mapCoordinate)
+                                center = coordinate
+                                latitudeString = String(format: "%.6f", coordinate.latitude)
+                                longitudeString = String(format: "%.6f", coordinate.longitude)
+                            }
+                        } else if polygonActionMode == 2, !osmCandidates.isEmpty {
+                            if let mapCoordinate = reader.convert(screenCoord, from: .local) {
+                                let tappedWGS84 = CoordinateConverter.fromMapDisplay(mapCoordinate)
+                                if let picked = OSMPolygonService.selectCandidate(
+                                    at: tappedWGS84,
+                                    candidates: osmCandidates,
+                                    currentlySelectedId: selectedOSMCandidateId
+                                ) {
+                                    withAnimation(.easeInOut(duration: 0.15)) {
+                                        selectedOSMCandidateId = picked.id
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            
+            VStack {
+                Spacer()
+                HStack {
+                    Spacer()
+                    VStack(spacing: 10) {
+                        Image(systemName: "location.viewfinder")
+                            .font(.title)
+                            .padding()
+                            .background(Color.blue)
+                            .foregroundColor(.white)
+                            .clipShape(Circle())
+                            .shadow(radius: 3)
+                            .scaleEffect(0.8)
+                            .contentShape(Circle())
+                            .onTapGesture {
+                                withAnimation {
+                                    let radiusInDegrees = (Double(radius) * 2.2) / 111000
+                                    let minimumSpan = 10.0 / 111000
+                                    let span = max(radiusInDegrees, minimumSpan)
+                                    
+                                    currentRegion = MKCoordinateRegion(
+                                        center: CoordinateConverter.forMapDisplay(center),
+                                        span: MKCoordinateSpan(latitudeDelta: span, longitudeDelta: span)
+                                    )
+                                    cameraPosition = .region(currentRegion)
+                                }
+                            }
+                        
+                        Image(systemName: "location")
+                            .font(.title)
+                            .padding()
+                            .background(Color.white)
+                            .foregroundColor(.blue)
+                            .clipShape(Circle())
+                            .shadow(radius: 3)
+                            .scaleEffect(0.8)
+                            .contentShape(Circle())
+                            .onTapGesture {
+                                withAnimation {
+                                    cameraPosition = .userLocation(followsHeading: false, fallback: .region(currentRegion))
+                                }
+                            }
+                    }
+                }
+            }
+            .padding(.trailing, 16)
+            .padding(.bottom, 16)
+            .allowsHitTesting(true)
+        }
+    }
+
+    @ViewBuilder
+    private func placeFormNavigationView(includeInlineMap: Bool) -> some View {
+        NavigationStack {
             Form {
                 if !isActive {
                     Section {
@@ -321,216 +662,11 @@ struct EditPlaceView: View {
                             updatePolygonCenter()
                         }
                     }
-                    ZStack(alignment: .top) {
-                        MapReader { reader in
-                            ZStack {
-                                MapGestureConfigurator(isEnabled: isPolygonMode && polygonActionMode != 2) { touchLoc, state in
-                                    guard isPolygonMode else { return }
-                                    
-                                    if polygonActionMode == 0 { // Move Points
-                                        if state == .began {
-                                            isDraggingPoint = true
-                                            var closestIdx: Int?
-                                            var minDistance: CGFloat = 44.0
-                                            for (idx, pt) in polygonPoints.enumerated() {
-                                                let mapCoord = CoordinateConverter.forMapDisplay(pt)
-                                                if let ptScreen = reader.convert(mapCoord, to: .local) {
-                                                    let dx = ptScreen.x - touchLoc.x
-                                                    let dy = ptScreen.y - touchLoc.y
-                                                    let dist = sqrt(dx*dx + dy*dy)
-                                                    if dist < minDistance {
-                                                        minDistance = dist
-                                                        closestIdx = idx
-                                                    }
-                                                }
-                                            }
-                                            if let closestIdx = closestIdx {
-                                                selectedPointIndex = closestIdx
-                                                polygonHistory.push(currentState: polygonPoints)
-                                            } else {
-                                                selectedPointIndex = nil
-                                            }
-                                        }
-                                        
-                                        if state == .began || state == .changed {
-                                            if let idx = selectedPointIndex, polygonPoints.indices.contains(idx), let mapCoordinate = reader.convert(touchLoc, from: .local) {
-                                                let coordinate = CoordinateConverter.fromMapDisplay(mapCoordinate)
-                                                polygonPoints[idx] = coordinate
-                                                updatePolygonCenter()
-                                            }
-                                        } else if state == .ended || state == .cancelled || state == .failed {
-                                            isDraggingPoint = false
-                                        }
-                                        
-                                    } else if polygonActionMode == 1 { // Draw Shape
-                                        if state == .began {
-                                            drawingPoints = []
-                                            if let mapCoordinate = reader.convert(touchLoc, from: .local) {
-                                                drawingPoints.append(CoordinateConverter.fromMapDisplay(mapCoordinate))
-                                            }
-                                        } else if state == .changed {
-                                            if let mapCoordinate = reader.convert(touchLoc, from: .local) {
-                                                let newPoint = CoordinateConverter.fromMapDisplay(mapCoordinate)
-                                                if let lastPoint = drawingPoints.last {
-                                                    let latDiff = abs(lastPoint.latitude - newPoint.latitude)
-                                                    let lonDiff = abs(lastPoint.longitude - newPoint.longitude)
-                                                    if latDiff > 0.00005 || lonDiff > 0.00005 {
-                                                        drawingPoints.append(newPoint)
-                                                    }
-                                                } else {
-                                                    drawingPoints.append(newPoint)
-                                                }
-                                            }
-                                        } else if state == .ended || state == .cancelled || state == .failed {
-                                            if drawingPoints.count > 2 {
-                                                polygonHistory.push(currentState: polygonPoints)
-                                                let newPoly = CoordinateConverter.simplifyPolygon(points: drawingPoints, maxPoints: 20)
-                                                polygonPoints = newPoly
-                                                updatePolygonCenter()
-                                                selectedPointIndex = nil
-                                            }
-                                            drawingPoints = []
-                                        }
-                                    }
-                                }
-                                
-                                Map(position: $cameraPosition, interactionModes: .all.subtracting(.pitch)) {
-                                    Annotation(editablePlace.name, coordinate: CoordinateConverter.forMapDisplay(center)) {
-                                        Circle()
-                                            .fill(isPolygonMode ? Color.gray : Color.red)
-                                            .frame(width: 10, height: 10)
-                                    }
-                                    if isPolygonMode {
-                                        if polygonActionMode == 2 {
-                                            // Candidate OSM outlines
-                                            ForEach(osmCandidates) { candidate in
-                                                let isSelected = candidate.id == selectedOSMCandidateId
-                                                if !isSelected {
-                                                    let displayCoords = candidate.coordinates.map { CoordinateConverter.forMapDisplay($0) }
-                                                    MapPolygon(coordinates: displayCoords)
-                                                        .stroke(Color.teal.opacity(0.7), lineWidth: 1.5)
-                                                        .foregroundStyle(Color.teal.opacity(0.14))
-                                                }
-                                            }
-                                            if let selected = selectedOSMCandidate {
-                                                let previewCoords = selected
-                                                    .simplifiedCoordinates(maxPoints: osmMaxVertices)
-                                                    .map { CoordinateConverter.forMapDisplay($0) }
-                                                MapPolygon(coordinates: previewCoords)
-                                                    .stroke(Color.green, lineWidth: 2.5)
-                                                    .foregroundStyle(Color.green.opacity(0.32))
-                                            }
-                                        }
-
-                                        if !polygonPoints.isEmpty {
-                                            let displayPoints = polygonPoints.map { CoordinateConverter.forMapDisplay($0) }
-                                            MapPolygon(coordinates: displayPoints)
-                                                .stroke(Color.blue.opacity(polygonActionMode == 2 ? 0.5 : 0.8), lineWidth: 2)
-                                                .foregroundStyle(Color.orange.opacity(polygonActionMode == 2 ? 0.14 : 0.3))
-                                            
-                                            if polygonActionMode != 2 {
-                                                ForEach(Array(displayPoints.enumerated()), id: \.offset) { index, point in
-                                                    Annotation("", coordinate: point) {
-                                                        Circle()
-                                                            .fill(selectedPointIndex == index ? Color.green : Color.white)
-                                                            .stroke(Color.black, lineWidth: 2)
-                                                            .frame(width: 16, height: 16)
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        
-                                        if !drawingPoints.isEmpty {
-                                            let drawDisplayPoints = drawingPoints.map { CoordinateConverter.forMapDisplay($0) }
-                                            MapPolyline(coordinates: drawDisplayPoints)
-                                                .stroke(Color.red, lineWidth: 4)
-                                        }
-                                    } else {
-                                        MapCircle(center: CoordinateConverter.forMapDisplay(center), radius: Double(radius))
-                                            .stroke(Color.blue.opacity(0.5), lineWidth: 2)
-                                            .foregroundStyle(Color.orange.opacity(0.5))
-                                    }
-                                }
-                                .onMapCameraChange(frequency: .onEnd) { context in
-                                    currentRegion = context.region
-                                }
-                                .onTapGesture { screenCoord in
-                                    if !isPolygonMode {
-                                        if let mapCoordinate = reader.convert(screenCoord, from: .local) {
-                                            let coordinate = CoordinateConverter.fromMapDisplay(mapCoordinate)
-                                            center = coordinate
-                                            latitudeString = String(format: "%.6f", coordinate.latitude)
-                                            longitudeString = String(format: "%.6f", coordinate.longitude)
-                                        }
-                                    } else if polygonActionMode == 2, !osmCandidates.isEmpty {
-                                        if let mapCoordinate = reader.convert(screenCoord, from: .local) {
-                                            let tappedWGS84 = CoordinateConverter.fromMapDisplay(mapCoordinate)
-                                            if let picked = OSMPolygonService.selectCandidate(
-                                                at: tappedWGS84,
-                                                candidates: osmCandidates,
-                                                currentlySelectedId: selectedOSMCandidateId
-                                            ) {
-                                                withAnimation(.easeInOut(duration: 0.15)) {
-                                                    selectedOSMCandidateId = picked.id
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        
-                        VStack {
-                            Spacer()
-                            HStack {
-                                Spacer()
-                                VStack(spacing: 10) {
-                                    Image(systemName: "location.viewfinder")
-                                        .font(.title)
-                                        .padding()
-                                        .background(Color.blue)
-                                        .foregroundColor(.white)
-                                        .clipShape(Circle())
-                                        .shadow(radius: 3)
-                                        .scaleEffect(0.8)
-                                        .contentShape(Circle())
-                                        .onTapGesture {
-                                            withAnimation {
-                                                let radiusInDegrees = (Double(radius) * 2.2) / 111000
-                                                let minimumSpan = 10.0 / 111000
-                                                let span = max(radiusInDegrees, minimumSpan)
-                                                
-                                                currentRegion = MKCoordinateRegion(
-                                                    center: CoordinateConverter.forMapDisplay(center),
-                                                    span: MKCoordinateSpan(latitudeDelta: span, longitudeDelta: span)
-                                                )
-                                                cameraPosition = .region(currentRegion)
-                                            }
-                                        }
-                                    
-                                    Image(systemName: "location")
-                                        .font(.title)
-                                        .padding()
-                                        .background(Color.white)
-                                        .foregroundColor(.blue)
-                                        .clipShape(Circle())
-                                        .shadow(radius: 3)
-                                        .scaleEffect(0.8)
-                                        .contentShape(Circle())
-                                        .onTapGesture {
-                                            withAnimation {
-                                                cameraPosition = .userLocation(followsHeading: false, fallback: .region(currentRegion))
-                                            }
-                                        }
-                                }
-                            }
-                        }
-                        .padding(.trailing, 16)
-                        .padding(.bottom, 16)
-                        .allowsHitTesting(true)
+                    if includeInlineMap {
+                        placeMapView
+                            .frame(height: 300)
+                            .listRowInsets(EdgeInsets())
                     }
-                    .frame(height: 300)
-                    .listRowInsets(EdgeInsets())
                     
                     if isPolygonMode {
                         VStack(spacing: 8) {
@@ -871,7 +1007,7 @@ struct EditPlaceView: View {
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button("Cancel") {
-                        presentationMode.wrappedValue.dismiss()
+                        dismissView()
                     }
                 }
                 ToolbarItem(placement: .principal) {
@@ -888,111 +1024,6 @@ struct EditPlaceView: View {
                     }
                     .disabled(isSaving)
                 }
-            }
-            .alert("Error", isPresented: $showingError) {
-                Button("OK", role: .cancel) { }
-            } message: {
-                Text(errorMessage)
-            }
-            .alert(
-                "Are you sure you want to delete this place?",
-                isPresented: $showingDeleteConfirmation
-            ) {
-                Button("Delete", role: .destructive) {
-                    deletePlace()
-                }
-                Button("Cancel", role: .cancel) { }
-            } message: {
-                Text("This action cannot be undone.")
-            }
-            .sheet(isPresented: $showingIconPicker) {
-                IconPickerView(selectedIcon: $customIcon)
-            }
-            .sheet(isPresented: $showingPlaceSearch) {
-                NavigationView {
-                    PlaceSearchView(
-                        coordinate: center,
-                        selectedIds: selectedPlaceSearchIds,
-                        onSelect: { result in
-                            let hadNoPlaceId = selectedPlaceSearchIds.isEmpty
-                            switch result.provider {
-                            case .google:
-                                googlePlacesId = result.id
-                                googlePlacesCategoryId = result.primaryCategoryId ?? ""
-                            case .foursquare:
-                                foursquareVenueId = result.id
-                                foursquareCategoryId = result.primaryCategoryId ?? ""
-                            case .yelp:
-                                yelpId = result.id
-                                yelpCategoryId = result.primaryCategoryId ?? ""
-                            case .mapbox:
-                                mapboxPlaceId = result.id
-                                mapboxCategoryId = result.primaryCategoryId ?? ""
-                            case .apple:
-                                applePlaceId = result.id
-                                appleCategoryId = result.primaryCategoryId ?? ""
-                            case .openStreetMap:
-                                osmNodeId = result.id
-                                osmCategoryId = result.primaryCategoryId ?? ""
-                            case .here:
-                                herePlaceId = result.id
-                                hereCategoryId = result.primaryCategoryId ?? ""
-                            case .gaode:
-                                gaodePlaceId = result.id
-                                gaodeCategoryId = result.primaryCategoryId ?? ""
-                            }
-                            if name.isEmpty {
-                                name = result.name
-                            }
-                            if let addr = result.address, !addr.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines).isEmpty {
-                                if streetAddress.isEmpty {
-                                    streetAddress = addr
-                                } else if isNewPlace && hadNoPlaceId && SettingsManager.shared.overwriteExistingAddressOnNewPlaceCreation {
-                                    streetAddress = addr
-                                }
-                            }
-                            if customIcon.isEmpty, let icon = result.resolvedIcon {
-                                customIcon = icon
-                            }
-                        },
-                        onDone: {
-                            showingPlaceSearch = false
-                        },
-                        onUnselect: { result in
-                            switch result.provider {
-                            case .google:
-                                googlePlacesId = ""
-                                googlePlacesCategoryId = ""
-                            case .foursquare:
-                                foursquareVenueId = ""
-                                foursquareCategoryId = ""
-                            case .yelp:
-                                yelpId = ""
-                                yelpCategoryId = ""
-                            case .mapbox:
-                                mapboxPlaceId = ""
-                                mapboxCategoryId = ""
-                            case .apple:
-                                applePlaceId = ""
-                                appleCategoryId = ""
-                            case .openStreetMap:
-                                osmNodeId = ""
-                                osmCategoryId = ""
-                            case .here:
-                                herePlaceId = ""
-                                hereCategoryId = ""
-                            case .gaode:
-                                gaodePlaceId = ""
-                                gaodeCategoryId = ""
-                            }
-                        }
-                    )
-                    .navigationTitle("Find Place IDs")
-                    .navigationBarTitleDisplayMode(.inline)
-                }
-            }
-            .onDisappear {
-                osmFetchTask?.cancel()
             }
         }
     }
@@ -1250,7 +1281,7 @@ struct EditPlaceView: View {
                 try PlaceManager.shared.editPlace(original: originalPlace, edited: updatedPlace)
                 onSave?(updatedPlace)
             }
-            presentationMode.wrappedValue.dismiss()
+            dismissView()
         } catch PlaceError.invalidPlaceId(let message),
                 PlaceError.invalidName(let message),
                 PlaceError.invalidLatitude(let message),
@@ -1269,7 +1300,7 @@ struct EditPlaceView: View {
         do {
             try PlaceManager.shared.deletePlace(originalPlace)
             onDelete?()
-            presentationMode.wrappedValue.dismiss()
+            dismissView()
         } catch {
             errorMessage = "Failed to delete place: \(error.localizedDescription)"
             showingError = true

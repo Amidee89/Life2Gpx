@@ -219,14 +219,15 @@ enum ResourceLogDumpBuilder {
         @MainActor
         static func captureOnMainActor() -> DeviceSnapshot {
             let device = UIDevice.current
-            let screen = UIScreen.main
+            let bounds = ActiveDisplayMetrics.screenBounds
+            let scale = ActiveDisplayMetrics.screenScale
             return DeviceSnapshot(
                 model: device.model,
                 systemName: device.systemName,
                 systemVersion: device.systemVersion,
-                screenWidth: Int(screen.bounds.width),
-                screenHeight: Int(screen.bounds.height),
-                screenScale: screen.scale
+                screenWidth: Int(bounds.width),
+                screenHeight: Int(bounds.height),
+                screenScale: scale
             )
         }
     }

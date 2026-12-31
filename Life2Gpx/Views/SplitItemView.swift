@@ -10,6 +10,8 @@ struct SplitItemView: View {
     }
     
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.duoLayoutMetrics) private var duoMetrics
+    @Environment(\.duoDismiss) private var duoDismiss
     let timelineObject: TimelineObject
     let fileDate: Date
     var onSaveChanges: () -> Void
@@ -78,8 +80,88 @@ struct SplitItemView: View {
         _splitTime = State(initialValue: middle)
     }
     
+    private func dismissView() {
+        if let duoDismiss {
+            duoDismiss()
+        } else {
+            dismiss()
+        }
+    }
+
     var body: some View {
-        NavigationView {
+        ZStack {
+            if duoMetrics.isSideBySide && timelineObject.type == .track && canSplit,
+               let originalTrack = timelineObject.track {
+                DuoMapSplitView(mapIgnoresTopSafeArea: true) {
+                    splitTrackMapView(for: originalTrack)
+                } content: {
+                    splitFormNavigationView(includeInlineTrackMap: false)
+                }
+            } else {
+                splitFormNavigationView(includeInlineTrackMap: true)
+            }
+        }
+        .onChange(of: splitTime) { _, _ in
+            // Split point changed: invalidate track split custom edits since point membership changed
+            customTrack1 = nil
+            customTrack2 = nil
+        }
+        .onAppear {
+            if timelineObject.type == .track, let track = timelineObject.track {
+                let coordinates = CoordinateConverter.forMapDisplay(track.segments.flatMap { $0.points }.compactMap { point -> CLLocationCoordinate2D? in
+                    if let lat = point.latitude, let lon = point.longitude {
+                        return CLLocationCoordinate2D(latitude: lat, longitude: lon)
+                    }
+                    return nil
+                })
+                if let region = MapGeometryUtils.boundingRegion(for: coordinates, paddingFactor: 1.3) {
+                    cameraPosition = .region(region)
+                }
+            }
+        }
+        .errorBanner(isPresented: $showSplitError, message: splitErrorMessage)
+        .duoSheet(item: $editTarget, style: .fullDuoSplit) { target in
+            let isFirst = target == .first
+            let tempObject = getTemporaryTimelineObject(for: target)
+            
+            if timelineObject.type == .waypoint {
+                EditVisitView(
+                    timelineObject: tempObject,
+                    fileDate: fileDate,
+                    onSave: { _, _ in },
+                    customSaveAction: { updatedWaypoint, _, _ in
+                        if isFirst {
+                            customWP1 = updatedWaypoint
+                        } else {
+                            customWP2 = updatedWaypoint
+                        }
+                        editTarget = nil
+                    }
+                )
+            } else {
+                EditTrackView(
+                    timelineObject: tempObject,
+                    fileDate: fileDate,
+                    onSaveChanges: { },
+                    customSaveAction: { updatedTrack in
+                        if isFirst {
+                            customTrack1 = updatedTrack
+                        } else {
+                            customTrack2 = updatedTrack
+                        }
+                        editTarget = nil
+                    }
+                )
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .loadTodayData)) { _ in
+            dismissView()
+        }
+    }
+
+    @ViewBuilder
+    private func splitFormNavigationView(includeInlineTrackMap: Bool) -> some View {
+        NavigationStack {
             Form {
                 Section(header: Text("Split Time")) {
                     VStack {
@@ -155,72 +237,16 @@ struct SplitItemView: View {
                 } else if timelineObject.type == .waypoint {
                     visitPreviewSection
                 } else {
-                    trackPreviewSection
+                    trackPreviewSection(includeInlineMap: includeInlineTrackMap)
                 }
                 
             }
             .navigationTitle(timelineObject.type == .waypoint ? "Split Visit" : "Split Track")
             .navigationBarItems(
-                leading: Button("Cancel") { dismiss() },
+                leading: Button("Cancel") { dismissView() },
                 trailing: Button("Save") { saveSplit() }
                     .disabled(!canSplit)
             )
-            .onChange(of: splitTime) { _, _ in
-                // Split point changed: invalidate track split custom edits since point membership changed
-                customTrack1 = nil
-                customTrack2 = nil
-            }
-            .onAppear {
-                if timelineObject.type == .track, let track = timelineObject.track {
-                    let coordinates = CoordinateConverter.forMapDisplay(track.segments.flatMap { $0.points }.compactMap { point -> CLLocationCoordinate2D? in
-                        if let lat = point.latitude, let lon = point.longitude {
-                            return CLLocationCoordinate2D(latitude: lat, longitude: lon)
-                        }
-                        return nil
-                    })
-                    if let region = MapGeometryUtils.boundingRegion(for: coordinates, paddingFactor: 1.3) {
-                        cameraPosition = .region(region)
-                    }
-                }
-            }
-            .errorBanner(isPresented: $showSplitError, message: splitErrorMessage)
-            .sheet(item: $editTarget) { target in
-                let isFirst = target == .first
-                let tempObject = getTemporaryTimelineObject(for: target)
-                
-                if timelineObject.type == .waypoint {
-                    EditVisitView(
-                        timelineObject: tempObject,
-                        fileDate: fileDate,
-                        onSave: { _, _ in },
-                        customSaveAction: { updatedWaypoint, _, _ in
-                            if isFirst {
-                                customWP1 = updatedWaypoint
-                            } else {
-                                customWP2 = updatedWaypoint
-                            }
-                            editTarget = nil
-                        }
-                    )
-                } else {
-                    EditTrackView(
-                        timelineObject: tempObject,
-                        fileDate: fileDate,
-                        onSaveChanges: { },
-                        customSaveAction: { updatedTrack in
-                            if isFirst {
-                                customTrack1 = updatedTrack
-                            } else {
-                                customTrack2 = updatedTrack
-                            }
-                            editTarget = nil
-                        }
-                    )
-                }
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .loadTodayData)) { _ in
-                dismiss()
-            }
         }
     }
     
@@ -336,39 +362,46 @@ struct SplitItemView: View {
     }
     
     // MARK: - Track Preview
-    private var trackPreviewSection: some View {
+    private func splitTrackMapView(for originalTrack: GPXTrack) -> some View {
+        let splitTracks = GPXUtils.splitTrack(originalTrack, at: splitTime)
+        return Map(position: $cameraPosition) {
+            // Track 1
+            ForEach(Array(splitTracks.0.segments.enumerated()), id: \.offset) { _, segment in
+                let coords = CoordinateConverter.forMapDisplay(segment.points.compactMap {
+                    $0.latitude != nil && $0.longitude != nil ? CLLocationCoordinate2D(latitude: $0.latitude!, longitude: $0.longitude!) : nil
+                })
+                let chunks = MapGeometryUtils.splitAntimeridianPolyline(coords)
+                ForEach(Array(chunks.enumerated()), id: \.offset) { _, chunk in
+                    MapPolyline(coordinates: chunk)
+                        .stroke(.blue, style: StrokeStyle(lineWidth: 4, lineCap: .round, lineJoin: .round))
+                }
+            }
+            
+            // Track 2
+            ForEach(Array(splitTracks.1.segments.enumerated()), id: \.offset) { _, segment in
+                let coords = CoordinateConverter.forMapDisplay(segment.points.compactMap {
+                    $0.latitude != nil && $0.longitude != nil ? CLLocationCoordinate2D(latitude: $0.latitude!, longitude: $0.longitude!) : nil
+                })
+                let chunks = MapGeometryUtils.splitAntimeridianPolyline(coords)
+                ForEach(Array(chunks.enumerated()), id: \.offset) { _, chunk in
+                    MapPolyline(coordinates: chunk)
+                        .stroke(.green, style: StrokeStyle(lineWidth: 4, lineCap: .round, lineJoin: .round))
+                }
+            }
+        }
+    }
+
+    private func trackPreviewSection(includeInlineMap: Bool) -> some View {
         Section(header: Text("Resulting Tracks")) {
             if let originalTrack = timelineObject.track {
                 let splitTracks = GPXUtils.splitTrack(originalTrack, at: splitTime)
                 
-                Map(position: $cameraPosition) {
-                    // Track 1
-                    ForEach(Array(splitTracks.0.segments.enumerated()), id: \.offset) { _, segment in
-                        let coords = CoordinateConverter.forMapDisplay(segment.points.compactMap {
-                            $0.latitude != nil && $0.longitude != nil ? CLLocationCoordinate2D(latitude: $0.latitude!, longitude: $0.longitude!) : nil
-                        })
-                        let chunks = MapGeometryUtils.splitAntimeridianPolyline(coords)
-                        ForEach(Array(chunks.enumerated()), id: \.offset) { _, chunk in
-                            MapPolyline(coordinates: chunk)
-                                .stroke(.blue, style: StrokeStyle(lineWidth: 4, lineCap: .round, lineJoin: .round))
-                        }
-                    }
-                    
-                    // Track 2
-                    ForEach(Array(splitTracks.1.segments.enumerated()), id: \.offset) { _, segment in
-                        let coords = CoordinateConverter.forMapDisplay(segment.points.compactMap {
-                            $0.latitude != nil && $0.longitude != nil ? CLLocationCoordinate2D(latitude: $0.latitude!, longitude: $0.longitude!) : nil
-                        })
-                        let chunks = MapGeometryUtils.splitAntimeridianPolyline(coords)
-                        ForEach(Array(chunks.enumerated()), id: \.offset) { _, chunk in
-                            MapPolyline(coordinates: chunk)
-                                .stroke(.green, style: StrokeStyle(lineWidth: 4, lineCap: .round, lineJoin: .round))
-                        }
-                    }
+                if includeInlineMap {
+                    splitTrackMapView(for: originalTrack)
+                        .frame(height: 250)
+                        .cornerRadius(10)
+                        .listRowInsets(EdgeInsets())
                 }
-                .frame(height: 250)
-                .cornerRadius(10)
-                .listRowInsets(EdgeInsets())
                 
                 let pts1 = splitTracks.0.segments.reduce(0) { $0 + $1.points.count }
                 let pts2 = splitTracks.1.segments.reduce(0) { $0 + $1.points.count }
@@ -424,7 +457,7 @@ struct SplitItemView: View {
                 DispatchQueue.main.async {
                     if success {
                         self.onSaveChanges()
-                        self.dismiss()
+                        self.dismissView()
                     } else {
                         self.splitErrorMessage = "Failed to match the selected item in the file. The file may have been modified. Please refresh and try again."
                         self.showSplitError = true
@@ -454,7 +487,7 @@ struct SplitItemView: View {
                 DispatchQueue.main.async {
                     if success {
                         self.onSaveChanges()
-                        self.dismiss()
+                        self.dismissView()
                     } else {
                         self.splitErrorMessage = "Failed to match the selected item in the file. The file may have been modified. Please refresh and try again."
                         self.showSplitError = true

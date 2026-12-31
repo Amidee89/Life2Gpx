@@ -13,7 +13,8 @@ struct OnboardingView: View {
 
     let onFinish: () -> Void
 
-    @State private var currentPage: Int = 0
+    @Binding private var externalCurrentPage: Int?
+    @State private var internalCurrentPage: Int = 0
     @State private var motionStatus: CMAuthorizationStatus = CMMotionActivityManager.authorizationStatus()
     @State private var notificationStatus: UNAuthorizationStatus = .notDetermined
     @State private var isRequestingMotion = false
@@ -21,6 +22,47 @@ struct OnboardingView: View {
     @State private var isRequestingHealthKit = false
 
     private let totalPages = 5
+
+    private var currentPage: Int {
+        get { externalCurrentPage ?? internalCurrentPage }
+        nonmutating set {
+            if externalCurrentPage != nil {
+                externalCurrentPage = newValue
+            } else {
+                internalCurrentPage = newValue
+            }
+        }
+    }
+
+    private var currentPageBinding: Binding<Int> {
+        Binding(
+            get: { externalCurrentPage ?? internalCurrentPage },
+            set: { newValue in
+                if externalCurrentPage != nil {
+                    externalCurrentPage = newValue
+                } else {
+                    internalCurrentPage = newValue
+                }
+            }
+        )
+    }
+
+    init(onFinish: @escaping () -> Void) {
+        self.onFinish = onFinish
+        self._externalCurrentPage = .constant(nil)
+    }
+
+    init(currentPage: Binding<Int>, onFinish: @escaping () -> Void) {
+        self.onFinish = onFinish
+        self._externalCurrentPage = Binding(
+            get: { currentPage.wrappedValue },
+            set: { newValue in
+                if let newValue {
+                    currentPage.wrappedValue = newValue
+                }
+            }
+        )
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -51,7 +93,7 @@ struct OnboardingView: View {
             .padding(.top, 14)
             .padding(.bottom, 8)
 
-            TabView(selection: $currentPage) {
+            TabView(selection: currentPageBinding) {
                 welcomePage.tag(0)
                 locationPage.tag(1)
                 motionPage.tag(2)

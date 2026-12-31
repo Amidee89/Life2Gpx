@@ -234,7 +234,7 @@ struct BackupBrowserView: View {
                 }
             }
         }
-        .sheet(isPresented: $showCalendarPicker) {
+        .duoSheet(isPresented: $showCalendarPicker, style: .rightPane, detent: .medium) {
             AvailableDaysCalendarSheet(
                 selectedDate: $selectedDate,
                 minDate: minBackupDate,

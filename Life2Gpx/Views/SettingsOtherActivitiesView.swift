@@ -45,7 +45,7 @@ struct OtherActivitiesView: View {
 }
 
 #Preview {
-    NavigationView {
+    NavigationStack {
         OtherActivitiesView()
     }
 }

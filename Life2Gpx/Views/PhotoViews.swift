@@ -180,7 +180,7 @@ struct TimelinePhotoAttachmentView: View {
     @ViewBuilder
     private var largeStrip: some View {
         if !photos.isEmpty {
-            let height = max(72, UIScreen.main.bounds.height * 0.10)
+            let height = max(72, min(110, ActiveDisplayMetrics.screenBounds.height * 0.10))
             GeometryReader { proxy in
                 let contentWidth = largeContentWidth(height: height)
                 let leadingPadding = mediaLeadingPadding(containerWidth: proxy.size.width, contentWidth: contentWidth)

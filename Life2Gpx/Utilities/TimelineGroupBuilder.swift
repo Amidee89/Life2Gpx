@@ -181,6 +181,7 @@ struct GroupEditorContext: Identifiable {
 
 struct EditGroupSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.duoDismiss) private var duoDismiss
 
     let context: GroupEditorContext
     let onSave: (_ name: String?, _ icon: String?) -> Void
@@ -194,6 +195,14 @@ struct EditGroupSheet: View {
         self.onSave = onSave
         _name = State(initialValue: context.initialName)
         _selectedIcon = State(initialValue: context.initialIcon)
+    }
+
+    private func dismissView() {
+        if let duoDismiss {
+            duoDismiss()
+        } else {
+            dismiss()
+        }
     }
 
     var body: some View {
@@ -243,7 +252,7 @@ struct EditGroupSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
+                    Button("Cancel") { dismissView() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
@@ -253,12 +262,12 @@ struct EditGroupSheet: View {
                             trimmedName.isEmpty ? nil : trimmedName,
                             trimmedIcon.isEmpty ? nil : trimmedIcon
                         )
-                        dismiss()
+                        dismissView()
                     }
                     .bold()
                 }
             }
-            .sheet(isPresented: $showingIconPicker) {
+            .duoSheet(isPresented: $showingIconPicker, style: .rightPane) {
                 IconPickerView(selectedIcon: $selectedIcon)
             }
         }
